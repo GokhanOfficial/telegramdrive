@@ -1,0 +1,32 @@
+# Build output
+bin/
+dist/
+
+# Runtime data, local configs, and secrets
+data/
+*.db
+*.db-wal
+*.db-shm
+*.session
+*.session-journal
+master.key
+s3.key
+config.yaml
+config.local.yaml
+.env
+.env.*
+!.env.example
+!deploy/.env.example
+
+# Agent workspace
+.superpowers/
+
+# Web UI
+web/node_modules/
+/web/dist/*
+!/web/dist/README.md
+
+# Deployment (deploy/docker-compose.yml)
+deploy/.env
+deploy/data/
+deploy/postgres/

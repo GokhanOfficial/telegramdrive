@@ -1,0 +1,20 @@
+# Keep the build context small and free of local state and secrets.
+.git
+.github
+.superpowers
+.gitignore
+.dockerignore
+Dockerfile
+data
+dist
+bin
+docs
+deploy
+**/node_modules
+web/dist
+*.db
+*.db-*
+master.key
+config.yaml
+**/.env
+**/.env.*

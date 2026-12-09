@@ -1,0 +1,93 @@
+# TelegramDrive example configuration.
+#
+# Precedence: built-in defaults < this file < TELEGRAMDRIVE_* environment variables.
+# Every key can be set from the environment: prefix TELEGRAMDRIVE_, replace "." and "-"
+# with "_", upper-case. Examples:
+#   http.address    -> TELEGRAMDRIVE_HTTP_ADDRESS
+#   telegram.app-id -> TELEGRAMDRIVE_TELEGRAM_APP_ID
+#   data-dir        -> TELEGRAMDRIVE_DATA_DIR
+# Unknown keys (in this file or as TELEGRAMDRIVE_* variables) are rejected.
+# Keys set here or in the environment are shown as locked in the admin panel.
+# All values below are the defaults.
+
+http:
+  # Listen address for the web UI and API.
+  address: "127.0.0.1:8080"
+
+database:
+  # Database backend: sqlite or postgres.
+  driver: sqlite
+  # Connection string; empty means <data-dir>/telegramdrive.db for sqlite (required for postgres).
+  dsn: ""
+
+# Directory for local state (SQLite database, master key).
+data-dir: ./data
+
+crypto:
+  # Path to the local master key; empty means <data-dir>/master.key.
+  key-file: ""
+  # Keep the master key only in memory; the admin enters the passphrase after each restart.
+  require-unlock: false
+
+telegram:
+  # Storage backend: remote (real Telegram) or fake (local directory, for development).
+  backend: remote
+  # Telegram API ID from my.telegram.org; 0 means not configured.
+  app-id: 0
+  # Telegram API hash from my.telegram.org.
+  app-hash: ""
+  # Proxy URL for Telegram connections; empty means direct.
+  proxy: ""
+
+log:
+  # Minimum log level: debug, info, warn or error.
+  level: info
+
+spool:
+  # Buffer uploads from non-seekable sources on disk (off by default).
+  enabled: false
+  # Spool directory; required when spool is enabled.
+  dir: ""
+  # Hard cap on spool disk usage in bytes (5 GiB).
+  max-bytes: 5368709120
+
+download-cache:
+  # Optional Linux download cache in data-dir/download-cache.
+  # Maximum allocated bytes for cache files. Zero disables it.
+  max-bytes: 0
+  # Minimum filesystem space to leave available, in bytes.
+  min-free-bytes: 0
+
+memory:
+  # Global memory budget for in-flight upload buffers in bytes (256 MiB, minimum 20 MiB).
+  upload-buffer-bytes: 268435456
+
+oidc:
+  # Optional OpenID Connect (OIDC / SSO) authentication.
+  enabled: false
+  issuer: ""
+  client-id: ""
+  client-secret: ""
+  redirect-url: ""
+  display-name: "SSO"
+  scopes: "openid profile email"
+  auto-register: false
+  disable-password-login: false
+
+setup:
+  # Optional one-time setup token required to claim the first administrator account via OIDC.
+  token: ""
+
+# Runtime settings set here are locked in the admin panel.
+# Unset values can be changed from the admin API.
+# runtime:
+#   channel-max-messages: 1000000
+#   download-prefetch: 2
+#   part-bytes: 2097152000
+#   chunk-bytes: 16777216
+#   dedup-min-bytes: 50000000
+#   upload-concurrency: 3
+#   trash-days: 30
+#   caption-mode: plain
+#   backup-hours: 24
+#   backup-keep: 7

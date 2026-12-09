@@ -1,0 +1,315 @@
+@import "tailwindcss";
+
+/*
+ * TelegramDrive design tokens.
+ *
+ * Calm, tool-grade palette: neutral paper surfaces, graphite ink, one
+ * ink-blue accent used for selection and primary actions only. Status
+ * colours (stored / pending / danger) are muted so they read as signals,
+ * not decoration. Dark mode is a graphite (not navy) inversion with a
+ * softened accent.
+ */
+:root {
+  color-scheme: light;
+  --paper: #fbfbf9;
+  --shelf: #f4f4f1;
+  --raised: #ffffff;
+  --hover: #eeeeea;
+  --press: #e6e6e1;
+  --line: #e3e3de;
+  --line-strong: #d2d2cc;
+  --ink: #1f2328;
+  --ink-2: #5b636c;
+  --ink-3: #8a9199;
+  --accent: #2d5bd7;
+  --accent-ink: #ffffff;
+  --accent-soft: #e8eefc;
+  --accent-line: #bccdf5;
+  --ok: #2f8a5b;
+  --warn: #b7761a;
+  --warn-soft: #fbf1df;
+  --danger: #c2412d;
+  --danger-soft: #fbebe7;
+  --folder: #d9a441;
+  --folder-dark: #c08d2f;
+  --bubble: #eef3fb;
+  --bubble-ink: #1f2328;
+  --shadow-pop: 0 1px 2px rgb(31 35 40 / 0.06), 0 8px 24px -4px rgb(31 35 40 / 0.14);
+  --shadow-sheet: 0 -8px 32px rgb(31 35 40 / 0.16);
+  --focus: 0 0 0 2px var(--paper), 0 0 0 4px var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --paper: #1b1d21;
+    --shelf: #17191c;
+    --raised: #23262b;
+    --hover: #272a30;
+    --press: #2e3238;
+    --line: #2c3036;
+    --line-strong: #3a3f46;
+    --ink: #e6e7e9;
+    --ink-2: #a3a9b1;
+    --ink-3: #7a818a;
+    --accent: #7ea2f5;
+    --accent-ink: #10172a;
+    --accent-soft: #233050;
+    --accent-line: #3a4f80;
+    --ok: #5fbf8c;
+    --warn: #e0a64b;
+    --warn-soft: #3a2f1c;
+    --danger: #ef7b67;
+    --danger-soft: #3d2420;
+    --folder: #d6a44a;
+    --folder-dark: #b98a35;
+    --bubble: #222d3f;
+    --bubble-ink: #e6e7e9;
+    --shadow-pop: 0 1px 2px rgb(0 0 0 / 0.3), 0 12px 32px -4px rgb(0 0 0 / 0.5);
+    --shadow-sheet: 0 -8px 32px rgb(0 0 0 / 0.5);
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #1b1d21;
+  --shelf: #17191c;
+  --raised: #23262b;
+  --hover: #272a30;
+  --press: #2e3238;
+  --line: #2c3036;
+  --line-strong: #3a3f46;
+  --ink: #e6e7e9;
+  --ink-2: #a3a9b1;
+  --ink-3: #7a818a;
+  --accent: #7ea2f5;
+  --accent-ink: #10172a;
+  --accent-soft: #233050;
+  --accent-line: #3a4f80;
+  --ok: #5fbf8c;
+  --warn: #e0a64b;
+  --warn-soft: #3a2f1c;
+  --danger: #ef7b67;
+  --danger-soft: #3d2420;
+  --folder: #d6a44a;
+  --folder-dark: #b98a35;
+  --bubble: #222d3f;
+  --bubble-ink: #e6e7e9;
+  --shadow-pop: 0 1px 2px rgb(0 0 0 / 0.3), 0 12px 32px -4px rgb(0 0 0 / 0.5);
+  --shadow-sheet: 0 -8px 32px rgb(0 0 0 / 0.5);
+}
+
+@theme inline {
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", monospace;
+
+  --color-paper: var(--paper);
+  --color-shelf: var(--shelf);
+  --color-raised: var(--raised);
+  --color-hover: var(--hover);
+  --color-press: var(--press);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);
+  --color-accent: var(--accent);
+  --color-accent-ink: var(--accent-ink);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-line: var(--accent-line);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-folder: var(--folder);
+  --color-bubble: var(--bubble);
+  --color-bubble-ink: var(--bubble-ink);
+
+  /* Type scale (px): 11.5 / 12.5 / 13.5 / 15 / 18 / 24 — base UI text is 13.5. */
+  --text-2xs: 0.71875rem;
+  --text-2xs--line-height: 1rem;
+  --text-xs: 0.78125rem;
+  --text-xs--line-height: 1.125rem;
+  --text-sm: 0.84375rem;
+  --text-sm--line-height: 1.25rem;
+  --text-base: 0.9375rem;
+  --text-base--line-height: 1.4rem;
+  --text-lg: 1.125rem;
+  --text-lg--line-height: 1.6rem;
+  --text-xl: 1.5rem;
+  --text-xl--line-height: 2rem;
+
+  --shadow-pop: var(--shadow-pop);
+  --shadow-sheet: var(--shadow-sheet);
+
+  --ease-out-soft: cubic-bezier(0.22, 0.8, 0.36, 1);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-rendering: optimizeLegibility;
+  }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: var(--text-sm--line-height);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: "kern", "liga";
+  }
+  ::selection {
+    background: var(--accent-soft);
+  }
+  :focus-visible {
+    outline: none;
+    box-shadow: var(--focus);
+  }
+  button,
+  [role="button"] {
+    cursor: default;
+  }
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--ink-3);
+  }
+  kbd {
+    font-family: var(--font-sans);
+  }
+}
+
+@layer utilities {
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+  .scroll-thin {
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
+  }
+  .safe-bottom {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+}
+
+/* Motion: short and responsive to the user's action; none when reduced. */
+@keyframes tgd-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-2px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes tgd-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes tgd-dialog-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -48%) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%);
+  }
+}
+@keyframes tgd-sheet-in {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: none;
+  }
+}
+@keyframes tgd-panel-in {
+  from {
+    opacity: 0;
+    transform: translateX(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes tgd-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+@keyframes tgd-shimmer {
+  from {
+    background-position: -200px 0;
+  }
+  to {
+    background-position: calc(200px + 100%) 0;
+  }
+}
+@keyframes tgd-indeterminate {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(250%);
+  }
+}
+
+.anim-pop {
+  animation: tgd-pop-in 140ms var(--ease-out-soft);
+  transform-origin: var(--radix-dropdown-menu-content-transform-origin, var(--radix-context-menu-content-transform-origin, top));
+}
+.anim-fade {
+  animation: tgd-fade-in 160ms ease-out;
+}
+.anim-dialog {
+  animation: tgd-dialog-in 180ms var(--ease-out-soft);
+}
+.anim-sheet {
+  animation: tgd-sheet-in 220ms var(--ease-out-soft);
+}
+.anim-panel {
+  animation: tgd-panel-in 180ms var(--ease-out-soft);
+}
+.anim-pulse {
+  animation: tgd-pulse 1.6s ease-in-out infinite;
+}
+.skeleton {
+  background: linear-gradient(90deg, var(--hover) 0, var(--press) 80px, var(--hover) 160px) no-repeat var(--hover);
+  background-size: 200px 100%;
+  animation: tgd-shimmer 1.4s linear infinite;
+  border-radius: 4px;
+}
+.bar-indeterminate {
+  animation: tgd-indeterminate 1.3s var(--ease-out-soft) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+    scroll-behavior: auto !important;
+  }
+  .anim-pulse,
+  .skeleton,
+  .bar-indeterminate {
+    animation: none !important;
+  }
+}

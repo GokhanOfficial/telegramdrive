@@ -1,0 +1,158 @@
+import { del, get, patch, post, withQuery } from "./client";
+import type {
+  AccountPatch,
+  AccountStatus,
+  AddAccountRequest,
+  AdminAccount,
+  AdminUser,
+  AuthProviders,
+  Channel,
+  ChannelCheckSummary,
+  CreateUploadRequest,
+  CreateUploadResponse,
+  DriveCredential,
+  DriveNode,
+  Id,
+  Invite,
+  Job,
+  JobState,
+  Locale,
+  LocatedNode,
+  LoginRequest,
+  MeResponse,
+  NodeKind,
+  NodeWithPath,
+  OIDCPendingSetup,
+  Page,
+  PhoneStep,
+  QRView,
+  Role,
+  SetupStatus,
+  Setting,
+  SettingValue,
+  SortKey,
+  SortOrder,
+  TelegramInfo,
+  TrashedNode,
+  UploadStatus,
+} from "./types";
+
+export const auth = {
+  providers: () => get<AuthProviders>("/auth/providers"),
+  me: (signal?: AbortSignal) => get<MeResponse>("/auth/me", undefined, signal),
+  login: (body: LoginRequest) => post<MeResponse>("/auth/login", body),
+  logout: () => post<void>("/auth/logout"),
+  updateMe: (body: { locale: Locale }) => patch<MeResponse>("/auth/me", body),
+  /** Enrol (secret + code), replace (also current_code) or remove (secret:null + current_code). */
+  totp: (body: { password: string; secret: string | null; code?: string; current_code?: string }) =>
+    post<void>("/auth/totp", body),
+};
+
+export type CredentialKind = "app-passwords" | "s3-credentials";
+
+export const credentials = {
+  list: (kind: CredentialKind) => get<{ items: DriveCredential[] }>(`/auth/${kind}`),
+  create: (kind: CredentialKind, body: { label: string; password: string; totp_code?: string }) =>
+    post<DriveCredential & { password?: string; secret_access_key?: string }>(`/auth/${kind}`, body),
+  revoke: (kind: CredentialKind, id: Id) => del(`/auth/${kind}/${encodeURIComponent(id)}`),
+};
+
+export const setup = {
+  status: () => get<SetupStatus>("/setup"),
+  admin: (body: { username: string; password: string }) => post<MeResponse>("/setup/admin", body),
+  oidcPending: () => get<OIDCPendingSetup>("/setup/oidc-pending"),
+  oidcAdmin: (body: { setup_token: string; username: string }) => post<MeResponse>("/setup/oidc-admin", body),
+  encryption: (body: { passphrase: string | null }) => post<SetupStatus>("/setup/encryption", body),
+};
+
+export const invites = {
+  get: (token: string) => get<{ role: Role; expires_at: string }>(`/invites/${encodeURIComponent(token)}`),
+  accept: (token: string, body: { username: string; password: string }) =>
+    post<MeResponse>(`/invites/${encodeURIComponent(token)}/accept`, body),
+};
+
+export interface ChildrenQuery {
+  sort: SortKey;
+  order: SortOrder;
+  kind?: NodeKind;
+  cursor?: string | null;
+  limit?: number;
+}
+
+export const nodes = {
+  get: (id: Id, signal?: AbortSignal) => get<NodeWithPath>(`/nodes/${id}`, undefined, signal),
+  children: (id: Id, q: ChildrenQuery, signal?: AbortSignal) =>
+    get<Page<DriveNode>>(`/nodes/${id}/children`, { ...q }, signal),
+  mkdir: (body: { parent_id: Id; name: string; exist_ok?: boolean }) => post<DriveNode>("/nodes", body),
+  rename: (id: Id, name: string) => patch<DriveNode>(`/nodes/${id}`, { name }),
+  move: (ids: Id[], target_id: Id) => post<{ nodes: DriveNode[] }>("/nodes/move", { ids, target_id }),
+  copy: (ids: Id[], target_id: Id) => post<{ nodes: DriveNode[] }>("/nodes/copy", { ids, target_id }),
+  trash: (ids: Id[]) => post<void>("/nodes/trash", { ids }),
+  telegram: (id: Id, signal?: AbortSignal) => get<TelegramInfo>(`/nodes/${id}/telegram`, undefined, signal),
+  search: (q: string, cursor?: string | null, signal?: AbortSignal) =>
+    get<Page<LocatedNode>>("/search", { q, cursor, limit: 200 }, signal),
+  recent: (cursor?: string | null, signal?: AbortSignal) =>
+    get<Page<LocatedNode>>("/recent", { cursor, limit: 100 }, signal),
+};
+
+export const downloads = {
+  fileUrl: (id: Id) => `/api/nodes/${id}/content`,
+  zipUrl: (ids: Id[]) => withQuery("/api/zip", { ids: ids.join(",") }),
+};
+
+export const trash = {
+  list: (cursor?: string | null, signal?: AbortSignal) =>
+    get<Page<TrashedNode>>("/trash", { cursor, limit: 500 }, signal),
+  restore: (ids: Id[]) => post<{ nodes: DriveNode[] }>("/trash/restore", { ids }),
+  deleteForever: (ids: Id[]) => post<void>("/trash/delete", { ids }),
+  empty: () => post<void>("/trash/empty"),
+};
+
+export const uploads = {
+  create: (body: CreateUploadRequest) => post<CreateUploadResponse>("/uploads", body),
+  status: (id: Id) => get<UploadStatus>(`/uploads/${id}`),
+  cancel: (id: Id) => del(`/uploads/${id}`),
+};
+
+export const accounts = {
+  status: (signal?: AbortSignal) => get<{ accounts: AccountStatus[] }>("/accounts", undefined, signal),
+};
+
+export const admin = {
+  users: () => get<{ users: AdminUser[] }>("/admin/users"),
+  createUser: (body: { username: string; password: string; role: Role; quota_bytes: number | null }) =>
+    post<AdminUser>("/admin/users", body),
+  updateUser: (
+    id: Id,
+    body: Partial<{ role: Role; quota_bytes: number | null; disabled: boolean; password: string }>,
+  ) => patch<AdminUser>(`/admin/users/${id}`, body),
+  invites: () => get<{ invites: Invite[] }>("/admin/invites"),
+  createInvite: (body: { role: Role; expires_in_hours: number }) => post<Invite>("/admin/invites", body),
+  deleteInvite: (id: Id) => del(`/admin/invites/${id}`),
+  accounts: () => get<{ accounts: AdminAccount[] }>("/admin/accounts"),
+  addAccount: (body: AddAccountRequest) => post<AdminAccount>("/admin/accounts", body),
+  updateAccount: (id: Id, body: AccountPatch) => patch<AdminAccount>(`/admin/accounts/${id}`, body),
+  deleteAccount: (id: Id) => del(`/admin/accounts/${id}`),
+  phoneStart: (body: { phone: string; label?: string }) => post<PhoneStep>("/admin/accounts/phone", body),
+  /** Returns the next step (202) or the registered account (201). */
+  phoneContinue: (id: Id, body: { code?: string; password?: string }) =>
+    post<PhoneStep | AdminAccount>(`/admin/accounts/phone/${encodeURIComponent(id)}`, body),
+  qrStart: (body: { label?: string }) => post<QRView>("/admin/accounts/qr", body),
+  qrStatus: (id: Id, signal?: AbortSignal) =>
+    get<QRView>(`/admin/accounts/qr/${encodeURIComponent(id)}`, undefined, signal),
+  /** `{password}` during step "password"; `{}` during step "ready" registers the account. */
+  qrSubmit: (id: Id, body: { password?: string }) =>
+    post<QRView | AdminAccount>(`/admin/accounts/qr/${encodeURIComponent(id)}`, body),
+  qrCancel: (id: Id) => del(`/admin/accounts/qr/${encodeURIComponent(id)}`),
+  channels: () => get<{ channels: Channel[] }>("/admin/channels"),
+  addChannel: (body: { owner_user_id: Id; telegram_id?: number }) => post<Channel>("/admin/channels", body),
+  checkChannelAccess: (body?: { account_id?: Id; channel_id?: Id }) =>
+    post<ChannelCheckSummary>("/admin/channels/check", body ?? {}),
+  updateChannel: (id: Id, body: { active: boolean }) => patch<Channel>(`/admin/channels/${id}`, body),
+  settings: () => get<{ settings: Setting[] }>("/admin/settings"),
+  updateSettings: (values: Record<string, SettingValue>) =>
+    patch<{ settings: Setting[] }>("/admin/settings", { values }),
+  jobs: (state?: JobState, cursor?: string | null) => get<Page<Job>>("/admin/jobs", { state, cursor, limit: 100 }),
+  unlock: (passphrase: string) => post<void>("/admin/unlock", { passphrase }),
+  rewrapVault: (body: { current_passphrase: string; new_passphrase: string }) => patch<void>("/admin/vault", body),
+};

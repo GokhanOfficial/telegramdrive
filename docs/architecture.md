@@ -1,0 +1,120 @@
+# TelegramDrive — Architecture & Design
+
+## 1. Intent
+
+TelegramDrive is a self-hosted cloud drive that stores file content in Telegram channels while keeping the full server, web UI, WebDAV endpoint, and S3-compatible endpoint in a single static Go binary.
+
+Key design goals compared to existing Telegram-backed drives:
+
+| Challenge | Design Approach |
+|---|---|
+| Large files (> 2,000 MiB) | Account router: split into ≤ 2,000 MiB bot parts by default, with Premium session support planned for 2,000–4,000 MiB parts (`8000 × 512 KiB`) once validated |
+| Upload throughput | Parallel Telegram parts, parallel 512 KiB pieces per part, multiple accounts rotated concurrently |
+| Disk exhaustion on pending uploads | Zero disk spool by default with backpressure from Telegram to the client; optional bounded spool with hard quota + free-space floor for non-seekable S3/WebDAV writes |
+| Authentication decoupled from Telegram | Built-in username/password (+ TOTP) and optional OIDC/SSO authentication; Telegram accounts are connected once by an administrator |
+| Orphaned channel messages | Durable trash retention and abandoned-upload cleanup jobs delete Telegram messages |
+| Database loss | Every Telegram document is self-describing (caption + encrypted header); `telegramdrive recover` rebuilds the SQLite index from Telegram channels alone |
+
+## 2. Goals & Anti-Goals
+
+Core capabilities:
+- Embedded React Web UI file explorer (upload files & folders, drag & drop, download, mkdir, rename, move, copy, trash/restore, search, list/grid views, context menu, multi-select, keyboard shortcuts, EN/TR i18n).
+- WebDAV (`/webdav/`) and path-style S3 (`/s3`) endpoints served by the same binary, compatible with `rclone`.
+- Hybrid Telegram account pool: bots plus Premium user sessions.
+- Optional at-rest seekable encryption (`XChaCha20-Poly1305`, 64 KiB blocks), master key wrapped from a setup passphrase.
+- DB-independent recovery from Telegram alone (`telegramdrive recover`).
+- SQLite (default, pure-Go WAL) and PostgreSQL (optional).
+- Durable, resumable job queue for all Telegram side effects.
+- Optional Linux on-disk download window cache (`download-cache.max-bytes`).
+- Multi-user with two roles (`admin`, `user`), invite links, per-user quotas, optional TOTP, and optional OIDC/SSO.
+
+Anti-goals (invariants the system must never violate):
+- Pending uploads must never fill the host disk.
+- A server restart, network drop, or `FLOOD_WAIT` must not lose or half-apply an operation.
+- Losing the database must not mean losing stored files (given the passphrase and channel access).
+- A non-Premium user session must never be routed for uploads.
+- Tests must guard real behavior or regression modes — never filler tests written only to turn green.
+
+## 3. Constraints
+
+- **Resource envelope:** Designed for single-node VPS / homelab deployments (512 MiB container memory limit by default, 256 MiB upload buffer budget, optional 5 GiB bounded spool).
+- **Telegram limits:** Upload piece size 512 KiB; 4,000 pieces (2,000 MiB) standard, 8,000 pieces (4,000 MiB) Premium. Bots cannot be Premium, cannot list dialogs, and cannot create channels, but can read channel messages by ID (`channels.getMessages`) when added as channel admins. Captions are capped at 1,024 characters.
+- **Single-process ownership:** One server process owns a database instance.
+
+## 4. Architecture
+
+```text
+browser / WebDAV / S3 ──▶  telegramdrive (Go, single binary)
+                           ├─ api        (chi router, sessions, OIDC, CSRF)
+                           ├─ webui      (go:embed React SPA)
+                           ├─ webdav     (/webdav/ Basic auth w/ app passwords)
+                           ├─ s3         (/s3 path-style SigV4)
+                           ├─ fileops    (tree, rename/move/copy/trash)
+                           ├─ upload     (resumable sessions → Telegram streams)
+                           ├─ download   (range reads, decrypt, prefetch, disk cache)
+                           ├─ jobs       (durable queue + workers)
+                           ├─ tg         (Storage interface; gotd impl + fake impl)
+                           ├─ accounts   (pool, router, quotas, rate limits)
+                           ├─ crypto     (keys, seekable AEAD format)
+                           ├─ caption    (encode/parse Telegram captions)
+                           └─ db         (SQLite | PostgreSQL)
+```
+
+Package layout: `cmd/telegramdrive` (`serve`, `recover`, `admin`, `healthcheck`), `internal/...`, and `web/` (Vite + React + TypeScript, embedded via `web/embed.go`).
+
+`tg.Storage` is the seam for all Telegram operations. A `fake` backend (in-memory or local directory with configurable latency and injectable failures such as `FLOOD_WAIT` and dropped connections) powers offline tests and local UI development (`telegram.backend: fake`) without real Telegram credentials.
+
+## 5. Data Model (SQLite & PostgreSQL)
+
+Portable SQL only (`RETURNING`, `ON CONFLICT`), with dialect-specific migrations in `migrations/sqlite` and `migrations/postgres` managed by `goose`. SQLite uses pure-Go `modernc.org/sqlite` in WAL mode with `busy_timeout` and a single writer connection; PostgreSQL uses `pgx`.
+
+Core tables:
+- `users`, `user_oidc_identities`, `sessions`, `app_passwords`, `s3_credentials`, `invites`
+- `settings` — runtime-editable settings; YAML/env values override and show as locked
+- `accounts`, `account_usage` — bot tokens / encrypted user sessions, quotas, RPS, pause state
+- `channels`, `account_channels` — per-user storage channels and per-account MTProto access hashes
+- `nodes`, `file_parts` — virtual filesystem tree and ordered Telegram message parts
+- `upload_sessions`, `upload_parts`, `s3_multipart_uploads`, `s3_multipart_parts` — resumable transfer checkpoints
+- `jobs` — durable DB-backed background job queue
+
+## 6. On-Telegram Format (Backward-Compatible Contract)
+
+### 6.1 Message file names
+`<uid>.p<NN>` (e.g. `7f3a9ce1d2...e1.p01`), where `uid` is the 128-bit node UID.
+
+### 6.2 Captions (plain or encrypted)
+```text
+/Movies/Example.2024.2160p.mkv
+#tgd1 u=alice id=7f3a… part=1/30 off=0 size=62597101568 mt=1764670000 ph=<part hash> ch=<content hash> enc=1
+```
+- Line 1: full virtual path. Line 2: versioned machine line (`#tgd1`).
+- In plain-caption mode, `ch` is omitted for encrypted files so plaintext identity is not leaked in captions.
+- Encrypted caption mode seals line 1 + line 2 with the master key as `#tgd1e <base64>`.
+- Path byte limits enforce the stricter encrypted-caption budget in both modes so switching modes never strands existing paths.
+- Zero-byte files and empty folders have no Telegram message; they live in the database (requiring DB backups to preserve).
+
+### 6.3 Caption sync
+Rename and move operations bump `caption_rev` atomically in SQL. A coalescing background worker edits Telegram captions where `caption_rev_applied < nodes.caption_rev`, keeping renames restart-safe.
+
+### 6.4 Content hash, part hash & routing
+- **Content hash (`ch`):** BLAKE3 over the concatenated BLAKE3 digests of consecutive 8 MiB plaintext segments (computable in parallel in the browser WASM worker and on the server).
+- **Part hash (`ph`):** BLAKE3 over the concatenated BLAKE3 digests of the *stored* bytes of each 8 MiB plaintext segment in that part (including the 93-byte `TGDE` header on part 1 when encrypted).
+- **Part sizing:** 8 MiB-aligned in plaintext. Encrypted parts are sized so stored bytes stay within the Telegram document cap (currently capped at ≤ 2,000 MiB for new uploads until live Premium 4 GB validation is completed). Non-Premium user sessions are rejected at registration and never routed.
+
+### 6.5 Seekable encryption (`TGDE`)
+- Setup passphrase → Argon2id(salt) → KEK wraps a random 32-byte master key.
+- The wrapped master key, salt, and KDF parameters are published as a pinned vault message in each storage channel (`#tgdvault1 <base64>`), while the local wrapped/unwrapped key lives in `<data-dir>/master.key` (`0600`). Optional `crypto.require-unlock: true` keeps the key in memory only until unlocked after restart.
+- Per file: random 32-byte DEK and 16-byte nonce prefix stored in a 93-byte `TGDE` header at the start of part 1 (wrapped DEK with `XChaCha20-Poly1305` under the master key).
+- Body: 64 KiB plaintext blocks sealed independently with `XChaCha20-Poly1305`, nonce = `prefix || uint64(block_index)`, AAD flagging the final block to detect truncation. Block `i` lives at `header + i * (65536 + 16)` for O(1) random seek.
+
+### 6.6 Recovery
+`telegramdrive recover --db <new> --channel <id>... --bot-token|--session ... [--passphrase]` scans messages by ID range (bots probe the top message ID via `channels.getMessages`), parses/decrypts captions, verifies part hashes, and rebuilds each user's tree (importing unknown users disabled).
+
+## 7. Upload, Download, Jobs & Auth
+
+- **Uploads:** `POST /api/uploads` checks global deduplication via 8 MiB segment digests (proof of possession); otherwise returns a part plan for chunked `PUT /api/uploads/{id}/parts/{no}?offset=` streaming directly into Telegram 512 KiB `upload.saveBigFilePart` pieces with backpressure and DB-checkpointed resume. S3 and unknown-length WebDAV PUTs share the optional bounded spool (`spool.enabled: true`, 5 GiB default cap, 256 MiB free-space floor, 2 concurrent slots, immediately unlinked & ephemerally encrypted temp files).
+- **Downloads:** `GET /api/nodes/{id}/content` (Range-capable), streaming ZIP (`GET /api/zip`), WebDAV `GET`, and S3 `GET` map plaintext byte ranges to aligned 1 MiB Telegram `upload.getFile` fetches with parallel prefetch and an optional Linux LRU disk cache (`download-cache`).
+- **Jobs:** Single DB-backed queue (`FOR UPDATE SKIP LOCKED` on PostgreSQL; immediate transactions on SQLite) with leases, heartbeats, exponential backoff, `FLOOD_WAIT`-aware `run_at`, and `dedupe_key` coalescing.
+- **Auth:** Argon2id password auth + optional TOTP, opaque HttpOnly `SameSite=Lax` session cookie (`tgd_session`), `X-TGD-CSRF: 1` on JSON mutations, optional OIDC/SSO (`oidc.*`) with optional setup token bootstrap (`setup.token`), plus separate per-user application passwords (WebDAV) and SigV4 credentials (S3).
+
+For the full HTTP, WebDAV, and S3 contract see [docs/api/http-api.md](api/http-api.md). For measured Telegram throughput and rate limits see [docs/telegram-limits.md](telegram-limits.md).

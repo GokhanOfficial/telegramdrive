@@ -1,0 +1,105 @@
+name: ci
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: gitleaks secret scan
+        run: |
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.30.1 \
+            detect --source /repo --redact --no-banner --verbose
+      - name: privacy gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Generic leak checks: local state/secret files, personal home paths,
+          # and personal mail providers that must never be committed.
+          if git ls-files --error-unmatch .env deploy/.env config.yaml config.local.yaml master.key s3.key '*.session' '*.db' 2>/dev/null; then
+            echo "local config, key, session, or database files must not be tracked" >&2
+            exit 1
+          fi
+          pat='(/root/|/home/[A-Za-z0-9_.-]+/)[A-Za-z0-9_.-]+|@(gmail|outlook|hotmail|yahoo|proton|yandex)\.[A-Za-z]+'
+          if git grep -nIiE "$pat" -- . ':!.github/workflows/ci.yml'; then
+            echo "private paths or personal email addresses found in tracked files" >&2
+            exit 1
+          fi
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: install
+        run: npm ci --no-audit --no-fund
+      - name: lint
+        run: npm run lint
+      - name: typecheck
+        run: npm run typecheck
+      - name: test
+        run: npm test
+      - name: build
+        run: npm run build
+
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: pw
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      GOFLAGS: -trimpath
+      CGO_ENABLED: "0"
+      TEST_POSTGRES_DSN: postgres://postgres:pw@127.0.0.1:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.4"
+          cache: true
+      - name: vet
+        run: make ci-vet
+      - name: test
+        run: make ci-test
+      - name: build artifacts (linux/amd64)
+        run: make ci-artifacts
+      - name: export build cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          go build ./... && go test -run '^$' ./... >/dev/null
+          tar -C "$(go env GOCACHE)" -cf - . | zstd -T0 -10 -o gocache.tar.zst
+          ls -lh gocache.tar.zst
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: gocache-go1.27.4-linux-amd64-trimpath
+          path: gocache.tar.zst
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-amd64
+          path: dist/
+          retention-days: 7

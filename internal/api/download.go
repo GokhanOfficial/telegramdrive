@@ -1,0 +1,367 @@
+package api
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/GokhanOfficial/telegramdrive/internal/chunkcache"
+	tgcrypto "github.com/GokhanOfficial/telegramdrive/internal/crypto"
+	"github.com/GokhanOfficial/telegramdrive/internal/tg"
+)
+
+type downloadPart struct {
+	offset, size, stored int64
+	channelID            int64
+	hash                 string
+	ref                  tg.MessageRef
+	account              *int64
+	readers              []tg.AccountID
+}
+
+type downloadReader struct {
+	ctx         context.Context
+	storage     tg.Storage
+	diskCache   *chunkcache.Cache
+	owner       int64
+	uid         string
+	headerHash  [sha256.Size]byte
+	parts       []downloadPart
+	size        int64
+	offset      int64
+	decrypt     *tgcrypto.Decryptor
+	cachePart   int
+	cacheOffset int64
+	cache       []byte
+	prefetch    int
+	ahead       map[windowKey]chan readResult
+}
+
+func (f *downloadReader) Seek(offset int64, whence int) (int64, error) {
+	switch whence {
+	case io.SeekStart:
+	case io.SeekCurrent:
+		offset += f.offset
+	case io.SeekEnd:
+		offset += f.size
+	default:
+		return f.offset, errors.New("invalid seek origin")
+	}
+	if offset < 0 || offset > f.size {
+		return f.offset, errors.New("seek outside file")
+	}
+	f.offset = offset
+	return offset, nil
+}
+
+func (f *downloadReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if f.offset >= f.size {
+		return 0, io.EOF
+	}
+	index := sort.Search(len(f.parts), func(i int) bool {
+		return f.parts[i].offset+f.parts[i].size > f.offset
+	})
+	if index >= len(f.parts) || f.parts[index].offset > f.offset {
+		return 0, io.ErrUnexpectedEOF
+	}
+	part := f.parts[index]
+	offset := f.offset - part.offset
+	length := min(int64(len(p)), part.size-offset, int64(tg.MaxReadLimit))
+	storedOffset, storedLength := offset, length
+	if f.decrypt != nil {
+		partStart := part.offset / tgcrypto.BlockSize * (tgcrypto.BlockSize + tgcrypto.TagSize)
+		if index != 0 {
+			partStart += tgcrypto.HeaderSize
+		}
+		storedOffset, storedLength = f.decrypt.StoredRange(f.offset, length)
+		storedOffset -= partStart
+		storedLength = min(storedLength, part.stored-storedOffset)
+	}
+	if storedOffset < 0 || storedLength <= 0 || storedLength > part.stored-storedOffset {
+		return 0, io.ErrUnexpectedEOF
+	}
+	raw, err := f.readStored(index, storedOffset, storedLength)
+	if err != nil {
+		return 0, err
+	}
+	if f.decrypt != nil {
+		raw, err = f.decrypt.OpenBlocks(raw, f.offset/tgcrypto.BlockSize, f.offset, length, f.size)
+		if err != nil {
+			return 0, err
+		}
+	}
+	n := copy(p, raw)
+	f.offset += int64(n)
+	return n, nil
+}
+
+func (f *downloadReader) readStored(index int, offset, length int64) ([]byte, error) {
+	part := f.parts[index]
+	if len(part.readers) == 0 {
+		return nil, tg.ErrForbidden
+	}
+	out := make([]byte, 0, length)
+	for int64(len(out)) < length {
+		window := offset / tg.MaxReadLimit * tg.MaxReadLimit
+		if f.cachePart != index || f.cacheOffset != window || f.cache == nil {
+			data, err := f.window(index, window)
+			if err != nil {
+				return nil, err
+			}
+			f.cachePart, f.cacheOffset, f.cache = index, window, data
+			f.prefetchWindows(index, window)
+		}
+		start := offset - window
+		if start >= int64(len(f.cache)) {
+			return nil, io.ErrUnexpectedEOF
+		}
+		count := min(length-int64(len(out)), int64(len(f.cache))-start)
+		out = append(out, f.cache[start:start+count]...)
+		offset += count
+	}
+	return out, nil
+}
+
+type windowKey struct {
+	part   int
+	offset int64
+}
+type readResult struct {
+	bytes []byte
+	err   error
+}
+
+func (f *downloadReader) fetchWindow(index int, offset int64) ([]byte, error) {
+	p := f.parts[index]
+	if err := f.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(p.readers) == 0 {
+		return nil, tg.ErrForbidden
+	}
+	var key [sha256.Size]byte
+	size := min(p.stored-offset, tg.MaxReadLimit)
+	if f.diskCache != nil {
+		// Scope immutable stored bytes by owner, file, Telegram document
+		// and representation. Names, paths and caption revisions can change.
+		key = sha256.Sum256(fmt.Appendf(nil, "download-v1/%d/%q/%x/%d/%d/%q/%d/%d/%d/%d",
+			f.owner, f.uid, f.headerHash, p.ref.Channel, p.ref.MessageID, p.hash, p.offset, p.size, p.stored, offset))
+		if data := f.diskCache.Get(f.ctx, key, int(size)); data != nil {
+			return data, nil
+		}
+	}
+	var data []byte
+	var err error
+	for _, id := range p.readers {
+		data, err = f.storage.ReadRange(f.ctx, id, p.ref, offset, tg.MaxReadLimit)
+		if err == nil || f.ctx.Err() != nil {
+			break
+		}
+	}
+	if err == nil && int64(len(data)) == size {
+		f.diskCache.Put(f.ctx, key, data)
+	}
+	return data, err
+}
+
+func (f *downloadReader) window(index int, offset int64) ([]byte, error) {
+	key := windowKey{index, offset}
+	if pending := f.ahead[key]; pending != nil {
+		delete(f.ahead, key)
+		select {
+		case <-f.ctx.Done():
+			return nil, f.ctx.Err()
+		case result := <-pending:
+			return result.bytes, result.err
+		}
+	}
+	return f.fetchWindow(index, offset)
+}
+
+func (f *downloadReader) prefetchWindows(index int, offset int64) {
+	if f.prefetch == 0 {
+		return
+	}
+	for key := range f.ahead {
+		if key.part != index || key.offset <= offset {
+			delete(f.ahead, key)
+		}
+	}
+	for n := 1; n <= f.prefetch; n++ {
+		next := offset + int64(n)*tg.MaxReadLimit
+		if next >= f.parts[index].stored {
+			break
+		}
+		key := windowKey{index, next}
+		if f.ahead[key] != nil {
+			continue
+		}
+		result := make(chan readResult, 1)
+		f.ahead[key] = result
+		go func() {
+			data, err := f.fetchWindow(index, next)
+			result <- readResult{data, err}
+		}()
+	}
+}
+
+func (s *server) enablePrefetch(ctx context.Context, r *downloadReader) error {
+	settings, err := s.settings(ctx)
+	if err != nil {
+		return err
+	}
+	r.prefetch = int(settingValue(settings, "download-prefetch", int64(2)))
+	if r.prefetch > 0 {
+		r.ahead = make(map[windowKey]chan readResult, r.prefetch)
+	}
+	return nil
+}
+
+func (s *server) downloadParts(ctx context.Context, id int64) ([]downloadPart, error) {
+	rows, err := s.db.QueryContext(ctx, s.db.Rebind(`SELECT p.plain_offset, p.plain_size, p.stored_size,
+		p.channel_id, c.telegram_id, p.message_id, p.account_id, p.part_hash FROM file_parts p
+		JOIN channels c ON c.id = p.channel_id WHERE p.node_id = ? ORDER BY p.part_no`), id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var parts []downloadPart
+	for rows.Next() {
+		var p downloadPart
+		if err := rows.Scan(&p.offset, &p.size, &p.stored, &p.channelID, &p.ref.Channel, &p.ref.MessageID, &p.account, &p.hash); err != nil {
+			return nil, err
+		}
+		parts = append(parts, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+
+	for i := range parts {
+		p := &parts[i]
+		p.readers, err = s.channelReaders(ctx, p.channelID, p.account)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return parts, nil
+}
+
+func (s *server) channelReaders(ctx context.Context, channelID int64, fallback *int64) ([]tg.AccountID, error) {
+	rows, err := s.db.QueryContext(ctx, s.db.Rebind(`SELECT a.id FROM accounts a
+		JOIN account_channels ac ON ac.account_id = a.id
+		WHERE ac.channel_id = ? AND ac.is_admin = TRUE AND a.enabled = TRUE
+		AND (a.paused_until IS NULL OR a.paused_until <= ?)
+		ORDER BY CASE WHEN a.kind = 'bot' THEN 0 WHEN a.id = ? THEN 1 ELSE 2 END, a.id`), channelID, time.Now().UTC(), fallback)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []tg.AccountID
+	for rows.Next() {
+		var id tg.AccountID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (s *server) openDownload(ctx context.Context, owner, id int64) (node, *downloadReader, error) {
+	n, err := s.activeNode(ctx, s.db, owner, id)
+	if err != nil {
+		return n, nil, err
+	}
+	if n.Kind != "file" {
+		return n, nil, sql.ErrNoRows
+	}
+	parent, _ := strconv.ParseInt(*n.Parent, 10, 64)
+	if _, _, err := s.ancestors(ctx, s.db, owner, parent); err != nil {
+		return n, nil, err
+	}
+	reader := &downloadReader{ctx: ctx, storage: s.storage, size: n.Size,
+		diskCache: s.downloadCache, owner: owner, uid: n.UID}
+	if n.Size == 0 {
+		return n, reader, nil
+	}
+	reader.parts, err = s.downloadParts(ctx, id)
+	if err != nil {
+		return n, nil, err
+	}
+	var end int64
+	for _, p := range reader.parts {
+		if p.offset != end || p.size <= 0 || len(p.readers) == 0 {
+			return n, nil, io.ErrUnexpectedEOF
+		}
+		end += p.size
+	}
+	if end != n.Size {
+		return n, nil, io.ErrUnexpectedEOF
+	}
+	if n.Encrypted {
+		key, err := s.masterKey()
+		if err != nil {
+			return n, nil, err
+		}
+		var header []byte
+		if err := s.db.QueryRowContext(ctx, s.db.Rebind("SELECT enc_header FROM nodes WHERE id = ?"), id).Scan(&header); err != nil {
+			return n, nil, err
+		}
+		reader.headerHash = sha256.Sum256(header)
+		reader.decrypt, err = tgcrypto.NewDecryptor(key, header)
+		if err != nil {
+			return n, nil, err
+		}
+	}
+	return n, reader, nil
+}
+
+func (s *server) content(w http.ResponseWriter, r *http.Request, u user, _ string) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		problem(w, http.StatusBadRequest, "invalid_id", "Invalid file ID")
+		return
+	}
+	owner, _ := strconv.ParseInt(u.ID, 10, 64)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	n, reader, err := s.openDownload(ctx, owner, id)
+	if errors.Is(err, errKeyLocked) {
+		problem(w, http.StatusLocked, "key_locked", "The master key is locked")
+		return
+	}
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	if r.Method == http.MethodGet && r.Header.Get("Range") == "" {
+		if err := s.enablePrefetch(ctx, reader); err != nil {
+			failed(w, r, err)
+			return
+		}
+	}
+	contentType := "application/octet-stream"
+	if parsed, _, err := mime.ParseMediaType(n.MIME); err == nil && !strings.ContainsAny(parsed, "\r\n") {
+		contentType = parsed
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": n.Name}))
+	http.ServeContent(w, r, n.Name, n.Modified, reader)
+}

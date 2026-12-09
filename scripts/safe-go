@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Run the Go toolchain inside a memory-capped, low-priority cgroup so a heavy
+# compile can never take down the (shared) host: if the cap is hit, only this
+# command is killed.
+#
+# github.com/gotd/td's generated `tg` package needs > 2 GB RAM to compile, so it
+# is compiled in CI and its build cache is reused here (scripts/ci-cache
+# downloads it into ~/.cache/telegramdrive-ci/gocache; builds use -trimpath so
+# cache keys match CI). Without that cache, ./... skips gotd-dependent packages.
+#
+# Usage: scripts/safe-go test ./...
+set -euo pipefail
+export PATH="$HOME/.local/go/bin:$PATH"
+export GOTMPDIR="${GOTMPDIR:-$HOME/.cache/gotmp}"
+mkdir -p "$GOTMPDIR"
+MEM="${SAFE_GO_MEM:-1500M}"
+SWAP="${SAFE_GO_SWAP:-0}"
+CI_CACHE="$HOME/.cache/telegramdrive-ci/gocache"
+
+flags="${GOFLAGS:--p=1}"
+if [ -d "$CI_CACHE" ]; then
+  export GOCACHE="$CI_CACHE"
+  case " $flags " in *" -trimpath "*) ;; *) flags="$flags -trimpath" ;; esac
+  have_ci_cache=1
+else
+  have_ci_cache=0
+fi
+
+args=()
+for a in "$@"; do
+  if [ "$a" = "./..." ] && [ "$have_ci_cache" = 0 ]; then
+    # go list only parses files; it never compiles.
+    while IFS= read -r p; do args+=("$p"); done < <(
+      go list -f '{{.ImportPath}}|{{join .Deps " "}} {{join .TestImports " "}} {{join .XTestImports " "}}' ./... |
+        grep -v 'github.com/gotd/td' | cut -d'|' -f1)
+  else
+    args+=("$a")
+  fi
+done
+
+envs=(PATH="$PATH" GOTMPDIR="$GOTMPDIR" GOFLAGS="$flags" GOMAXPROCS="${GOMAXPROCS:-2}" CGO_ENABLED="${CGO_ENABLED:-0}")
+[ -n "${GOCACHE:-}" ] && envs+=(GOCACHE="$GOCACHE")
+# Forward optional variables only when set (config rejects unknown or empty
+# TELEGRAMDRIVE_* variables).
+for v in TEST_POSTGRES_DSN TELEGRAMDRIVE_LIVE; do
+  if [ -n "${!v+x}" ]; then envs+=("$v=${!v}"); fi
+done
+
+set +e
+systemd-run --user --scope --quiet -p MemoryMax="$MEM" -p MemorySwapMax="$SWAP" -- \
+  nice -n 15 env "${envs[@]}" go "${args[@]}"
+rc=$?
+if [ $rc -eq 137 ] || [ $rc -eq 9 ]; then
+  echo "safe-go: killed at the ${MEM} memory cap. If gotd changed, refresh the CI build cache: scripts/ci-cache" >&2
+fi
+exit $rc

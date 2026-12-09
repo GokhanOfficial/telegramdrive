@@ -1,0 +1,38 @@
+[
+  {
+    "size": 0,
+    "segments": [],
+    "sum": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+  },
+  {
+    "size": 1,
+    "segments": [
+      "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"
+    ],
+    "sum": "2bf4d007e0cefcaf167e4641bb0f343b402775122dbff17b11514e9cbd21eefa"
+  },
+  {
+    "size": 8388608,
+    "segments": [
+      "1adedad9735f565ac6e22dab203db63b960c27098f2c0f0fda9adf9238d4c0c9"
+    ],
+    "sum": "19d9c936c1591454648f52ad3f889cc990863d37c0967536525167d5ad1ea5c9"
+  },
+  {
+    "size": 8388609,
+    "segments": [
+      "1adedad9735f565ac6e22dab203db63b960c27098f2c0f0fda9adf9238d4c0c9",
+      "297b853d33d48c994319fee2aa7bc3ca936968f4b23f9d05bca2efb547e477fd"
+    ],
+    "sum": "39408a2db406ee79e37024bc87b2da5bbb4ecc615b45f113f8e6c6ac72c62330"
+  },
+  {
+    "size": 20000000,
+    "segments": [
+      "1adedad9735f565ac6e22dab203db63b960c27098f2c0f0fda9adf9238d4c0c9",
+      "dfb993d03b2d9ff7f14b8f8f3041318f67bf9e4dc4e374f5475284c9101cc7bb",
+      "51a7ff3703806b28a9a41f54afef77d11f2da553551c559cc161fb2ed024d600"
+    ],
+    "sum": "71f7e7b9a82b7bc2f1966fd16264aaa6f32e3363bd4d1c23b3670d3c42010a24"
+  }
+]

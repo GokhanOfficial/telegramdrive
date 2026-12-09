@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Download the newest CI build cache (go1.27.4, linux/amd64, -trimpath) so
+# scripts/safe-go can reuse CI's compile of github.com/gotd/td.
+set -euo pipefail
+branch="${1:-$(git rev-parse --abbrev-ref HEAD)}"
+run=$(gh run list --branch "$branch" --workflow ci --status success --limit 1 --json databaseId -q '.[0].databaseId')
+[ -n "$run" ] || { echo "no successful CI run on $branch" >&2; exit 1; }
+dir="$HOME/.cache/telegramdrive-ci"
+rm -rf "$dir.new" && mkdir -p "$dir.new/gocache"
+gh run download "$run" -n gocache-go1.27.4-linux-amd64-trimpath -D "$dir.new"
+zstd -dc "$dir.new/gocache.tar.zst" | tar -C "$dir.new/gocache" -xf -
+rm "$dir.new/gocache.tar.zst"
+rm -rf "$dir" && mv "$dir.new" "$dir"
+echo "CI build cache from run $run installed in $dir/gocache"

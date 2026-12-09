@@ -1,0 +1,3 @@
+node_modules/
+# Local env overrides (e.g. .env.development.local with TGD_BACKEND=...)
+*.local

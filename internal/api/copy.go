@@ -1,0 +1,627 @@
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/GokhanOfficial/telegramdrive/internal/accounts"
+	"github.com/GokhanOfficial/telegramdrive/internal/caption"
+	"github.com/GokhanOfficial/telegramdrive/internal/db"
+	"github.com/GokhanOfficial/telegramdrive/internal/jobs"
+	"github.com/GokhanOfficial/telegramdrive/internal/tg"
+)
+
+const copyJob = "copy_file"
+
+var (
+	errCopyUnavailable = errors.New("no Telegram account can reach both channels")
+	errCopyPending     = errors.New("Telegram copy is queued for retry")
+)
+
+type copyPart struct {
+	no                         int
+	offset, size, stored       int64
+	channel, telegram, account int64
+	source                     tg.MessageRef
+	hash, kind                 string
+}
+
+func (s *server) copyRoutes(ctx context.Context, tx *sql.Tx, source, owner, limit int64, only int, reuse *int64) ([]copyPart, error) {
+	// Prefer a bot with rights in both channels. Reserve space for all parts
+	// together while holding the owner's tree lock.
+	rows, err := tx.QueryContext(ctx, s.db.Rebind(channelCapacity+`SELECT p.part_no,p.plain_offset,p.plain_size,p.stored_size,
+		p.part_hash,src.telegram_id,p.message_id,dst.id,dst.telegram_id,a.id,
+		dst.occupied - CASE WHEN dst.id = ? THEN 1 ELSE 0 END, a.kind
+		FROM file_parts p JOIN channels src ON src.id = p.channel_id
+		JOIN account_channels access ON access.channel_id = src.id AND access.is_admin = TRUE
+		JOIN accounts a ON a.id = access.account_id AND a.enabled = TRUE AND (a.kind='bot' OR a.is_premium)
+		JOIN account_channels dest ON dest.account_id = a.id AND dest.is_admin = TRUE
+		JOIN channel_capacity dst ON dst.id = dest.channel_id AND (dst.active = TRUE OR dst.id = ?)
+			AND dst.occupied < ? + CASE WHEN dst.id = ? THEN 1 ELSE 0 END
+		JOIN nodes n ON n.id = p.node_id AND (n.encrypted = FALSE OR dst.is_vault_published = TRUE)
+		WHERE p.node_id = ? AND (? = 0 OR p.part_no = ?) AND (a.paused_until IS NULL OR a.paused_until <= ?)
+		ORDER BY p.part_no, CASE WHEN a.kind = 'bot' THEN 0 ELSE 1 END, dst.placement_seq, dst.id, a.id`),
+		owner, reuse, reuse, limit, reuse, source, only, only, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var groups [][]copyPart
+	available := make(map[int64]int64)
+	last := 0
+	for rows.Next() {
+		var part copyPart
+		var occupied int64
+		if err := rows.Scan(&part.no, &part.offset, &part.size, &part.stored, &part.hash, &part.source.Channel, &part.source.MessageID,
+			&part.channel, &part.telegram, &part.account, &occupied, &part.kind); err != nil {
+			return nil, err
+		}
+		if part.no != last {
+			groups = append(groups, nil)
+			last = part.no
+		}
+		available[part.channel] = limit - occupied
+		groups[len(groups)-1] = append(groups[len(groups)-1], part)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return placeCopyParts(groups, available), nil
+}
+
+// Try free slots in routing order first. When an earlier part holds the
+// only slot the current part can use, move that earlier part along an
+// alternate route. Each visited channel is checked once per search.
+func placeCopyParts(groups [][]copyPart, available map[int64]int64) []copyPart {
+	result := make([]copyPart, len(groups))
+	occupants := make(map[int64][]int)
+	lastPick := make(map[int64]int)
+	sequence := 0
+	choose := func(index int, route copyPart) {
+		sequence++
+		lastPick[route.channel] = sequence
+		result[index] = route
+	}
+	var place func(int, map[int64]bool) bool
+	place = func(index int, visited map[int64]bool) bool {
+		var chosen copyPart
+		for _, route := range groups[index] {
+			if visited[route.channel] || int64(len(occupants[route.channel])) >= available[route.channel] {
+				continue
+			}
+			if chosen.no == 0 || (route.kind == chosen.kind && lastPick[route.channel] < lastPick[chosen.channel]) {
+				chosen = route
+			}
+		}
+		if chosen.no != 0 {
+			occupants[chosen.channel] = append(occupants[chosen.channel], index)
+			choose(index, chosen)
+			return true
+		}
+		for _, route := range groups[index] {
+			if visited[route.channel] {
+				continue
+			}
+			visited[route.channel] = true
+			for i, other := range occupants[route.channel] {
+				if place(other, visited) {
+					occupants[route.channel][i] = index
+					choose(index, route)
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for index := range groups {
+		if !place(index, make(map[int64]bool)) {
+			return nil
+		}
+	}
+	return result
+}
+
+// Prefer the user's own files, while retaining global deduplication for a
+// verified segment proof. A candidate can still fail routing for some parts.
+func (s *server) dedupSources(ctx context.Context, tx *sql.Tx, u upload, hash string) ([]int64, error) {
+	rows, err := tx.QueryContext(ctx, s.db.Rebind(`SELECT id FROM nodes WHERE content_hash = ?
+		AND kind = 'file' AND size = ? AND encrypted = ? AND trashed_at IS NULL
+		ORDER BY CASE WHEN user_id = ? THEN 0 ELSE 1 END, id`), hash, u.Size, u.Encrypted, u.Owner)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var sources []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		sources = append(sources, id)
+	}
+	return sources, rows.Err()
+}
+
+func (s *server) beginCopy(ctx context.Context, tx *sql.Tx, source int64, u *upload, now time.Time, limit int64) (bool, error) {
+	var meta struct {
+		size       int64
+		header     []byte
+		hash       *string
+		mime, etag string
+		encrypted  bool
+		count      int
+	}
+	query := `SELECT size,enc_header,content_hash,COALESCE(mime,''),COALESCE(s3_etag,''),
+		encrypted,(SELECT COUNT(*) FROM file_parts WHERE node_id = n.id)
+		FROM nodes n WHERE id = ? AND kind = 'file' AND trashed_at IS NULL`
+	if s.db.Dialect == db.Postgres {
+		query += " FOR SHARE"
+	}
+	err := tx.QueryRowContext(ctx, s.db.Rebind(query), source).
+		Scan(&meta.size, &meta.header, &meta.hash, &meta.mime, &meta.etag, &meta.encrypted, &meta.count)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	routes, err := s.copyRoutes(ctx, tx, source, u.Owner, limit, 0, nil)
+	if err != nil {
+		return false, err
+	}
+	if len(routes) != meta.count || (meta.size > 0 && meta.count == 0) {
+		return false, nil
+	}
+	u.Size, u.Header, u.MIME, u.Encrypted = meta.size, meta.header, meta.mime, meta.encrypted
+	u.ContentHash, u.CopySource, u.S3ETag = meta.hash, &source, meta.etag
+	err = tx.QueryRowContext(ctx, s.db.Rebind(`INSERT INTO upload_sessions
+		(uid,user_id,parent_id,name,size,mime,content_hash,encrypted,enc_header,mtime,state,created_at,updated_at,expires_at,copy_source_id,replace_node_id,s3_etag)
+		VALUES (?,?,?,?,?,?,?,?,?,?,'uploading',?,?,?,?,?,NULLIF(?, '')) RETURNING id`),
+		u.UID, u.Owner, u.Parent, u.Name, u.Size, u.MIME, u.ContentHash, u.Encrypted, u.Header, u.MTime, now, now, u.Expires, source, u.Replace, u.S3ETag).Scan(&u.ID)
+	if err != nil {
+		return false, err
+	}
+	for _, route := range routes {
+		if _, err := tx.ExecContext(ctx, s.db.Rebind(`INSERT INTO upload_parts
+			(upload_id,part_no,tg_file_id,pieces_total,plain_offset,plain_size,stored_size,account_id,channel_id,part_hash)
+			VALUES (?,?,?,0,?,?,?,?,?,?)`), u.ID, route.no, s.storage.NewUploadID(), route.offset, route.size, route.stored, route.account, route.channel, route.hash); err != nil {
+			return false, err
+		}
+		if err := s.touchPlacement(ctx, tx, u.Owner, route.channel); err != nil {
+			return false, err
+		}
+	}
+	_, err = s.jobs.EnqueueTx(ctx, tx, copyJob, copyPayload{u.ID, u.Owner}, jobs.Dedupe(copyJob+":"+strconv.FormatInt(u.ID, 10)))
+	return err == nil, err
+}
+
+type copyPayload struct{ Upload, Owner int64 }
+
+func (s *server) runCopy(ctx context.Context, job *jobs.Job) error {
+	var payload copyPayload
+	if err := json.Unmarshal(job.Payload, &payload); err != nil {
+		return jobs.Permanent{Cause: err}
+	}
+	release, err := s.lockUpload(ctx, payload.Upload, true)
+	if err != nil {
+		return err
+	}
+	defer release()
+	u, err := s.uploadByID(ctx, payload.Owner, payload.Upload)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (u.State != "uploading" || u.CopySource == nil || !u.Expires.After(time.Now()))) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = s.copyUpload(ctx, u)
+	if errors.Is(err, errCopyUnavailable) || errors.Is(err, errVaultPending) {
+		return jobs.RetryAfter{At: time.Now().Add(accounts.ReservationRetry), Cause: err}
+	}
+	return retryAccountJob(err)
+}
+
+func (s *server) copyUpload(ctx context.Context, u upload) (*node, error) {
+	parts, err := s.uploadParts(ctx, u.ID)
+	if err != nil {
+		return nil, err
+	}
+	parent := int64(0)
+	if u.Parent != nil {
+		parent = *u.Parent
+	}
+	_, path, err := s.ancestors(ctx, s.db, u.Owner, parent)
+	if err != nil {
+		return nil, err
+	}
+	var username string
+	if err := s.db.QueryRowContext(ctx, s.db.Rebind("SELECT username FROM users WHERE id = ?"), u.Owner).Scan(&username); err != nil {
+		return nil, err
+	}
+	for _, p := range parts {
+		if p.Message != nil {
+			continue
+		}
+		if p.Channel == nil || p.Hash == nil {
+			return nil, errCopyUnavailable
+		}
+		ph := *p.Hash
+		var msg tg.Message
+		if p.Sending {
+			var telegram int64
+			err := s.db.QueryRowContext(ctx, s.db.Rebind("SELECT telegram_id FROM channels WHERE id = ?"), *p.Channel).Scan(&telegram)
+			if err != nil {
+				return nil, err
+			}
+			msg, err = s.findPostedPart(ctx, u, &p, tg.Peer{ChannelID: telegram})
+			if err == nil {
+				if err := s.recordPostedPart(ctx, u, &p, ph, msg); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if !errors.Is(err, errPostedPartNotFound) {
+				return nil, err
+			}
+		}
+		source, dst, err := s.selectCopyRoute(ctx, u, &p)
+		if err != nil {
+			return nil, err
+		}
+		acct := tg.AccountID(*p.Account)
+		meta := caption.Meta{Path: path + "/" + u.Name, User: username, ID: u.UID, Part: p.No, Parts: len(parts), Offset: p.Offset,
+			Size: u.Size, MTime: u.MTime.Unix(), PartHash: ph, Encrypted: u.Encrypted}
+		if u.ContentHash != nil {
+			meta.ContentHash = *u.ContentHash
+		}
+		text, err := s.encodeCaption(ctx, meta)
+		if err != nil {
+			return nil, err
+		}
+		done, err := s.admitPart(ctx, *p.Account)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.markPartSending(ctx, u.ID, &p); err != nil {
+			done()
+			return nil, err
+		}
+		if storage, ok := s.storage.(interface {
+			CopyDocumentWithID(context.Context, tg.AccountID, tg.MessageRef, tg.Peer, string, int64) (tg.Message, error)
+		}); ok {
+			msg, err = storage.CopyDocumentWithID(ctx, acct, source, dst, text, p.FileID)
+		} else {
+			msg, err = s.storage.CopyDocument(ctx, acct, source, dst, text)
+		}
+		done()
+		if err != nil {
+			dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			reportErr := s.router.Report(dbCtx, *p.Account, err)
+			var resetErr error
+			if !errors.Is(err, tg.ErrOutcomeUnknown) {
+				resetErr = s.db.InTx(dbCtx, func(tx *sql.Tx) error {
+					if errors.Is(err, tg.ErrForbidden) {
+						channel := dst.ChannelID
+						var rejected tg.ChannelError
+						if errors.As(err, &rejected) {
+							channel = rejected.ChannelID
+						}
+						if _, err := tx.ExecContext(dbCtx, s.db.Rebind(`UPDATE account_channels SET is_admin=FALSE
+							WHERE account_id=? AND channel_id=(SELECT id FROM channels WHERE telegram_id=?)`),
+							*p.Account, channel); err != nil {
+							return err
+						}
+					}
+					_, err := tx.ExecContext(dbCtx, s.db.Rebind(`UPDATE upload_parts
+						SET sending=FALSE,send_floor=NULL,send_scan_next=NULL WHERE upload_id=? AND part_no=?`), u.ID, p.No)
+					return err
+				})
+			}
+			cancel()
+			return nil, errors.Join(err, reportErr, resetErr)
+		}
+		if err := s.recordPostedPart(ctx, u, &p, ph, msg); err != nil {
+			return nil, err
+		}
+	}
+	return s.finishUpload(ctx, u)
+}
+
+// selectCopyRoute keeps an eligible reservation, including one on a paused
+// account. It changes a permanently lost route only after reconciliation.
+func (s *server) selectCopyRoute(ctx context.Context, u upload, p *uploadPart) (tg.MessageRef, tg.Peer, error) {
+	var src tg.MessageRef
+	var dst tg.Peer
+	var eligible, vault bool
+	var paused nullableTime
+	err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT source.telegram_id,sp.message_id,dest.telegram_id,dest.is_vault_published,
+		COALESCE(a.enabled AND (a.kind='bot' OR a.is_premium) AND src_grant.is_admin AND dst_grant.is_admin, FALSE), a.paused_until
+		FROM file_parts sp JOIN channels source ON source.id=sp.channel_id JOIN channels dest ON dest.id=?
+		LEFT JOIN accounts a ON a.id=?
+		LEFT JOIN account_channels src_grant ON src_grant.account_id=a.id AND src_grant.channel_id=source.id
+		LEFT JOIN account_channels dst_grant ON dst_grant.account_id=a.id AND dst_grant.channel_id=dest.id
+		WHERE sp.node_id=? AND sp.part_no=?`), *p.Channel, p.Account, *u.CopySource, p.No).
+		Scan(&src.Channel, &src.MessageID, &dst.ChannelID, &vault, &eligible, &paused)
+	if err != nil {
+		return src, dst, err
+	}
+	if eligible {
+		if paused.value != nil && paused.value.After(time.Now()) {
+			return src, dst, accounts.ErrNoAccount{RetryAt: *paused.value}
+		}
+		if u.Encrypted && !vault {
+			return src, dst, errVaultPending
+		}
+		return src, dst, nil
+	}
+	var replacement copyPart
+	fileID := s.storage.NewUploadID()
+	err = s.db.InTx(ctx, func(tx *sql.Tx) error {
+		if err := s.lockTree(ctx, tx, u.Owner); err != nil {
+			return err
+		}
+		defs, err := s.settingsFrom(ctx, tx)
+		if err != nil {
+			return err
+		}
+		limit := settingValue(defs, "channel-max-messages", defaultChannelMaxMessages)
+		routes, err := s.copyRoutes(ctx, tx, *u.CopySource, u.Owner, limit, p.No, p.Channel)
+		if err != nil {
+			return err
+		}
+		if len(routes) == 0 {
+			return errCopyUnavailable
+		}
+		replacement = routes[0]
+		if _, err := tx.ExecContext(ctx, s.db.Rebind(`UPDATE upload_parts SET account_id=?,channel_id=?,
+			tg_file_id=?,sending=FALSE,send_floor=NULL,send_scan_next=NULL WHERE upload_id=? AND part_no=?`),
+			replacement.account, replacement.channel, fileID, u.ID, p.No); err != nil {
+			return err
+		}
+		return s.touchPlacement(ctx, tx, u.Owner, replacement.channel)
+	})
+	if err != nil {
+		return src, dst, err
+	}
+	p.Account, p.Channel, p.FileID = &replacement.account, &replacement.channel, fileID
+	p.Sending, p.SendFloor, p.SendScanNext = false, nil, nil
+	return replacement.source, tg.Peer{ChannelID: replacement.telegram}, nil
+}
+
+func (s *server) copyInRequest(w http.ResponseWriter, r *http.Request, u upload) {
+	result, err := s.completeCopy(r.Context(), u)
+	if err == nil && result != nil {
+		respond(w, http.StatusOK, map[string]any{"status": "completed", "node": result, "deduplicated": true})
+		return
+	}
+	respond(w, http.StatusAccepted, map[string]any{"status": "copy_pending", "deduplicated": true,
+		"upload_id": strconv.FormatInt(u.ID, 10), "expires_at": u.Expires})
+}
+
+func (s *server) copyNodes(w http.ResponseWriter, r *http.Request, auth user, _ string) {
+	var body struct {
+		IDs    []string `json:"ids"`
+		Target string   `json:"target_id"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	dest, err := strconv.ParseInt(body.Target, 10, 64)
+	if err != nil || dest < 0 || len(body.IDs) == 0 || len(body.IDs) > 500 {
+		problem(w, http.StatusBadRequest, "invalid_copy", "Invalid selection or destination")
+		return
+	}
+	var ids []int64
+	seen := make(map[int64]bool)
+	for _, raw := range body.IDs {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id < 1 || seen[id] {
+			problem(w, http.StatusBadRequest, "invalid_id", "Invalid or repeated node ID")
+			return
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	ctx := r.Context()
+	owner, _ := strconv.ParseInt(auth.ID, 10, 64)
+	result := preparedCopies{top: []node{}}
+	err = s.db.InTx(ctx, func(tx *sql.Tx) error {
+		if err := s.lockTree(ctx, tx, owner); err != nil {
+			return err
+		}
+		return s.prepareCopies(ctx, tx, owner, dest, ids, copyOptions{}, &result)
+	})
+	if errors.Is(err, errCopyUnavailable) {
+		problem(w, http.StatusConflict, "copy_unavailable", "No Telegram account can access both storage channels")
+		return
+	}
+	if err != nil {
+		uploadProblem(w, r, err)
+		return
+	}
+	for _, queued := range result.pending {
+		if !queued.top {
+			continue
+		}
+		n, err := s.completeCopy(ctx, queued.upload)
+		if err != nil {
+			problem(w, http.StatusServiceUnavailable, "copy_pending", "Telegram copy is queued for retry")
+			return
+		}
+		if n != nil {
+			result.top = append(result.top, *n)
+		}
+	}
+	respond(w, http.StatusOK, map[string]any{"nodes": result.top})
+}
+
+type copyOptions struct {
+	name    string
+	replace *int64 // existing file, replaced at commit
+	shallow bool
+}
+
+type queuedCopy struct {
+	upload upload
+	top    bool
+}
+
+type preparedCopies struct {
+	top     []node
+	pending []queuedCopy
+}
+
+// prepareCopies runs under the owner's tree lock. The worker and protocol
+// adapters share the same durable copy sessions and Telegram document IDs.
+func (s *server) prepareCopies(ctx context.Context, tx *sql.Tx, owner, dest int64, ids []int64, options copyOptions, result *preparedCopies) error {
+	type original struct {
+		node
+		oldParent int64
+		id        int64
+	}
+	defs, err := s.settingsFrom(ctx, tx)
+	if err != nil {
+		return err
+	}
+	limit := settingValue(defs, "channel-max-messages", defaultChannelMaxMessages)
+	now := time.Now().UTC()
+	parents, prefix, err := s.ancestors(ctx, tx, owner, dest)
+	if err != nil {
+		return err
+	}
+	quota, used, err := s.uploadQuota(ctx, tx, owner, now)
+	if err != nil {
+		return err
+	}
+	for _, root := range ids {
+		for _, entry := range parents {
+			if entry.ID == strconv.FormatInt(root, 10) {
+				return errCycle
+			}
+		}
+		rootNode, err := s.activeNode(ctx, tx, owner, root)
+		if err != nil {
+			return err
+		}
+		sourceParent, _ := strconv.ParseInt(*rootNode.Parent, 10, 64)
+		if _, _, err := s.ancestors(ctx, tx, owner, sourceParent); err != nil {
+			return err
+		}
+		if options.name != "" {
+			rootNode.Name = options.name
+		}
+		rows, err := tx.QueryContext(ctx, s.db.Rebind(subtree+`SELECT `+nodeFields+`
+			FROM nodes n JOIN subtree st ON st.id = n.id WHERE n.trashed_at IS NULL ORDER BY LENGTH(st.suffix), st.suffix`),
+			root, owner, owner)
+		if err != nil {
+			return err
+		}
+		var originals []original
+		for rows.Next() {
+			n, err := scanNode(rows)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			id, _ := strconv.ParseInt(n.ID, 10, 64)
+			oldParent, _ := strconv.ParseInt(*n.Parent, 10, 64)
+			if id == root {
+				n.Name = rootNode.Name
+			} else if options.shallow {
+				continue
+			}
+			originals = append(originals, original{node: n, id: id, oldParent: oldParent})
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		copied := make(map[int64]int64)
+		suffixes := make(map[int64]string)
+		for _, entry := range originals {
+			parent, ok := copied[entry.oldParent]
+			if entry.id == root {
+				parent, ok = dest, true
+			}
+			if !ok {
+				continue
+			}
+			suffix := suffixes[entry.oldParent] + "/" + entry.Name
+			if err := caption.ValidatePath(prefix + suffix); err != nil {
+				return err
+			}
+			suffixes[entry.id] = suffix
+			var target *int64
+			if parent != 0 {
+				target = &parent
+			}
+			var uid [16]byte
+			rand.Read(uid[:])
+			u := upload{UID: hex.EncodeToString(uid[:]), Owner: owner, Parent: target, Name: entry.Name, Size: entry.Size,
+				MTime: entry.Modified, Expires: now.Add(uploadTTL), State: "uploading"}
+			if entry.id == root {
+				u.Replace = options.replace
+			}
+			if err := s.reserveUploadName(ctx, tx, u, parent); err != nil {
+				return err
+			}
+			if entry.Kind == "dir" {
+				var id int64
+				if err := tx.QueryRowContext(ctx, s.db.Rebind(`INSERT INTO nodes (uid,user_id,parent_id,name,kind,created_at,modified_at)
+					VALUES (?,?,?,?,'dir',?,?) RETURNING id`), u.UID, owner, target, u.Name, now, u.MTime).Scan(&id); err != nil {
+					return err
+				}
+				copied[entry.id] = id
+				if entry.id == root {
+					n, err := s.activeNode(ctx, tx, owner, id)
+					if err != nil {
+						return err
+					}
+					result.top = append(result.top, n)
+				}
+				continue
+			}
+			if quota != nil && entry.Size > *quota-used {
+				return errQuota
+			}
+			used += entry.Size
+			ok, err = s.beginCopy(ctx, tx, entry.id, &u, now, limit)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return errCopyUnavailable
+			}
+			result.pending = append(result.pending, queuedCopy{upload: u, top: entry.id == root})
+		}
+	}
+	return nil
+}
+
+func (s *server) completeCopy(ctx context.Context, u upload) (*node, error) {
+	release, err := s.lockUpload(ctx, u.ID, true)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	current, err := s.uploadByID(ctx, u.Owner, u.ID)
+	if err != nil {
+		return nil, err
+	}
+	if current.State == "completed" {
+		n, err := s.completedNode(ctx, current)
+		return &n, err
+	}
+	if current.State != "uploading" || !current.Expires.After(time.Now()) {
+		return nil, sql.ErrNoRows
+	}
+	return s.copyUpload(ctx, current)
+}

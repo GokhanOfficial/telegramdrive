@@ -1,0 +1,463 @@
+// Package config loads TelegramDrive configuration from built-in defaults,
+// an optional YAML file and TELEGRAMDRIVE_* environment variables, in that
+// order of precedence (later sources win).
+package config
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/knadh/koanf/parsers/yaml"
+	"github.com/knadh/koanf/providers/confmap"
+	"github.com/knadh/koanf/providers/file"
+	"github.com/knadh/koanf/v2"
+)
+
+// EnvPrefix is the prefix every configuration environment variable carries.
+const EnvPrefix = "TELEGRAMDRIVE_"
+
+// Config is the fully resolved application configuration.
+type Config struct {
+	HTTP     HTTPConfig     `koanf:"http"`
+	Database DatabaseConfig `koanf:"database"`
+	DataDir  string         `koanf:"data-dir"`
+	Crypto   CryptoConfig   `koanf:"crypto"`
+	Telegram TelegramConfig `koanf:"telegram"`
+	Log      LogConfig      `koanf:"log"`
+	Spool    SpoolConfig    `koanf:"spool"`
+	Memory   MemoryConfig   `koanf:"memory"`
+	Runtime  RuntimeConfig  `koanf:"runtime"`
+	OIDC     OIDCConfig     `koanf:"oidc"`
+	Setup    SetupConfig    `koanf:"setup"`
+
+	DownloadCache DownloadCacheConfig `koanf:"download-cache"`
+
+	locked  map[string]bool
+	sources map[string]string
+}
+
+// HTTPConfig configures the HTTP listener.
+type HTTPConfig struct {
+	Address string `koanf:"address"`
+}
+
+// DatabaseConfig selects the database backend.
+type DatabaseConfig struct {
+	Driver string `koanf:"driver"` // "sqlite" or "postgres"
+	DSN    string `koanf:"dsn"`
+}
+
+// CryptoConfig locates the master key and controls unlock behaviour.
+type CryptoConfig struct {
+	KeyFile       string `koanf:"key-file"`
+	RequireUnlock bool   `koanf:"require-unlock"`
+}
+
+// TelegramConfig configures the Telegram storage backend.
+type TelegramConfig struct {
+	Backend string `koanf:"backend"` // "remote" or "fake"
+	AppID   int    `koanf:"app-id"`
+	AppHash string `koanf:"app-hash"`
+	Proxy   string `koanf:"proxy"`
+}
+
+// LogConfig configures logging.
+type LogConfig struct {
+	Level string `koanf:"level"` // "debug", "info", "warn" or "error"
+}
+
+// SpoolConfig configures the optional on-disk upload spool.
+type SpoolConfig struct {
+	Enabled  bool   `koanf:"enabled"`
+	Dir      string `koanf:"dir"`
+	MaxBytes int64  `koanf:"max-bytes"`
+}
+
+// DownloadCacheConfig bounds the optional on-disk download window cache.
+type DownloadCacheConfig struct {
+	MaxBytes     int64 `koanf:"max-bytes"`
+	MinFreeBytes int64 `koanf:"min-free-bytes"`
+}
+
+// UploadSlotBytes is the buffer budget for one streaming Telegram part.
+const UploadSlotBytes = 20 << 20
+
+// MemoryConfig bounds in-memory buffering.
+type MemoryConfig struct {
+	UploadBufferBytes int64 `koanf:"upload-buffer-bytes"`
+}
+
+// RuntimeConfig supplies defaults or operator-locked values for settings
+// that can otherwise be changed in the admin panel.
+type RuntimeConfig struct {
+	DownloadPrefetch   int    `koanf:"download-prefetch"`
+	ChannelMaxMessages int64  `koanf:"channel-max-messages"`
+	PartBytes          int64  `koanf:"part-bytes"`
+	ChunkBytes         int64  `koanf:"chunk-bytes"`
+	DedupMinBytes      int64  `koanf:"dedup-min-bytes"`
+	UploadConcurrency  int    `koanf:"upload-concurrency"`
+	TrashDays          int    `koanf:"trash-days"`
+	CaptionMode        string `koanf:"caption-mode"`
+	BackupHours        int    `koanf:"backup-hours"`
+	BackupKeep         int    `koanf:"backup-keep"`
+}
+
+// OIDCConfig configures optional OpenID Connect (OIDC) sign-in.
+type OIDCConfig struct {
+	Enabled              bool   `koanf:"enabled"`
+	Issuer               string `koanf:"issuer"`
+	ClientID             string `koanf:"client-id"`
+	ClientSecret         string `koanf:"client-secret"`
+	RedirectURL          string `koanf:"redirect-url"`
+	DisplayName          string `koanf:"display-name"`
+	Scopes               string `koanf:"scopes"`
+	AutoRegister         bool   `koanf:"auto-register"`
+	DisablePasswordLogin bool   `koanf:"disable-password-login"`
+}
+
+// SetupConfig configures optional initial administrator setup controls.
+type SetupConfig struct {
+	Token string `koanf:"token"`
+}
+
+// Default file names placed under the data directory when the corresponding
+// path is not configured explicitly.
+const (
+	defaultSQLiteFile = "telegramdrive.db"
+	defaultKeyFile    = "master.key"
+)
+
+func defaults() map[string]any {
+	return map[string]any{
+		"http.address":                 "127.0.0.1:8080",
+		"database.driver":              "sqlite",
+		"database.dsn":                 "",
+		"data-dir":                     "./data",
+		"crypto.key-file":              "",
+		"crypto.require-unlock":        false,
+		"telegram.backend":             "remote",
+		"telegram.app-id":              0,
+		"telegram.app-hash":            "",
+		"telegram.proxy":               "",
+		"log.level":                    "info",
+		"spool.enabled":                false,
+		"spool.dir":                    "",
+		"spool.max-bytes":              int64(5 << 30),
+		"memory.upload-buffer-bytes":   int64(256 << 20),
+		"runtime.download-prefetch":    2,
+		"runtime.channel-max-messages": int64(1_000_000),
+		"runtime.part-bytes":           int64(2000 << 20),
+		"runtime.chunk-bytes":          int64(16 << 20),
+		"runtime.dedup-min-bytes":      int64(50_000_000),
+		"runtime.upload-concurrency":   3,
+		"runtime.trash-days":           30,
+		"runtime.caption-mode":         "plain",
+		"runtime.backup-hours":         24,
+		"runtime.backup-keep":          7,
+		"oidc.enabled":                 false,
+		"oidc.issuer":                  "",
+		"oidc.client-id":               "",
+		"oidc.client-secret":           "",
+		"oidc.redirect-url":            "",
+		"oidc.display-name":            "SSO",
+		"oidc.scopes":                  "openid profile email",
+		"oidc.auto-register":           true,
+		"oidc.disable-password-login":  false,
+		"setup.token":                  "",
+
+		"download-cache.max-bytes":      int64(0),
+		"download-cache.min-free-bytes": int64(0),
+	}
+}
+
+// Load resolves the configuration. An empty path skips the file layer; a
+// non-empty path must point to a readable YAML file. Keys set by the file or
+// by the environment are recorded and reported by Locked.
+func Load(path string) (*Config, error) {
+	known := knownKeys()
+	locked := make(map[string]bool)
+
+	k := koanf.New(".")
+	if err := k.Load(confmap.Provider(defaults(), "."), nil); err != nil {
+		return nil, fmt.Errorf("config: load defaults: %w", err)
+	}
+
+	if path != "" {
+		if err := loadFile(k, path, known, locked); err != nil {
+			return nil, err
+		}
+	}
+	if err := loadEnv(k, os.Environ(), known, locked); err != nil {
+		return nil, err
+	}
+
+	cfg := &Config{}
+	if err := k.UnmarshalWithConf("", cfg, koanf.UnmarshalConf{Tag: "koanf"}); err != nil {
+		return nil, fmt.Errorf("config: %w", err)
+	}
+	cfg.locked = locked
+	cfg.sources = make(map[string]string)
+	for key := range locked {
+		cfg.sources[key] = "file"
+		if _, ok := os.LookupEnv(EnvPrefix + envSuffix(key)); ok {
+			cfg.sources[key] = "env"
+		}
+	}
+	cfg.deriveDefaults()
+
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// loadFile merges the known keys of a YAML file into k. Unknown keys are
+// rejected so that typos do not silently fall back to defaults.
+func loadFile(k *koanf.Koanf, path string, known map[string]reflect.Kind, locked map[string]bool) error {
+	fk := koanf.New(".")
+	if err := fk.Load(file.Provider(path), yaml.Parser()); err != nil {
+		return fmt.Errorf("config: read %s: %w", path, err)
+	}
+
+	var errs []error
+	for _, key := range fk.Keys() {
+		val := fk.Get(key)
+		if _, ok := known[key]; !ok {
+			// A section with all keys commented out parses as null or {}.
+			if isEmptySection(val) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("config: %s: unknown key %q", path, key))
+			continue
+		}
+		if err := k.Set(key, val); err != nil {
+			errs = append(errs, fmt.Errorf("config: %s: set %s: %w", path, key, err))
+			continue
+		}
+		locked[key] = true
+	}
+	return errors.Join(errs...)
+}
+
+func isEmptySection(v any) bool {
+	if v == nil {
+		return true
+	}
+	m, ok := v.(map[string]any)
+	return ok && len(m) == 0
+}
+
+// loadEnv applies TELEGRAMDRIVE_* variables. Each known key is normalised
+// (dots and dashes become underscores, upper-cased) and matched exactly
+// against the variable name without its prefix.
+func loadEnv(k *koanf.Koanf, environ []string, known map[string]reflect.Kind, locked map[string]bool) error {
+	byEnv := make(map[string]string, len(known))
+	for key := range known {
+		byEnv[EnvPrefix+envSuffix(key)] = key
+	}
+
+	slices.Sort(environ)
+	var errs []error
+	for _, kv := range environ {
+		name, raw, _ := strings.Cut(kv, "=")
+		if !strings.HasPrefix(name, EnvPrefix) {
+			continue
+		}
+		key, ok := byEnv[name]
+		if !ok {
+			errs = append(errs, fmt.Errorf("config: environment variable %s does not match any configuration key", name))
+			continue
+		}
+		val, err := parseEnvValue(known[key], raw)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("config: environment variable %s: invalid value %q for %s: %w", name, raw, key, err))
+			continue
+		}
+		if err := k.Set(key, val); err != nil {
+			errs = append(errs, fmt.Errorf("config: environment variable %s: set %s: %w", name, key, err))
+			continue
+		}
+		locked[key] = true
+	}
+	return errors.Join(errs...)
+}
+
+func envSuffix(key string) string {
+	return strings.ToUpper(strings.NewReplacer(".", "_", "-", "_").Replace(key))
+}
+
+func parseEnvValue(kind reflect.Kind, raw string) (any, error) {
+	switch kind {
+	case reflect.String:
+		return raw, nil
+	case reflect.Bool:
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			return nil, errors.New("expected a boolean (true or false)")
+		}
+		return v, nil
+	case reflect.Int, reflect.Int64:
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return nil, errors.New("expected an integer")
+		}
+		return v, nil
+	default:
+		return nil, fmt.Errorf("unsupported field kind %s", kind)
+	}
+}
+
+// knownKeys walks Config's koanf tags and returns every leaf key with its kind.
+func knownKeys() map[string]reflect.Kind {
+	keys := make(map[string]reflect.Kind)
+	var walk func(t reflect.Type, prefix string)
+	walk = func(t reflect.Type, prefix string) {
+		for f := range t.Fields() {
+			tag := f.Tag.Get("koanf")
+			if tag == "" || !f.IsExported() {
+				continue
+			}
+			if f.Type.Kind() == reflect.Struct {
+				walk(f.Type, prefix+tag+".")
+				continue
+			}
+			keys[prefix+tag] = f.Type.Kind()
+		}
+	}
+	walk(reflect.TypeFor[Config](), "")
+	return keys
+}
+
+// deriveDefaults fills paths that default to locations under DataDir.
+func (c *Config) deriveDefaults() {
+	if c.Database.DSN == "" && c.Database.Driver == "sqlite" {
+		c.Database.DSN = filepath.Join(c.DataDir, defaultSQLiteFile)
+	}
+	if c.Crypto.KeyFile == "" {
+		c.Crypto.KeyFile = filepath.Join(c.DataDir, defaultKeyFile)
+	}
+}
+
+// Validate reports every invalid setting, naming each offending key.
+func (c *Config) Validate() error {
+	var errs []error
+	bad := func(key, format string, args ...any) {
+		errs = append(errs, fmt.Errorf("config: %s: %s", key, fmt.Sprintf(format, args...)))
+	}
+
+	if c.HTTP.Address == "" {
+		bad("http.address", "must not be empty")
+	}
+	switch c.Database.Driver {
+	case "sqlite", "postgres":
+		if c.Database.DSN == "" {
+			bad("database.dsn", "must be set when database.driver is %q", c.Database.Driver)
+		}
+	default:
+		bad("database.driver", "unsupported driver %q (want sqlite or postgres)", c.Database.Driver)
+	}
+	if c.DataDir == "" {
+		bad("data-dir", "must not be empty")
+	}
+	switch c.Telegram.Backend {
+	case "remote", "fake":
+	default:
+		bad("telegram.backend", "unsupported backend %q (want remote or fake)", c.Telegram.Backend)
+	}
+	if c.Telegram.AppID < 0 {
+		bad("telegram.app-id", "must not be negative")
+	}
+	switch c.Log.Level {
+	case "debug", "info", "warn", "error":
+	default:
+		bad("log.level", "unsupported level %q (want debug, info, warn or error)", c.Log.Level)
+	}
+	if c.Spool.Enabled && c.Spool.Dir == "" {
+		bad("spool.dir", "must be set when spool.enabled is true")
+	}
+	if c.Spool.MaxBytes <= 0 {
+		bad("spool.max-bytes", "must be positive")
+	}
+	if c.Memory.UploadBufferBytes < UploadSlotBytes {
+		bad("memory.upload-buffer-bytes", "must fit one upload slot (%d bytes)", UploadSlotBytes)
+	}
+	if c.DownloadCache.MaxBytes < 0 {
+		bad("download-cache.max-bytes", "must not be negative")
+	}
+	if c.DownloadCache.MinFreeBytes < 0 {
+		bad("download-cache.min-free-bytes", "must not be negative")
+	}
+	if c.Runtime.DownloadPrefetch < 0 || c.Runtime.DownloadPrefetch > 4 {
+		bad("runtime.download-prefetch", "must be within 0–4")
+	}
+	if c.Runtime.ChannelMaxMessages < 1 || c.Runtime.ChannelMaxMessages > 2_000_000_000 {
+		bad("runtime.channel-max-messages", "must be within 1–2000000000")
+	}
+	if c.Runtime.PartBytes < 16<<20 || c.Runtime.PartBytes > 2000<<20 {
+		bad("runtime.part-bytes", "must be within 16–2000 MiB")
+	}
+	if c.Runtime.ChunkBytes < 8<<20 || c.Runtime.ChunkBytes > 64<<20 || c.Runtime.ChunkBytes%(8<<20) != 0 {
+		bad("runtime.chunk-bytes", "must be an 8 MiB multiple from 8 to 64 MiB")
+	}
+	if c.Runtime.DedupMinBytes < 0 || c.Runtime.DedupMinBytes > 1<<40 {
+		bad("runtime.dedup-min-bytes", "must be within 0–1 TiB")
+	}
+	if c.Runtime.UploadConcurrency < 1 || c.Runtime.UploadConcurrency > 8 {
+		bad("runtime.upload-concurrency", "must be within 1–8")
+	}
+	if c.Runtime.TrashDays < 1 || c.Runtime.TrashDays > 365 {
+		bad("runtime.trash-days", "must be within 1–365")
+	}
+	if c.Runtime.CaptionMode != "plain" && c.Runtime.CaptionMode != "encrypted" {
+		bad("runtime.caption-mode", "must be plain or encrypted")
+	}
+	if c.Runtime.BackupHours < 0 || c.Runtime.BackupHours > 168 || c.Runtime.BackupKeep < 1 || c.Runtime.BackupKeep > 30 {
+		bad("runtime.backup-hours", "must be within 0–168 with 1–30 retained copies")
+	}
+	if c.OIDC.Enabled {
+		if !isHTTPURL(c.OIDC.Issuer) {
+			bad("oidc.issuer", "must be an http(s) URL when oidc.enabled is true")
+		}
+		if strings.TrimSpace(c.OIDC.ClientID) == "" {
+			bad("oidc.client-id", "must not be empty when oidc.enabled is true")
+		}
+		if strings.TrimSpace(c.OIDC.ClientSecret) == "" {
+			bad("oidc.client-secret", "must not be empty when oidc.enabled is true")
+		}
+		if !isHTTPURL(c.OIDC.RedirectURL) {
+			bad("oidc.redirect-url", "must be an http(s) URL when oidc.enabled is true")
+		}
+		if strings.TrimSpace(c.OIDC.DisplayName) == "" {
+			bad("oidc.display-name", "must not be empty when oidc.enabled is true")
+		}
+	} else if c.OIDC.DisablePasswordLogin {
+		bad("oidc.disable-password-login", "cannot be true when oidc.enabled is false")
+	}
+	return errors.Join(errs...)
+}
+
+func isHTTPURL(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+// Source reports the configuration layer that locked a setting, if any.
+func (c *Config) Source(key string) string { return c.sources[key] }
+
+// Locked returns the set of keys explicitly set by the config file or the
+// environment. The returned map is a copy.
+func (c *Config) Locked() map[string]bool {
+	return maps.Clone(c.locked)
+}

@@ -70,7 +70,8 @@ func TestS3Rclone(t *testing.T) {
 			return out
 		}
 		root := "tgdtest:drive"
-		object := root + "/My files/space + & %.bin"
+		const key = "My files/space + & % Junqueiraâ\u0080\u0099s.epub"
+		object := root + "/" + key
 		small := bytes.Repeat([]byte("S3 single payload\n"), 1000)
 		big := bytes.Repeat([]byte("S3 multipart payload\n"), 370000)
 		local := filepath.Join(t.TempDir(), "source.bin")
@@ -98,7 +99,7 @@ func TestS3Rclone(t *testing.T) {
 			t.Fatal("rclone server-side copy changed content")
 		}
 		if got := string(run("lsf", root, "--recursive")); !strings.Contains(got, "My files/copy.bin\n") ||
-			!strings.Contains(got, "My files/space + & %.bin\n") {
+			!strings.Contains(got, key+"\n") {
 			t.Fatalf("rclone listing returned %q", got)
 		}
 		run("deletefile", copied)

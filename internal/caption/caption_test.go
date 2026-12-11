@@ -378,19 +378,39 @@ func TestTurkishCharacters(t *testing.T) {
 	}
 }
 
+func TestC1PathRoundTrip(t *testing.T) {
+	mk := testKey(t)
+	m := sampleMeta()
+	m.Path = "/Junqueiraâ\u0080\u0099s/Reklams\u008dz.pdf"
+	for _, mode := range []Mode{Plain, Encrypted} {
+		c, err := Encode(m, mode, mk)
+		if err != nil {
+			t.Fatalf("mode %v: %v", mode, err)
+		}
+		got, err := Parse(c, mk)
+		if err != nil || got != m {
+			t.Fatalf("mode %v: got %+v, want %+v (%v)", mode, got, m, err)
+		}
+	}
+}
+
 func TestNameRejectsControlAndSlash(t *testing.T) {
-	bad := []string{"a/b", "a\nb", "a\rb", "a\tb", "a\x00b", "a\x7fb", "a\u0085b", "", ".", "..",
+	bad := []string{"a/b", "a\x7fb", "a\u0085b", "", ".", "..",
 		strings.Repeat("a", 256), "bad\xffutf8",
 		// Telegram clients treat line and paragraph separators as line
 		// breaks, so they could rewrite the caption's path line.
-		"a b", "a b"}
+		"a\u2028b", "a\u2029b"}
+	for r := rune(0); r <= 0x1f; r++ {
+		bad = append(bad, "a"+string(r)+"b")
+	}
 	for _, name := range bad {
 		if err := ValidateName(name); !errors.Is(err, ErrNameInvalid) {
 			t.Errorf("ValidateName(%q) = %v, want ErrNameInvalid", name, err)
 		}
 	}
 	good := []string{"a", "...", ".hidden", "Çalışma Ğİ.txt", "😀", "with space ", strings.Repeat("a", 255),
-		strings.Repeat("ğ", 127),
+		strings.Repeat("ğ", 127), "Reklams\u008dz.pdf", "Junqueiraâ\u0080\u0099s.epub",
+		"a\u0080b", "a\u0084b", "a\u0086b", "a\u009fb",
 		// Format characters (Cf) build emoji: ZWJ sequences and the
 		// emoji-presentation variation selector must stay valid.
 		"👨‍👩‍👧.jpg", "❤️.png"}
@@ -490,6 +510,7 @@ func TestEncodeRejectsInvalidMeta(t *testing.T) {
 		"user with space":   func(m *Meta) { m.User = "al ice" },
 		"user with =":       func(m *Meta) { m.User = "a=b" },
 		"user with newline": func(m *Meta) { m.User = "a\nb" },
+		"user with C1":      func(m *Meta) { m.User = "a\u008db" },
 		"empty user":        func(m *Meta) { m.User = "" },
 		"user too long":     func(m *Meta) { m.User = strings.Repeat("u", 33) },
 		"id with =":         func(m *Meta) { m.ID = "x=y" },

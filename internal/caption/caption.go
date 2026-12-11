@@ -191,9 +191,9 @@ func computeMaxPathLen() int {
 // in either mode.
 func MaxPathLen() int { return maxPathLen }
 
-// ValidateName checks one path component: non-empty, valid UTF-8, no '/', no
-// control characters, no line or paragraph separators (Zl, Zp), not "." or
-// "..", at most MaxNameLen bytes.
+// ValidateName checks one path component: non-empty, valid UTF-8, no '/',
+// ASCII controls, or line and paragraph separators, not "." or "..",
+// and at most MaxNameLen bytes.
 func ValidateName(name string) error {
 	switch {
 	case name == "":
@@ -209,13 +209,12 @@ func ValidateName(name string) error {
 		if r == '/' {
 			return fmt.Errorf("%w: contains '/'", ErrNameInvalid)
 		}
-		if unicode.IsControl(r) {
+		if r <= 0x1f || r == 0x7f {
 			return fmt.Errorf("%w: contains control character %U", ErrNameInvalid, r)
 		}
-		// Telegram clients treat U+2028/U+2029 as line breaks, which could
-		// rewrite the caption's path line. Other format characters (Cf, e.g.
-		// ZWJ and variation selectors in emoji) stay allowed.
-		if unicode.In(r, unicode.Zl, unicode.Zp) {
+		// Keep the caption path on one line. Allow the other C1 code points
+		// so names from legacy archives can be stored verbatim.
+		if r == '\u0085' || unicode.In(r, unicode.Zl, unicode.Zp) {
 			return fmt.Errorf("%w: contains line or paragraph separator %U", ErrNameInvalid, r)
 		}
 	}

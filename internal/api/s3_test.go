@@ -276,3 +276,41 @@ func TestS3Objects(t *testing.T) {
 		signed(t, "HEAD", key, "", "", nil, 200)
 	})
 }
+
+func TestS3C1Keys(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		f := newS3Fixture(t, database)
+		t.Cleanup(func() { _ = f.stop() })
+		const key = "Reklams\u008dz.pdf"
+		const escaped = "Reklams%C2%8Dz.pdf"
+		const copyPath = "/Junqueira%C3%A2%C2%80%C2%99s.epub"
+		const payload = "C1 object data"
+		f.signed(t, "PUT", "/"+escaped, payload, payload, nil, 200)
+		f.signed(t, "HEAD", "/"+escaped, "", "", nil, 200)
+		if got := f.signed(t, "GET", "/"+escaped, "", "", nil, 200).Body.String(); got != payload {
+			t.Fatalf("GET body = %q, want %q", got, payload)
+		}
+		for _, tc := range []struct{ query, key, encoding string }{
+			{"?list-type=2", key, ""},
+			{"?list-type=2&encoding-type=url", escaped, "url"},
+		} {
+			out := f.signed(t, "GET", tc.query+"&prefix=Reklams%C2%8D", "", "", nil, 200)
+			var listing struct {
+				EncodingType string
+				Keys         []string `xml:"Contents>Key"`
+			}
+			if err := xml.Unmarshal(out.Body.Bytes(), &listing); err != nil ||
+				listing.EncodingType != tc.encoding || !slices.Equal(listing.Keys, []string{tc.key}) {
+				t.Fatalf("ListObjectsV2 %s: got %+v (%v), want key %q with encoding %q", tc.query, listing, err, tc.key, tc.encoding)
+			}
+		}
+		f.signed(t, "PUT", copyPath, "", "", map[string]string{"X-Amz-Copy-Source": "drive/" + escaped}, 200)
+		if got := f.signed(t, "GET", copyPath, "", "", nil, 200).Body.String(); got != payload {
+			t.Fatalf("copied object body = %q, want %q", got, payload)
+		}
+		for _, path := range []string{"/" + escaped, copyPath} {
+			f.signed(t, "DELETE", path, "", "", nil, 204)
+			f.signed(t, "HEAD", path, "", "", nil, 404)
+		}
+	})
+}

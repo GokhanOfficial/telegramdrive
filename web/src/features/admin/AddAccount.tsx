@@ -291,13 +291,16 @@ function QRFlow({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
 
   const tokenLeft = view?.token_expires_at ? Math.max(0, (new Date(view.token_expires_at).getTime() - now) / 1000) : null;
   const attemptLeft = view ? Math.max(0, (new Date(view.expires_at).getTime() - now) / 1000) : null;
+  const showQrBox = !view || view.step === "starting" || view.step === "scan";
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-col items-center gap-4 rounded-xl border border-line bg-shelf p-5 sm:flex-row sm:items-start">
-        <div className="flex size-[216px] shrink-0 items-center justify-center rounded-xl bg-white">
-          {view?.step === "scan" && view.url ? <QRImage value={view.url} /> : <Spinner className="size-6" />}
-        </div>
-        <div className="min-w-0 text-sm">
+        {showQrBox && (
+          <div className="flex size-[216px] shrink-0 items-center justify-center rounded-xl bg-white">
+            {view?.step === "scan" && view.url ? <QRImage value={view.url} /> : <Spinner className="size-6" />}
+          </div>
+        )}
+        <div className="min-w-0 flex-1 text-sm">
           {(!view || view.step === "starting") && <p className="text-ink-2">{t("accounts.qrStarting")}</p>}
           {view?.step === "scan" && (
             <>

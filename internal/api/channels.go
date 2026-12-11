@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/GokhanOfficial/telegramdrive/internal/db"
 	"github.com/GokhanOfficial/telegramdrive/internal/jobs"
 	"github.com/GokhanOfficial/telegramdrive/internal/tg"
 	"github.com/GokhanOfficial/telegramdrive/internal/tg/gotd"
@@ -16,6 +17,57 @@ import (
 
 type channelAdminChecker interface {
 	ChannelAdmin(ctx context.Context, acct tg.AccountID, channel int64) (title string, hash int64, err error)
+}
+
+var errChannelInUse = errors.New("channel is used by files, unfinished uploads or vault publication")
+
+func (s *server) deleteChannel(w http.ResponseWriter, r *http.Request, _ user, _ string) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		problem(w, http.StatusBadRequest, "invalid_id", "Invalid channel ID")
+		return
+	}
+	s.vaultMu.Lock()
+	defer s.vaultMu.Unlock()
+	ctx := r.Context()
+	err = s.db.InTx(ctx, func(tx *sql.Tx) error {
+		query := "SELECT vault_sending FROM channels WHERE id = ?"
+		if s.db.Dialect == db.Postgres {
+			// Prevent concurrent inserts of references to the channel.
+			query += " FOR UPDATE"
+		}
+		var sending bool
+		if err := tx.QueryRowContext(ctx, s.db.Rebind(query), id).Scan(&sending); err != nil {
+			return err
+		}
+		if sending {
+			return errChannelInUse
+		}
+		var inUse bool
+		if err := tx.QueryRowContext(ctx, s.db.Rebind(`SELECT
+			EXISTS (SELECT 1 FROM file_parts WHERE channel_id = ?) OR
+			EXISTS (SELECT 1 FROM upload_parts p JOIN upload_sessions u ON u.id = p.upload_id
+				WHERE p.channel_id = ? AND u.state <> 'completed')`), id, id).Scan(&inUse); err != nil {
+			return err
+		}
+		if inUse {
+			return errChannelInUse
+		}
+		if _, err := tx.ExecContext(ctx, s.db.Rebind(`DELETE FROM upload_parts WHERE channel_id = ?
+			AND upload_id IN (SELECT id FROM upload_sessions WHERE state = 'completed')`), id); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, s.db.Rebind("DELETE FROM channels WHERE id = ?"), id)
+		return err
+	})
+	switch {
+	case errors.Is(err, errChannelInUse):
+		problem(w, http.StatusConflict, "channel_in_use", "Channel is used by files, unfinished uploads or vault publication")
+	case err != nil:
+		failed(w, r, err)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
 }
 
 type channelAccountRef struct {

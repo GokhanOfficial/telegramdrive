@@ -135,6 +135,81 @@ func (s *server) createUser(w http.ResponseWriter, r *http.Request, _ user, _ st
 }
 
 var errLastAdmin = errors.New("at least one active administrator is required")
+var errUserInUse = errors.New("user owns files, channels or unfinished uploads")
+
+func (s *server) deleteUser(w http.ResponseWriter, r *http.Request, u user, _ string) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		problem(w, http.StatusBadRequest, "invalid_id", "Invalid user ID")
+		return
+	}
+	if strconv.FormatInt(id, 10) == u.ID {
+		problem(w, http.StatusBadRequest, "cannot_delete_self", "You cannot delete your own account")
+		return
+	}
+	ctx := r.Context()
+	err = s.db.InTx(ctx, func(tx *sql.Tx) error {
+		if s.db.Dialect == db.Postgres {
+			// Serialize the last-admin check with role and status changes.
+			if _, err := tx.ExecContext(ctx, "LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+				return err
+			}
+		}
+		if err := s.lockTree(ctx, tx, id); err != nil {
+			return err
+		}
+		var activeAdmin bool
+		if err := tx.QueryRowContext(ctx, s.db.Rebind("SELECT role = 'admin' AND disabled_at IS NULL FROM users WHERE id = ?"),
+			id).Scan(&activeAdmin); err != nil {
+			return err
+		}
+		if activeAdmin {
+			var otherAdmin bool
+			if err := tx.QueryRowContext(ctx, s.db.Rebind(`SELECT EXISTS (SELECT 1 FROM users
+				WHERE role = 'admin' AND disabled_at IS NULL AND id <> ?)`), id).Scan(&otherAdmin); err != nil {
+				return err
+			}
+			if !otherAdmin {
+				return errLastAdmin
+			}
+		}
+		// Root ID 0 is virtual. Rows with a NULL parent are real top-level entries.
+		var inUse bool
+		if err := tx.QueryRowContext(ctx, s.db.Rebind(`SELECT
+			EXISTS (SELECT 1 FROM nodes WHERE user_id = ?) OR
+			EXISTS (SELECT 1 FROM channels WHERE owner_user_id = ?) OR
+			EXISTS (SELECT 1 FROM upload_sessions WHERE user_id = ? AND state <> 'completed')`),
+			id, id, id).Scan(&inUse); err != nil {
+			return err
+		}
+		if inUse {
+			return errUserInUse
+		}
+		for _, query := range []string{
+			`DELETE FROM upload_parts WHERE upload_id IN
+				(SELECT id FROM upload_sessions WHERE user_id = ? AND state = 'completed')`,
+			"DELETE FROM upload_sessions WHERE user_id = ? AND state = 'completed'",
+			"DELETE FROM invites WHERE used_by = ?",
+			// Sessions, application passwords, S3 credentials and OIDC identities cascade.
+			"DELETE FROM users WHERE id = ?",
+		} {
+			if _, err := tx.ExecContext(ctx, s.db.Rebind(query), id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	switch {
+	case errors.Is(err, errLastAdmin):
+		problem(w, http.StatusConflict, "last_admin", "At least one active administrator is required")
+	case errors.Is(err, errUserInUse):
+		problem(w, http.StatusConflict, "user_in_use", "User owns files, channels or unfinished uploads")
+	case err != nil:
+		failed(w, r, err)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
 
 func (s *server) updateUser(w http.ResponseWriter, r *http.Request, _ user, _ string) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)

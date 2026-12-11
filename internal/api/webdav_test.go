@@ -293,3 +293,40 @@ func testRcloneWebDAV(t *testing.T, handler http.Handler, testPassword string) {
 			copied.Load(), moved.Load(), ranged.Load(), chunked.Load())
 	}
 }
+
+func TestWebDAVRejectsInvalidUTF8Paths(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		handler, admin := phase1API(t, database, &config.Config{})
+		issued := phase1Request(t, handler, admin, "POST", "/api/auth/app-passwords",
+			`{"label":"dav","password":"`+phase1Password+`"}`, 201, "")
+		var credential struct{ Password string }
+		if err := json.Unmarshal(issued.Body.Bytes(), &credential); err != nil || credential.Password == "" {
+			t.Fatalf("invalid application password response: %v", err)
+		}
+		dav := func(method, path, destination string, status int) {
+			t.Helper()
+			request := httptest.NewRequest(method, path, nil)
+			request.SetBasicAuth("owner", credential.Password)
+			request.Header.Set("Depth", "0")
+			if destination != "" {
+				request.Header.Set("Destination", destination)
+			}
+			out := httptest.NewRecorder()
+			handler.ServeHTTP(out, request)
+			if out.Code != status {
+				t.Fatalf("%s %s, Destination %q: got %d, want %d: %s", method, path, destination, out.Code, status, out.Body)
+			}
+		}
+		dav("MKCOL", "/webdav/source", "", 201)
+		for _, invalid := range []string{"/webdav/%ff", "/webdav/%c3%28", "/webdav/Reklams%8dz.pdf"} {
+			for _, method := range []string{"PROPFIND", "GET", "PUT", "MKCOL", "DELETE"} {
+				dav(method, invalid, "", 400)
+			}
+			for _, method := range []string{"COPY", "MOVE"} {
+				dav(method, invalid, "/webdav/valid", 400)
+				dav(method, "/webdav/source", invalid, 400)
+			}
+		}
+		dav("PROPFIND", "/webdav/source", "", 207)
+	})
+}

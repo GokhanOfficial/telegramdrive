@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	tgcrypto "github.com/GokhanOfficial/telegramdrive/internal/crypto"
@@ -16,6 +18,26 @@ import (
 )
 
 const encryptionSetting = "setup.vault"
+
+func (s *server) vaultStatus(ctx context.Context) (bool, bool, error) {
+	var value string
+	err := s.db.QueryRowContext(ctx, s.db.Rebind("SELECT value_json FROM settings WHERE key = ?"), encryptionSetting).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	value = strings.TrimSpace(value)
+	enabled := value != "" && value != "null" && value != `""`
+	if !enabled || !s.crypto.RequireUnlock {
+		return enabled, false, nil
+	}
+	s.setupMu.Lock()
+	locked := s.unlockedKey == nil
+	s.setupMu.Unlock()
+	return enabled, locked, nil
+}
 
 func (s *server) setupStatus(w http.ResponseWriter, r *http.Request) {
 	var administrator, encryption, account, channel bool

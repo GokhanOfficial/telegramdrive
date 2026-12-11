@@ -46,6 +46,9 @@ export const auth = {
   /** Enrol (secret + code), replace (also current_code) or remove (secret:null + current_code). */
   totp: (body: { password: string; secret: string | null; code?: string; current_code?: string }) =>
     post<void>("/auth/totp", body),
+  /** Keeps this session; revokes other sessions, app passwords and S3 keys. */
+  changePassword: (body: { current_password: string; new_password: string; totp_code?: string }) =>
+    post<void>("/auth/password", body),
 };
 
 export type CredentialKind = "app-passwords" | "s3-credentials";
@@ -126,6 +129,7 @@ export const admin = {
     id: Id,
     body: Partial<{ role: Role; quota_bytes: number | null; disabled: boolean; password: string }>,
   ) => patch<AdminUser>(`/admin/users/${id}`, body),
+  deleteUser: (id: Id) => del(`/admin/users/${id}`),
   invites: () => get<{ invites: Invite[] }>("/admin/invites"),
   createInvite: (body: { role: Role; expires_in_hours: number }) => post<Invite>("/admin/invites", body),
   deleteInvite: (id: Id) => del(`/admin/invites/${id}`),
@@ -149,6 +153,8 @@ export const admin = {
   checkChannelAccess: (body?: { account_id?: Id; channel_id?: Id }) =>
     post<ChannelCheckSummary>("/admin/channels/check", body ?? {}),
   updateChannel: (id: Id, body: { active: boolean }) => patch<Channel>(`/admin/channels/${id}`, body),
+  /** Detaches the channel from TelegramDrive; the Telegram channel is untouched. */
+  deleteChannel: (id: Id) => del(`/admin/channels/${id}`),
   settings: () => get<{ settings: Setting[] }>("/admin/settings"),
   updateSettings: (values: Record<string, SettingValue>) =>
     patch<{ settings: Setting[] }>("/admin/settings", { values }),

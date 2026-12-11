@@ -23,6 +23,7 @@ const copyJob = "copy_file"
 var (
 	errCopyUnavailable = errors.New("no Telegram account can reach both channels")
 	errCopyPending     = errors.New("Telegram copy is queued for retry")
+	errCopySourceGone  = errors.New("copy source is missing")
 )
 
 type copyPart struct {
@@ -33,7 +34,7 @@ type copyPart struct {
 	hash, kind                 string
 }
 
-func (s *server) copyRoutes(ctx context.Context, tx *sql.Tx, source, owner, limit int64, only int, reuse *int64) ([]copyPart, error) {
+func (s *server) copyRoutes(ctx context.Context, tx *sql.Tx, source, owner, limit int64, only int, reuse *int64, includePaused bool) ([]copyPart, error) {
 	// Prefer a bot with rights in both channels. Reserve space for all parts
 	// together while holding the owner's tree lock.
 	rows, err := tx.QueryContext(ctx, s.db.Rebind(channelCapacity+`SELECT p.part_no,p.plain_offset,p.plain_size,p.stored_size,
@@ -46,9 +47,9 @@ func (s *server) copyRoutes(ctx context.Context, tx *sql.Tx, source, owner, limi
 		JOIN channel_capacity dst ON dst.id = dest.channel_id AND (dst.active = TRUE OR dst.id = ?)
 			AND dst.occupied < ? + CASE WHEN dst.id = ? THEN 1 ELSE 0 END
 		JOIN nodes n ON n.id = p.node_id AND (n.encrypted = FALSE OR dst.is_vault_published = TRUE)
-		WHERE p.node_id = ? AND (? = 0 OR p.part_no = ?) AND (a.paused_until IS NULL OR a.paused_until <= ?)
+		WHERE p.node_id = ? AND (? = 0 OR p.part_no = ?) AND (a.paused_until IS NULL OR a.paused_until <= ? OR ?)
 		ORDER BY p.part_no, CASE WHEN a.kind = 'bot' THEN 0 ELSE 1 END, dst.placement_seq, dst.id, a.id`),
-		owner, reuse, reuse, limit, reuse, source, only, only, time.Now().UTC())
+		owner, reuse, reuse, limit, reuse, source, only, only, time.Now().UTC(), includePaused)
 	if err != nil {
 		return nil, err
 	}
@@ -149,15 +150,17 @@ func (s *server) dedupSources(ctx context.Context, tx *sql.Tx, u upload, hash st
 	return sources, rows.Err()
 }
 
-func (s *server) beginCopy(ctx context.Context, tx *sql.Tx, source int64, u *upload, now time.Time, limit int64) (bool, error) {
-	var meta struct {
-		size       int64
-		header     []byte
-		hash       *string
-		mime, etag string
-		encrypted  bool
-		count      int
-	}
+type copySource struct {
+	size       int64
+	header     []byte
+	hash       *string
+	mime, etag string
+	encrypted  bool
+}
+
+func (s *server) planCopy(ctx context.Context, tx *sql.Tx, source, owner, limit int64, includePaused bool) (copySource, []copyPart, error) {
+	var meta copySource
+	var count int
 	query := `SELECT size,enc_header,content_hash,COALESCE(mime,''),COALESCE(s3_etag,''),
 		encrypted,(SELECT COUNT(*) FROM file_parts WHERE node_id = n.id)
 		FROM nodes n WHERE id = ? AND kind = 'file' AND trashed_at IS NULL`
@@ -165,19 +168,30 @@ func (s *server) beginCopy(ctx context.Context, tx *sql.Tx, source int64, u *upl
 		query += " FOR SHARE"
 	}
 	err := tx.QueryRowContext(ctx, s.db.Rebind(query), source).
-		Scan(&meta.size, &meta.header, &meta.hash, &meta.mime, &meta.etag, &meta.encrypted, &meta.count)
+		Scan(&meta.size, &meta.header, &meta.hash, &meta.mime, &meta.etag, &meta.encrypted, &count)
 	if errors.Is(err, sql.ErrNoRows) {
+		return meta, nil, errCopyUnavailable
+	}
+	if err != nil {
+		return meta, nil, err
+	}
+	routes, err := s.copyRoutes(ctx, tx, source, owner, limit, 0, nil, includePaused)
+	if err != nil {
+		return meta, nil, err
+	}
+	if len(routes) != count || (meta.size > 0 && count == 0) {
+		return meta, nil, errCopyUnavailable
+	}
+	return meta, routes, nil
+}
+
+func (s *server) beginCopy(ctx context.Context, tx *sql.Tx, source int64, u *upload, now time.Time, limit int64) (bool, error) {
+	meta, routes, err := s.planCopy(ctx, tx, source, u.Owner, limit, false)
+	if errors.Is(err, errCopyUnavailable) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
-	}
-	routes, err := s.copyRoutes(ctx, tx, source, u.Owner, limit, 0, nil)
-	if err != nil {
-		return false, err
-	}
-	if len(routes) != meta.count || (meta.size > 0 && meta.count == 0) {
-		return false, nil
 	}
 	u.Size, u.Header, u.MIME, u.Encrypted = meta.size, meta.header, meta.mime, meta.encrypted
 	u.ContentHash, u.CopySource, u.S3ETag = meta.hash, &source, meta.etag
@@ -188,18 +202,25 @@ func (s *server) beginCopy(ctx context.Context, tx *sql.Tx, source int64, u *upl
 	if err != nil {
 		return false, err
 	}
+	if err := s.reserveCopyParts(ctx, tx, *u, routes); err != nil {
+		return false, err
+	}
+	_, err = s.jobs.EnqueueTx(ctx, tx, copyJob, copyPayload{u.ID, u.Owner}, jobs.Dedupe(copyJob+":"+strconv.FormatInt(u.ID, 10)))
+	return err == nil, err
+}
+
+func (s *server) reserveCopyParts(ctx context.Context, tx *sql.Tx, u upload, routes []copyPart) error {
 	for _, route := range routes {
 		if _, err := tx.ExecContext(ctx, s.db.Rebind(`INSERT INTO upload_parts
 			(upload_id,part_no,tg_file_id,pieces_total,plain_offset,plain_size,stored_size,account_id,channel_id,part_hash)
 			VALUES (?,?,?,0,?,?,?,?,?,?)`), u.ID, route.no, s.storage.NewUploadID(), route.offset, route.size, route.stored, route.account, route.channel, route.hash); err != nil {
-			return false, err
+			return err
 		}
 		if err := s.touchPlacement(ctx, tx, u.Owner, route.channel); err != nil {
-			return false, err
+			return err
 		}
 	}
-	_, err = s.jobs.EnqueueTx(ctx, tx, copyJob, copyPayload{u.ID, u.Owner}, jobs.Dedupe(copyJob+":"+strconv.FormatInt(u.ID, 10)))
-	return err == nil, err
+	return nil
 }
 
 type copyPayload struct{ Upload, Owner int64 }
@@ -221,11 +242,118 @@ func (s *server) runCopy(ctx context.Context, job *jobs.Job) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.copyUpload(ctx, u)
-	if errors.Is(err, errCopyUnavailable) || errors.Is(err, errVaultPending) {
-		return jobs.RetryAfter{At: time.Now().Add(accounts.ReservationRetry), Cause: err}
+	failedSources := make(map[int64]bool)
+	for {
+		_, err := s.copyUpload(ctx, u)
+		switch {
+		case errors.Is(err, errCopySourceGone):
+			failedSources[*u.CopySource] = true
+			if replaceErr := s.replaceCopySource(ctx, &u, failedSources); replaceErr != nil {
+				if errors.Is(replaceErr, errCopyUnavailable) {
+					return jobs.Permanent{Cause: err}
+				}
+				return retryAccountJob(replaceErr)
+			}
+		case errors.Is(err, errCopyUnavailable), errors.Is(err, errVaultPending):
+			return jobs.RetryAfter{At: time.Now().Add(accounts.ReservationRetry), Cause: err}
+		default:
+			return retryAccountJob(err)
+		}
 	}
-	return retryAccountJob(err)
+}
+
+// replaceCopySource runs under the upload lock. Different sources can have
+// different part boundaries and encryption headers. Switch the source,
+// replace all reservations, and queue cleanup of old posts atomically.
+func (s *server) replaceCopySource(ctx context.Context, u *upload, failedSources map[int64]bool) error {
+	if u.ContentHash == nil {
+		return errCopyUnavailable
+	}
+	var selected int64
+	var header []byte
+	err := s.db.InTx(ctx, func(tx *sql.Tx) error {
+		if err := s.lockTree(ctx, tx, u.Owner); err != nil {
+			return err
+		}
+		defs, err := s.settingsFrom(ctx, tx)
+		if err != nil {
+			return err
+		}
+		limit := settingValue(defs, "channel-max-messages", defaultChannelMaxMessages)
+		sources, err := s.dedupSources(ctx, tx, *u, *u.ContentHash)
+		if err != nil {
+			return err
+		}
+		// Release the old reservations before planning so their capacity
+		// is available to the replacement. Roll back if none can be used.
+		now := time.Now().UTC()
+		if err := s.resetCopyParts(ctx, tx, *u, now); err != nil {
+			return err
+		}
+		// Prefer a route available now. A paused account can still hold a
+		// reservation, and selectCopyRoute will retry after its pause.
+		for _, includePaused := range []bool{false, true} {
+			for _, source := range sources {
+				if failedSources[source] {
+					continue
+				}
+				meta, routes, err := s.planCopy(ctx, tx, source, u.Owner, limit, includePaused)
+				if errors.Is(err, errCopyUnavailable) {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				if err := s.reserveCopyParts(ctx, tx, *u, routes); err != nil {
+					return err
+				}
+				selected, header = source, meta.header
+				_, err = tx.ExecContext(ctx, s.db.Rebind(`UPDATE upload_sessions SET copy_source_id = ?, enc_header = ?, updated_at = ?
+					WHERE id = ?`), selected, header, now, u.ID)
+				return err
+			}
+		}
+		return errCopyUnavailable
+	})
+	if err == nil {
+		u.CopySource, u.Header = &selected, header
+	}
+	return err
+}
+
+func (s *server) resetCopyParts(ctx context.Context, tx *sql.Tx, u upload, now time.Time) error {
+	var posted, uncertain bool
+	if err := tx.QueryRowContext(ctx, s.db.Rebind(`SELECT
+		EXISTS (SELECT 1 FROM upload_parts WHERE upload_id = ? AND message_id IS NOT NULL),
+		EXISTS (SELECT 1 FROM upload_parts WHERE upload_id = ? AND message_id IS NULL AND sending = TRUE)`),
+		u.ID, u.ID).Scan(&posted, &uncertain); err != nil {
+		return err
+	}
+	if uncertain {
+		return tg.ErrOutcomeUnknown
+	}
+	if posted {
+		// The expiry worker can delete these posts by their recorded IDs.
+		// Its cancelled session keeps the channel references until cleanup.
+		var uid [16]byte
+		rand.Read(uid[:])
+		var cleanupID int64
+		if err := tx.QueryRowContext(ctx, s.db.Rebind(`INSERT INTO upload_sessions
+			(uid,user_id,name,size,state,created_at,updated_at,expires_at)
+			VALUES (?,?,?,0,'cancelled',?,?,?) RETURNING id`),
+			hex.EncodeToString(uid[:]), u.Owner, u.Name, now, now, now).Scan(&cleanupID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, s.db.Rebind(`UPDATE upload_parts SET upload_id = ?
+			WHERE upload_id = ? AND message_id IS NOT NULL`), cleanupID, u.ID); err != nil {
+			return err
+		}
+		if _, err := s.jobs.EnqueueTx(ctx, tx, expiredUploadJob, nil, jobs.Dedupe(expiredUploadJob)); err != nil {
+			return err
+		}
+	}
+	_, err := tx.ExecContext(ctx, s.db.Rebind("DELETE FROM upload_parts WHERE upload_id = ?"), u.ID)
+	return err
 }
 
 func (s *server) copyUpload(ctx context.Context, u upload) (*node, error) {
@@ -270,9 +398,19 @@ func (s *server) copyUpload(ctx context.Context, u upload) (*node, error) {
 			if !errors.Is(err, errPostedPartNotFound) {
 				return nil, err
 			}
+			if _, err := s.db.ExecContext(ctx, s.db.Rebind(`UPDATE upload_parts
+				SET sending=FALSE,send_floor=NULL,send_scan_next=NULL WHERE upload_id=? AND part_no=?`), u.ID, p.No); err != nil {
+				return nil, err
+			}
+			p.Sending = false
+			p.SendFloor = nil
+			p.SendScanNext = nil
 		}
 		source, dst, err := s.selectCopyRoute(ctx, u, &p)
 		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, errors.Join(errCopySourceGone, err)
+			}
 			return nil, err
 		}
 		acct := tg.AccountID(*p.Account)
@@ -325,6 +463,11 @@ func (s *server) copyUpload(ctx context.Context, u upload) (*node, error) {
 				})
 			}
 			cancel()
+			var channelErr tg.ChannelError
+			if resetErr == nil && !errors.Is(err, tg.ErrOutcomeUnknown) && errors.Is(err, tg.ErrNotFound) &&
+				(!errors.As(err, &channelErr) || channelErr.ChannelID == source.Channel) {
+				err = errors.Join(errCopySourceGone, err)
+			}
 			return nil, errors.Join(err, reportErr, resetErr)
 		}
 		if err := s.recordPostedPart(ctx, u, &p, ph, msg); err != nil {
@@ -372,7 +515,7 @@ func (s *server) selectCopyRoute(ctx context.Context, u upload, p *uploadPart) (
 			return err
 		}
 		limit := settingValue(defs, "channel-max-messages", defaultChannelMaxMessages)
-		routes, err := s.copyRoutes(ctx, tx, *u.CopySource, u.Owner, limit, p.No, p.Channel)
+		routes, err := s.copyRoutes(ctx, tx, *u.CopySource, u.Owner, limit, p.No, p.Channel, false)
 		if err != nil {
 			return err
 		}

@@ -384,6 +384,30 @@ func (q *Queue) Complete(ctx context.Context, id int64, owner string) error {
 		`UPDATE jobs SET state = 'done', lease_until = NULL, finished_at = ?`, q.now())
 }
 
+// PruneDone removes successful jobs that finished before the retention window
+// in bounded batches so large backlogs do not hold long write locks.
+func (q *Queue) PruneDone(ctx context.Context, olderThan time.Duration) (int64, error) {
+	cutoff := q.now().Add(-olderThan)
+	const batchSize = 1000
+	var total int64
+	for {
+		result, err := q.db.ExecContext(ctx, q.db.Rebind(`DELETE FROM jobs WHERE id IN (
+			SELECT id FROM jobs WHERE state = 'done' AND finished_at IS NOT NULL AND finished_at < ? LIMIT ?
+		)`), cutoff, batchSize)
+		if err != nil {
+			return total, err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return total, err
+		}
+		total += n
+		if n < batchSize {
+			return total, nil
+		}
+	}
+}
+
 // Fail records a failed run of owner's job id: attempts is incremented,
 // cause stored in last_error and the job rescheduled as pending at retryAt.
 // Deciding when a job has failed too often is the caller's business (see

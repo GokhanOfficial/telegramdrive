@@ -508,7 +508,7 @@ func (s *Storage) clientOptions(a *account, creds Credentials, resolver dcs.Reso
 	}
 	opts := telegram.Options{
 		Resolver: resolver,
-		Logger:   logslog.New(s.log.With("account", a.id)),
+		Logger:   logslog.New(slog.New(telegramLogHandler{s.log.With("account", a.id).Handler()})),
 		SessionStorage: &sessionStore{data: creds.Session, save: func(ctx context.Context, b []byte) error {
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -547,6 +547,21 @@ func (s *Storage) clientOptions(a *account, creds Credentials, resolver dcs.Reso
 		})
 	}
 	return opts
+}
+
+// telegramLogHandler keeps gotd's lifecycle logs visible in debug mode.
+type telegramLogHandler struct{ slog.Handler }
+
+func (h telegramLogHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return (level >= slog.LevelWarn || h.Handler.Enabled(ctx, slog.LevelDebug)) && h.Handler.Enabled(ctx, level)
+}
+
+func (h telegramLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return telegramLogHandler{h.Handler.WithAttrs(attrs)}
+}
+
+func (h telegramLogHandler) WithGroup(name string) slog.Handler {
+	return telegramLogHandler{h.Handler.WithGroup(name)}
 }
 
 // resolver dials Telegram directly or through the configured proxy.

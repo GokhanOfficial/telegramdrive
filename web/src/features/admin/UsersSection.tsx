@@ -206,7 +206,19 @@ function ResetPasswordDialog({ user, onClose }: { user: AdminUser; onClose: () =
   );
 }
 
-function UserRow({ u, onEdit, onReset, onToggle }: { u: AdminUser; onEdit: () => void; onReset: () => void; onToggle: () => void }) {
+function UserRow({
+  u,
+  onEdit,
+  onReset,
+  onToggle,
+  onDelete,
+}: {
+  u: AdminUser;
+  onEdit: () => void;
+  onReset: () => void;
+  onToggle: () => void;
+  onDelete: () => void;
+}) {
   const { t, i18n } = useTranslation();
   const lang = i18n.language;
   const self = useUser();
@@ -256,6 +268,7 @@ function UserRow({ u, onEdit, onReset, onToggle }: { u: AdminUser; onEdit: () =>
             disabled: self.id === u.id,
             onSelect: onToggle,
           },
+          { key: "delete", label: t("users.delete"), icon: <Trash2 className="size-4" />, danger: true, disabled: self.id === u.id, onSelect: onDelete },
         ]}
       />
     </li>
@@ -270,6 +283,7 @@ export function UsersSection() {
   const [editing, setEditing] = useState<AdminUser | null>(null);
   const [resetting, setResetting] = useState<AdminUser | null>(null);
   const [toggling, setToggling] = useState<AdminUser | null>(null);
+  const [deleting, setDeleting] = useState<AdminUser | null>(null);
   const users = q.data?.users ?? [];
   return (
     <>
@@ -285,7 +299,14 @@ export function UsersSection() {
       <QueryState q={q}>
         <Rows>
           {users.map((u) => (
-            <UserRow key={u.id} u={u} onEdit={() => setEditing(u)} onReset={() => setResetting(u)} onToggle={() => setToggling(u)} />
+            <UserRow
+              key={u.id}
+              u={u}
+              onEdit={() => setEditing(u)}
+              onReset={() => setResetting(u)}
+              onToggle={() => setToggling(u)}
+              onDelete={() => setDeleting(u)}
+            />
           ))}
         </Rows>
       </QueryState>
@@ -310,6 +331,25 @@ export function UsersSection() {
             toast.error(errorMessage(e, t));
           } finally {
             void qc.invalidateQueries({ queryKey: ["admin", "users"] });
+          }
+        }}
+      />
+      <ConfirmDialog
+        open={!!deleting}
+        onOpenChange={(o) => !o && setDeleting(null)}
+        title={t("users.deleteTitle", { name: deleting?.username ?? "" })}
+        body={t("users.deleteBody")}
+        confirmLabel={t("users.delete")}
+        danger
+        onConfirm={async () => {
+          if (!deleting) return;
+          try {
+            await admin.deleteUser(deleting.id);
+            toast.success(t("users.deleted", { name: deleting.username }));
+          } finally {
+            // Refresh on failure too: "not found" means the list is stale.
+            void qc.invalidateQueries({ queryKey: ["admin", "users"] });
+            void qc.invalidateQueries({ queryKey: ["admin", "invites"] });
           }
         }}
       />

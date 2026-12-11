@@ -29,6 +29,8 @@ export interface User {
   used_bytes: number;
   root_id: Id;
   totp_enabled: boolean;
+  /** False for SSO-only accounts that never set a local password. */
+  has_password?: boolean;
 }
 
 export interface ClientConfig {
@@ -41,6 +43,9 @@ export interface ClientConfig {
 export interface MeResponse {
   user: User;
   config: ClientConfig;
+  encryption_enabled?: boolean;
+  /** The drive is encrypted and the server doesn't hold the master key yet. */
+  key_locked?: boolean;
 }
 
 export interface LoginRequest {

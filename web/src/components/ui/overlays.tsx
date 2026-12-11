@@ -3,10 +3,11 @@ import * as DialogPrimitive from "@radix-ui/react-dialog";
 import * as DropdownPrimitive from "@radix-ui/react-dropdown-menu";
 import * as TabsPrimitive from "@radix-ui/react-tabs";
 import { X } from "lucide-react";
-import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
+import { errorMessage } from "@/api/errors";
 import { cn } from "@/lib/cn";
-import { Button } from "./controls";
+import { Button, Notice } from "./controls";
 
 // ---- Dialog ----------------------------------------------------------------------
 
@@ -109,10 +110,15 @@ export function ConfirmDialog({
   body?: ReactNode;
   confirmLabel: string;
   danger?: boolean;
+  /** A rejection keeps the dialog open and shows the reason inside it. */
   onConfirm: () => Promise<unknown> | void;
 }) {
   const { t } = useTranslation();
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!open) setError(null);
+  }, [open]);
   return (
     <Dialog
       open={open}
@@ -131,9 +137,12 @@ export function ConfirmDialog({
             autoFocus
             onClick={async () => {
               setBusy(true);
+              setError(null);
               try {
                 await onConfirm();
                 onOpenChange(false);
+              } catch (e) {
+                setError(errorMessage(e, t));
               } finally {
                 setBusy(false);
               }
@@ -143,7 +152,13 @@ export function ConfirmDialog({
           </Button>
         </>
       }
-    />
+    >
+      {error && (
+        <div role="alert">
+          <Notice tone="danger">{error}</Notice>
+        </div>
+      )}
+    </Dialog>
   );
 }
 

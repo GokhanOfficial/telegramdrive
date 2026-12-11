@@ -789,7 +789,7 @@ func TestCopyPlacementFindsCapacityForRestrictedSourcePart(t *testing.T) {
 			VALUES (1,1,3,1,0,?,?,'unused'), (1,2,4,1,?,1,1,'unused')`, contenthash.SegmentSize, contenthash.SegmentSize, contenthash.SegmentSize)
 		ctx := t.Context()
 		err := database.InTx(ctx, func(tx *sql.Tx) error {
-			routes, err := s.copyRoutes(ctx, tx, 1, 1, 1, 0, nil)
+			routes, err := s.copyRoutes(ctx, tx, 1, 1, 1, 0, nil, false)
 			if err != nil {
 				return err
 			}

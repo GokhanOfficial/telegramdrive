@@ -11,6 +11,7 @@ import { Badge, Button, Field, IconButton, Input, Notice, PasswordInput, Spinner
 import { ConfirmDialog, Dialog } from "@/components/ui/overlays";
 import { toast } from "@/components/ui/toast";
 import { QRImage } from "@/features/admin/AddAccount";
+import { ChangePasswordDialog } from "./ChangePasswordDialog";
 import { applyLocale } from "@/i18n";
 import { copyText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
@@ -260,6 +261,49 @@ function TotpDialog({ open, onOpenChange, mode }: { open: boolean; onOpenChange:
   );
 }
 
+function PasswordSection() {
+  const { t } = useTranslation();
+  const user = useUser();
+  const providers = useQuery({ queryKey: ["auth-providers"], queryFn: auth.providers, staleTime: 5 * 60_000 });
+  const [open, setOpen] = useState(false);
+  const [changed, setChanged] = useState(false);
+  // Only a definite "no" hides the form; the server re-checks either way.
+  const unavailable = user.has_password === false ? t("password.ssoOnly") : providers.data?.password === false ? t("password.loginDisabled") : null;
+  return (
+    <Section title={t("settings.password")} lead={unavailable ? undefined : t("password.lead")}>
+      {unavailable ? (
+        <Notice icon={<KeyRound className="size-4 text-ink-3" />} className="max-w-[62ch]">
+          {unavailable}
+        </Notice>
+      ) : (
+        <div className="flex flex-col items-start gap-3">
+          {changed && (
+            <Notice icon={<Check className="size-4 text-ok" />} className="max-w-[62ch]">
+              <span className="text-ink">{t("password.changedNotice")}</span>{" "}
+              <Link to="/settings/connections" className="font-medium text-accent hover:underline">
+                {t("password.newCredentials")}
+              </Link>
+            </Notice>
+          )}
+          <Button variant="secondary" onClick={() => setOpen(true)}>
+            {t("password.title")}
+          </Button>
+        </div>
+      )}
+      {open && (
+        <ChangePasswordDialog
+          onClose={() => setOpen(false)}
+          onChanged={() => {
+            setOpen(false);
+            setChanged(true);
+            toast.success(t("password.changed"));
+          }}
+        />
+      )}
+    </Section>
+  );
+}
+
 function SecurityTab() {
   const { t } = useTranslation();
   const user = useUser();
@@ -291,13 +335,7 @@ function SecurityTab() {
           </Button>
         )}
       </Section>
-      <Section title={t("settings.password")} lead={user.role === "admin" ? t("settings.passwordAdmin") : t("settings.passwordUser")}>
-        {user.role === "admin" && (
-          <Link to="/admin/users" className="inline-flex h-9 items-center rounded-lg border border-line-strong bg-raised px-3.5 text-sm hover:bg-hover">
-            {t("settings.openUsers")}
-          </Link>
-        )}
-      </Section>
+      <PasswordSection />
       <TotpDialog open={dialog !== null} onOpenChange={(o) => !o && setDialog(null)} mode={mode} />
     </>
   );

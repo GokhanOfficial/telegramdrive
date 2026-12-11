@@ -11,7 +11,7 @@ import { LoginPage } from "@/features/auth/LoginPage";
 import { InvitePage } from "@/features/auth/InvitePage";
 import { SetupWizard } from "@/features/setup/SetupWizard";
 import { Shell } from "./Shell";
-import { meKey, setKeyLocked, useMe } from "./session";
+import { meKey, setKeyLocked, useKeyLockSync, useMe } from "./session";
 import { ExplorerPage } from "@/features/explorer/ExplorerPage";
 import { RecentPage, SearchPage } from "@/features/explorer/FlatPages";
 import { TrashPage } from "@/features/trash/TrashPage";
@@ -48,6 +48,7 @@ function RequireAuth({ children }: { children: ReactNode }) {
   const location = useLocation();
   const setupQuery = useQuery({ queryKey: ["setup"], queryFn: setup.status, staleTime: 30_000 });
   const me = useMe();
+  useKeyLockSync(me);
   const locale = me.data?.user.locale;
   useEffect(() => {
     if (isLocale(locale)) applyLocale(locale);

@@ -46,6 +46,7 @@ type user struct {
 	Used        int64  `json:"used_bytes"`
 	Root        string `json:"root_id"`
 	TOTPEnabled bool   `json:"totp_enabled"`
+	HasPassword bool   `json:"has_password"`
 }
 
 type loginWindow struct {
@@ -55,13 +56,13 @@ type loginWindow struct {
 
 type sessionHandler func(http.ResponseWriter, *http.Request, user, string)
 
-const userFields = `u.id, u.username, u.role, u.locale, u.quota_bytes, u.totp_secret_enc IS NOT NULL,
+const userFields = `u.id, u.username, u.role, u.locale, u.quota_bytes, u.totp_secret_enc IS NOT NULL, u.password_hash <> '',
 	COALESCE((SELECT SUM(n.size) FROM nodes n WHERE n.user_id = u.id), 0)`
 
 func scanUser(row *sql.Row) (user, error) {
 	var u user
 	var id int64
-	err := row.Scan(&id, &u.Username, &u.Role, &u.Locale, &u.Quota, &u.TOTPEnabled, &u.Used)
+	err := row.Scan(&id, &u.Username, &u.Role, &u.Locale, &u.Quota, &u.TOTPEnabled, &u.HasPassword, &u.Used)
 	u.ID = strconv.FormatInt(id, 10)
 	u.Root = "0"
 	return u, err
@@ -185,7 +186,12 @@ func (s *server) writeMe(w http.ResponseWriter, r *http.Request, status int, u u
 		failed(w, r, err)
 		return
 	}
-	respond(w, status, map[string]any{"user": u, "config": map[string]int64{
+	enabled, locked, err := s.vaultStatus(r.Context())
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	respond(w, status, map[string]any{"user": u, "encryption_enabled": enabled, "key_locked": locked, "config": map[string]int64{
 		"dedup_min_bytes":      settingValue(defs, "dedup-min-bytes", int64(50_000_000)),
 		"upload_concurrency":   min(int64(cap(s.uploadWork)), settingValue(defs, "upload-concurrency", int64(3))),
 		"trash_retention_days": settingValue(defs, "trash-days", int64(30)), "max_path_bytes": int64(caption.MaxPathLen()),
@@ -194,6 +200,104 @@ func (s *server) writeMe(w http.ResponseWriter, r *http.Request, status int, u u
 
 func (s *server) me(w http.ResponseWriter, r *http.Request, u user, _ string) {
 	s.writeMe(w, r, http.StatusOK, u)
+}
+
+var errPasswordTOTPRequired = errors.New("password change requires a TOTP code")
+
+func (s *server) changePassword(w http.ResponseWriter, r *http.Request, u user, sessionKey string) {
+	if s.config.OIDC.Enabled && s.config.OIDC.DisablePasswordLogin {
+		problem(w, http.StatusForbidden, "password_login_disabled", "Password sign-in is disabled")
+		return
+	}
+	if !u.HasPassword {
+		problem(w, http.StatusBadRequest, "password_not_set", "No password is set for this user")
+		return
+	}
+	var body struct {
+		Current string `json:"current_password"`
+		New     string `json:"new_password"`
+		Code    string `json:"totp_code"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if len(body.New) < 12 || len(body.New) > 1024 {
+		problem(w, http.StatusBadRequest, "invalid_password", "Choose a password between 12 and 1024 bytes")
+		return
+	}
+	if !s.limitPasswords(w, r) {
+		return
+	}
+	defer func() { <-s.passwordWork }()
+	ctx := r.Context()
+	id, _ := strconv.ParseInt(u.ID, 10, 64)
+	var encoded string
+	if err := s.db.QueryRowContext(ctx, s.db.Rebind("SELECT password_hash FROM users WHERE id = ?"), id).Scan(&encoded); err != nil {
+		failed(w, r, err)
+		return
+	}
+	if len(body.Current) > 1024 || !matchesPassword(body.Current, encoded) {
+		problem(w, http.StatusForbidden, "invalid_credentials", "Invalid credentials")
+		return
+	}
+	next := hashPassword(body.New)
+	err := s.db.InTx(ctx, func(tx *sql.Tx) error {
+		query := "SELECT totp_secret_enc, totp_last_step FROM users WHERE id = ? AND password_hash = ? AND disabled_at IS NULL"
+		if s.db.Dialect == db.Postgres {
+			query += " FOR UPDATE"
+		}
+		var sealed []byte
+		var last *int64
+		if err := tx.QueryRowContext(ctx, s.db.Rebind(query), id, encoded).Scan(&sealed, &last); err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		// Check the session after locking the user. A concurrent change
+		// may have revoked it while this request verified the password.
+		if err := tx.QueryRowContext(ctx, s.db.Rebind(`SELECT token_hash FROM sessions
+			WHERE token_hash = ? AND user_id = ? AND expires_at > ?`), sessionKey, id, now).Scan(new(string)); err != nil {
+			return err
+		}
+		if len(sealed) != 0 {
+			if body.Code == "" {
+				return errPasswordTOTPRequired
+			}
+			key, err := loadKey(s.totpKeyFile)
+			if err != nil {
+				return err
+			}
+			secret, err := session.Open(key, sealed)
+			if err != nil {
+				return err
+			}
+			step, ok := matchTOTP(secret, body.Code, now, last)
+			clear(secret)
+			if !ok {
+				return errTOTP
+			}
+			last = &step
+		}
+		if _, err := tx.ExecContext(ctx, s.db.Rebind("UPDATE users SET password_hash = ?, totp_last_step = ? WHERE id = ?"), next, last, id); err != nil {
+			return err
+		}
+		if err := s.revokeDriveCredentials(ctx, tx, id); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, s.db.Rebind("DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?"), id, sessionKey)
+		return err
+	})
+	switch {
+	case errors.Is(err, errPasswordTOTPRequired):
+		problem(w, http.StatusUnauthorized, "totp_required", "An unused authentication code is required")
+	case errors.Is(err, errTOTP):
+		problem(w, http.StatusForbidden, "invalid_totp", "Invalid or already used authentication code")
+	case errors.Is(err, sql.ErrNoRows):
+		problem(w, http.StatusForbidden, "invalid_credentials", "Invalid credentials")
+	case err != nil:
+		failed(w, r, err)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
 }
 
 func (s *server) updateMe(w http.ResponseWriter, r *http.Request, u user, _ string) {

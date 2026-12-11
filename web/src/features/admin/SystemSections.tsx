@@ -1,13 +1,13 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, ExternalLink, Lock, Plus, RefreshCw, RotateCcw } from "lucide-react";
+import { AlertTriangle, ExternalLink, Lock, LockOpen, Plus, RefreshCw, RotateCcw, Unlink } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { admin } from "@/api/endpoints";
 import { errorMessage } from "@/api/errors";
-import type { Job, JobState, Setting, SettingValue } from "@/api/types";
-import { setKeyLocked, useKeyLocked } from "@/app/session";
-import { Badge, Button, Field, Input, Notice, PasswordInput, Select, Spinner, Switch } from "@/components/ui/controls";
-import { Dialog } from "@/components/ui/overlays";
+import type { Channel, Job, JobState, Setting, SettingValue } from "@/api/types";
+import { setKeyLocked, useKeyLocked, useMe } from "@/app/session";
+import { Badge, Button, Field, IconButton, Input, Notice, PasswordInput, Select, Spinner, Switch } from "@/components/ui/controls";
+import { ConfirmDialog, Dialog } from "@/components/ui/overlays";
 import { toast } from "@/components/ui/toast";
 import { NewPasswordFields, passwordOk } from "@/features/auth/passwords";
 import i18n from "@/i18n";
@@ -106,6 +106,7 @@ export function ChannelsSection() {
   const q = useQuery({ queryKey: ["admin", "channels"], queryFn: admin.channels });
   const [adding, setAdding] = useState(false);
   const [checking, setChecking] = useState(false);
+  const [removing, setRemoving] = useState<Channel | null>(null);
   const list = q.data?.channels ?? [];
   return (
     <>
@@ -182,29 +183,54 @@ export function ChannelsSection() {
                   )}
                 </div>
                 <div className="hidden text-xs text-ink-2 md:block">{c.owner.username}</div>
-                <div className="col-span-1 flex flex-wrap items-center gap-2 text-xs text-ink-2 tabular md:col-span-1">
+                <div className="col-start-1 flex flex-wrap items-center gap-2 text-xs text-ink-2 tabular md:col-start-auto">
                   {t("channels.messages", { count: c.message_count, formatted: formatNumber(c.message_count, inst.language) })}
                   {c.vault_published ? <Badge tone="ok">{t("channels.vault")}</Badge> : <Badge tone="warn">{t("channels.noVault")}</Badge>}
                 </div>
-                <Switch
-                  checked={c.active}
-                  label={c.active ? t("channels.active") : t("channels.inactive")}
-                  onCheckedChange={async (v) => {
-                    try {
-                      await admin.updateChannel(c.id, { active: v });
-                    } catch (e) {
-                      toast.error(errorMessage(e, t));
-                    } finally {
-                      void qc.invalidateQueries({ queryKey: ["admin", "channels"] });
-                    }
-                  }}
-                />
+                <div className="col-start-2 row-start-1 flex items-center gap-2 justify-self-end md:col-start-auto md:row-start-auto">
+                  <Switch
+                    checked={c.active}
+                    label={c.active ? t("channels.active") : t("channels.inactive")}
+                    onCheckedChange={async (v) => {
+                      try {
+                        await admin.updateChannel(c.id, { active: v });
+                      } catch (e) {
+                        toast.error(errorMessage(e, t));
+                      } finally {
+                        void qc.invalidateQueries({ queryKey: ["admin", "channels"] });
+                      }
+                    }}
+                  />
+                  <IconButton label={t("channels.removeLabel", { name: c.title })} size="sm" className="hover:bg-danger-soft hover:text-danger" onClick={() => setRemoving(c)}>
+                    <Unlink className="size-4" />
+                  </IconButton>
+                </div>
               </li>
             ))}
           </Rows>
         )}
       </QueryState>
       <AddChannelDialog open={adding} onOpenChange={setAdding} />
+      <ConfirmDialog
+        open={!!removing}
+        onOpenChange={(o) => !o && setRemoving(null)}
+        title={t("channels.removeTitle", { name: removing?.title ?? "" })}
+        body={t("channels.removeBody")}
+        confirmLabel={t("channels.remove")}
+        danger
+        onConfirm={async () => {
+          if (!removing) return;
+          try {
+            await admin.deleteChannel(removing.id);
+            toast.success(t("channels.removed"));
+          } finally {
+            void qc.invalidateQueries({ queryKey: ["admin", "channels"] });
+            void qc.invalidateQueries({ queryKey: ["admin", "accounts"] });
+            void qc.invalidateQueries({ queryKey: ["accounts-status"] });
+            void qc.invalidateQueries({ queryKey: ["setup"] });
+          }
+        }}
+      />
     </>
   );
 }
@@ -326,7 +352,9 @@ export function SettingsSection() {
 
 export function EncryptionSection() {
   const { t } = useTranslation();
+  const qc = useQueryClient();
   const locked = useKeyLocked();
+  const encrypted = useMe().data?.encryption_enabled !== false;
   const [unlockPass, setUnlockPass] = useState("");
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
@@ -337,41 +365,64 @@ export function EncryptionSection() {
   return (
     <>
       <SectionHeader title={t("admin.encryption")} lead={t("vault.lead")} />
-      <div className="flex flex-col gap-6">
-        <div className="rounded-xl border border-line bg-raised p-5">
-          <h3 className="text-sm font-semibold">{t("vault.unlockTitle")}</h3>
-          <p className="mt-1 text-sm text-ink-2">{locked ? t("vault.lockedNow") : t("vault.unlockLead")}</p>
-          <form
-            className="mt-4 flex flex-col gap-2 sm:flex-row"
-            onSubmit={async (e) => {
-              e.preventDefault();
-              setBusy("unlock");
-              try {
-                await admin.unlock(unlockPass);
-                setKeyLocked(false);
-                setUnlockPass("");
-                toast.success(t("unlock.done"));
-              } catch (err) {
-                toast.error(errorMessage(err, t));
-              } finally {
-                setBusy(null);
-              }
-            }}
-          >
-            <PasswordInput value={unlockPass} onChange={(e) => setUnlockPass(e.target.value)} aria-label={t("setup.passphrase")} placeholder={t("setup.passphrase")} autoComplete="off" className="sm:max-w-sm" />
-            <Button type="submit" variant={locked ? "primary" : "secondary"} loading={busy === "unlock"} disabled={!unlockPass}>
-              {t("unlock.action")}
+      {!encrypted ? (
+        <Notice>{t("vault.disabled")}</Notice>
+      ) : (
+        <div className="flex flex-col gap-6">
+          <div className="rounded-xl border border-line bg-raised p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold">{t("vault.statusTitle")}</h3>
+              <span role="status">
+                {locked ? (
+                  <Badge tone="warn">
+                    <Lock className="size-3" /> {t("vault.locked")}
+                  </Badge>
+                ) : (
+                  <Badge tone="ok">
+                    <LockOpen className="size-3" /> {t("vault.unlocked")}
+                  </Badge>
+                )}
+              </span>
+            </div>
+            <p className="mt-1 text-sm text-ink-2">{locked ? t("vault.lockedNow") : t("vault.unlockedNow")}</p>
+            {locked && (
+              <form
+                className="mt-4 flex flex-col gap-2 sm:flex-row"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setBusy("unlock");
+                  try {
+                    await admin.unlock(unlockPass);
+                    setKeyLocked(false);
+                    setUnlockPass("");
+                    toast.success(t("unlock.done"));
+                    // Refetches "me" and anything that failed while locked.
+                    void qc.invalidateQueries();
+                  } catch (err) {
+                    toast.error(errorMessage(err, t));
+                  } finally {
+                    setBusy(null);
+                  }
+                }}
+              >
+                <div className="w-full sm:max-w-sm">
+                  <PasswordInput value={unlockPass} onChange={(e) => setUnlockPass(e.target.value)} aria-label={t("setup.passphrase")} placeholder={t("setup.passphrase")} autoComplete="off" />
+                </div>
+                <Button type="submit" variant="primary" loading={busy === "unlock"} disabled={!unlockPass}>
+                  {t("unlock.action")}
+                </Button>
+              </form>
+            )}
+          </div>
+          <div className="rounded-xl border border-line bg-raised p-5">
+            <h3 className="text-sm font-semibold">{t("vault.rewrapTitle")}</h3>
+            <p className="mt-1 text-sm text-ink-2">{t("vault.rewrapLead")}</p>
+            <Button className="mt-4" variant="secondary" onClick={() => setOpen(true)}>
+              {t("vault.rewrap")}
             </Button>
-          </form>
+          </div>
         </div>
-        <div className="rounded-xl border border-line bg-raised p-5">
-          <h3 className="text-sm font-semibold">{t("vault.rewrapTitle")}</h3>
-          <p className="mt-1 text-sm text-ink-2">{t("vault.rewrapLead")}</p>
-          <Button className="mt-4" variant="secondary" onClick={() => setOpen(true)}>
-            {t("vault.rewrap")}
-          </Button>
-        </div>
-      </div>
+      )}
       <Dialog
         open={open}
         onOpenChange={(o) => {

@@ -1,12 +1,20 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { auth } from "@/api/endpoints";
 import type { ClientConfig, MeResponse, User } from "@/api/types";
 
 export const meKey = ["me"] as const;
 
 export function useMe() {
-  return useQuery({ queryKey: meKey, queryFn: ({ signal }) => auth.me(signal), retry: false, staleTime: 60_000 });
+  const locked = useKeyLocked();
+  return useQuery({
+    queryKey: meKey,
+    queryFn: ({ signal }) => auth.me(signal),
+    retry: false,
+    staleTime: 60_000,
+    // While locked, notice an unlock done elsewhere (another admin or tab).
+    refetchInterval: (q) => (locked && q.state.data ? 30_000 : false),
+  });
 }
 
 /** The signed-in user; only valid inside the authenticated shell. */
@@ -25,7 +33,7 @@ export function useClientConfig(): ClientConfig {
   );
 }
 
-// ---- master-key lock state (learned from 423 key_locked responses) -------------
+// ---- master-key lock state (from /auth/me and 423 key_locked responses) --------
 
 let locked = false;
 const lockListeners = new Set<() => void>();
@@ -44,4 +52,14 @@ export function useKeyLocked(): boolean {
     },
     () => locked,
   );
+}
+
+/**
+ * Mirrors `key_locked` from every fresh "me" response into the lock store.
+ * Responses without the field leave the current state alone.
+ */
+export function useKeyLockSync({ data, dataUpdatedAt }: { data?: MeResponse; dataUpdatedAt: number }): void {
+  useEffect(() => {
+    if (typeof data?.key_locked === "boolean") setKeyLocked(data.key_locked);
+  }, [data, dataUpdatedAt]);
 }

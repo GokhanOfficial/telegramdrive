@@ -27,14 +27,16 @@ the server throttles a request. A 204 response has an empty body.
 | GET `/auth/providers` | Returns enabled sign-in methods (`password`, `oidc`, `setup_token_configured`). |
 | GET `/auth/oidc/login` | Starts the OIDC authorization code + PKCE flow and redirects to the configured provider. Accepts an optional local `next` redirect path. |
 | GET `/auth/oidc/callback` | Completes the OIDC callback, validates `state`/`nonce`/ID token, and either signs the user in, auto-registers (if enabled), or redirects to `/setup?oidc=1` on an empty instance. |
-| POST `/auth/login` | Accepts `username`, `password`, and optional `totp_code`. Returns `{user,config}`. |
-| GET, PATCH `/auth/me` | Reads `{user,config}` or updates `locale` to `en` or `tr`. |
+| POST `/auth/login` | Accepts `username`, `password`, and optional `totp_code`. Returns the same fields as GET `/auth/me`. |
+| GET, PATCH `/auth/me` | Returns `{user,config,encryption_enabled,key_locked}`. The user includes `root_id` and `has_password`. PATCH accepts `locale` set to `en` or `tr`. |
 | POST `/auth/logout` | Revokes the current session. |
+| POST `/auth/password` | Changes the signed-in user's password using `current_password`, `new_password`, and `totp_code` (required when TOTP is enabled). Returns 204 and revokes other sessions, WebDAV application passwords, and S3 credentials. |
 | POST `/auth/totp` | Sets a base32 `secret` with a current `code` and the drive `password`. Use `secret:null` and `current_code` to remove an existing TOTP secret. Changing an existing secret also requires `current_code`. |
 | GET `/invites/{token}` | Returns role and expiry for an available invitation. |
 | POST `/invites/{token}/accept` | Consumes the invitation using `username` and `password`. Returns `{user,config}`. |
 | GET, POST `/admin/users` | Lists users or creates one with `username`, `password`, `role` and optional `quota_bytes`. |
 | PATCH `/admin/users/{id}` | Changes role, disabled status, password, or quota. A null quota is unlimited. |
+| DELETE `/admin/users/{id}` | Deletes an empty user and returns 204. Returns 400 `cannot_delete_self` for the caller's account, 409 `last_admin` for the last enabled administrator, or 409 `user_in_use` when the user owns files, folders, channels, or unfinished uploads. |
 | GET, POST `/admin/invites` | Lists invitations or issues a single-use invitation with `role` and `expires_in_hours`. The creation response contains the URL. |
 | DELETE `/admin/invites/{id}` | Revokes an invitation. |
 | GET `/accounts` | Returns Telegram account availability and daily usage. |
@@ -48,11 +50,24 @@ the server throttles a request. A 204 response has an empty body.
 | DELETE `/admin/accounts/qr/{id}` | Cancels the attempt and closes its Telegram connection. Returns 204. |
 | GET, POST `/admin/channels` | Lists channels or connects a channel using `owner_user_id` and its positive bare `telegram_id`. Omit the Telegram ID to create a private channel with a Premium account. Re-registering a channel for the same user refreshes verified access. |
 | PATCH `/admin/channels/{id}` | Sets `active` for future writes. Existing files stay readable through configured accounts. |
+| DELETE `/admin/channels/{id}` | Removes an empty channel registration and returns 204. Returns 409 `channel_in_use` when files, unfinished uploads, or pending vault publication use the channel. The Telegram channel and its messages stay in Telegram. |
 | POST `/admin/channels/check` | Verifies bot/account admin access against configured Telegram channels and refreshes access status. |
 | POST `/admin/unlock` | Unlocks the in-memory master key with `passphrase` when restart locking is enabled. |
 | PATCH `/admin/vault` | Takes `current_passphrase` and `new_passphrase` to rewrap the same key. Channel vault messages update asynchronously. |
 | GET, PATCH `/admin/settings` | Reads runtime settings or changes a `values` map. YAML and environment overrides appear locked. |
 | GET `/admin/jobs` | Lists work with `state`, `cursor`, and status/error information. |
+
+`user.has_password` is false for an OIDC-only account. `encryption_enabled`
+indicates that a vault is configured. `key_locked` indicates that the configured
+vault requires an unlock and the server has yet to load the master key.
+
+Password changes keep the current session active. New passwords must be
+12–1024 bytes. The endpoint returns 400 `password_not_set` for an OIDC-only
+account, 400 `invalid_password` for an invalid new password, and 403
+`password_login_disabled` when the OIDC configuration disables password
+sign-in. It returns 403 `invalid_credentials` for an incorrect current
+password, 401 `totp_required` for a missing code, and 403 `invalid_totp`
+for an invalid or previously used code.
 
 User passwords are at least 12 bytes. Usernames are 1–32 ASCII letters,
 digits, underscores, dashes, or dots. Administrative operations require an

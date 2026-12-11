@@ -1214,3 +1214,57 @@ func TestRetryDelayErrorDoesNotConsumeAttempts(t *testing.T) {
 		stop()
 	})
 }
+
+func TestPruneDonePreservesRecentAndUnsuccessfulJobs(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, d *db.DB) {
+		ctx := t.Context()
+		q, clock := newQueue(d)
+		add := func(kind string) int64 {
+			t.Helper()
+			id, err := q.Enqueue(ctx, kind, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return id
+		}
+		claim := func(kind string) int64 {
+			t.Helper()
+			j, err := q.Claim(ctx, "worker", []string{kind}, time.Hour)
+			if err != nil || j == nil {
+				t.Fatalf("claim %s: %+v, %v", kind, j, err)
+			}
+			return j.ID
+		}
+		complete := func(kind string) {
+			t.Helper()
+			if err := q.Complete(ctx, claim(kind), "worker"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		old := add("old")
+		complete("old")
+		dead := add("dead")
+		if err := q.Dead(ctx, claim("dead"), "worker", errors.New("permanent failure")); err != nil {
+			t.Fatal(err)
+		}
+		pending := add("pending")
+		recent := add("recent")
+		clock.Advance(48 * time.Hour)
+		complete("recent")
+		running := add("running")
+		claim("running")
+
+		n, err := q.PruneDone(ctx, 24*time.Hour)
+		if err != nil || n != 1 {
+			t.Fatalf("pruned %d jobs, error %v", n, err)
+		}
+		if _, err := q.Get(ctx, old); !errors.Is(err, jobs.ErrNotFound) {
+			t.Fatalf("old completed job survived: %v", err)
+		}
+		for id, want := range map[int64]string{recent: jobs.StateDone, dead: jobs.StateDead, pending: jobs.StatePending, running: jobs.StateRunning} {
+			if row := getJob(t, q, id); row.State != want {
+				t.Errorf("job %d state %q, want %q", id, row.State, want)
+			}
+		}
+	})
+}

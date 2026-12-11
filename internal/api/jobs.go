@@ -42,8 +42,15 @@ func (s *server) startJobs(logger *slog.Logger) func() {
 		defer running.Done()
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
-		var nextBackupCheck time.Time
+		var nextBackupCheck, nextPrune time.Time
 		for {
+			now := time.Now()
+			if !now.Before(nextPrune) {
+				if _, err := s.jobs.PruneDone(ctx, 24*time.Hour); err != nil && ctx.Err() == nil {
+					logger.Error("prune completed jobs", "error", err)
+				}
+				nextPrune = now.Add(time.Hour)
+			}
 			kinds := []string{captionJob, expiredUploadJob, accountHealthJob, trashPurgeJob, vaultPublishJob, channelRolloverJob}
 			if time.Now().After(nextBackupCheck) && s.config.DataDir != "" && (s.db.Dialect == db.SQLite || s.config.Database.DSN != "") {
 				kinds = append(kinds, dbBackupJob)

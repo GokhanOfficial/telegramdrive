@@ -8,7 +8,7 @@ import type { DriveNode, Id } from "@/api/types";
 import { toast } from "@/components/ui/toast";
 
 /** Query keys touched by tree mutations; listing caches are cheap to refetch. */
-const TREE_KEYS = [["children"], ["tree"], ["node"], ["search"], ["recent"], ["trash"], ["me"]] as const;
+const TREE_KEYS = [["children"], ["tree"], ["node"], ["search"], ["recent"], ["trash"], ["me"], ["storage"]] as const;
 
 export function useInvalidateTree() {
   const qc = useQueryClient();

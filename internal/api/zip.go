@@ -58,7 +58,12 @@ func (s *server) zipNodes(w http.ResponseWriter, r *http.Request, auth user, _ s
 	}
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", `attachment; filename="telegramdrive.zip"`)
-	output := zip.NewWriter(w)
+	if r.Method == http.MethodHead {
+		return
+	}
+	meter := &downloadMeter{ResponseWriter: w}
+	defer func() { s.recordBandwidth(ctx, owner, 0, meter.bytes) }()
+	output := zip.NewWriter(meter)
 	for _, entry := range items {
 		if entry.Directory {
 			if _, err := output.Create(entry.Name + "/"); err != nil {

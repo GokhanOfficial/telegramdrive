@@ -59,6 +59,7 @@ func (b *Body) Read(p []byte) (int, error) {
 	if remaining == 0 {
 		var extra [1]byte
 		n, err := b.source.Read(extra[:])
+		b.read += int64(n)
 		if n != 0 {
 			if end == b.limit {
 				err = ErrBodyTooLarge
@@ -91,6 +92,10 @@ func (b *Body) record(err error) error {
 	b.terminal = err
 	return err
 }
+
+// BytesRead returns how many bytes have been consumed from the source,
+// including the extra byte when rejecting a body that exceeds its limit.
+func (b *Body) BytesRead() int64 { return b.read }
 
 // Finish succeeds only after Read has observed EOF and all applicable
 // validations succeeded. It never consumes data. After copying exactly N

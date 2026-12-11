@@ -12,6 +12,7 @@ import (
 )
 
 type adminUser struct {
+	bandwidthTotals
 	ID          string     `json:"id"`
 	Username    string     `json:"username"`
 	Role        string     `json:"role"`
@@ -26,7 +27,9 @@ type adminUser struct {
 const adminUserSelect = `SELECT u.id, u.username, u.role, u.quota_bytes,
 	COALESCE((SELECT SUM(n.size) FROM nodes n WHERE n.user_id = u.id), 0),
 	u.disabled_at IS NOT NULL, u.totp_secret_enc IS NOT NULL, u.created_at,
-	(SELECT MAX(s.last_seen) FROM sessions s WHERE s.user_id = u.id) FROM users u`
+	(SELECT MAX(s.last_seen) FROM sessions s WHERE s.user_id = u.id),
+	COALESCE(b.uploaded_bytes, 0), COALESCE(b.downloaded_bytes, 0)
+	FROM users u LEFT JOIN user_bandwidth b ON b.user_id = u.id`
 
 func scanAdminUser(row interface{ Scan(...any) error }) (adminUser, error) {
 	var u adminUser
@@ -34,7 +37,7 @@ func scanAdminUser(row interface{ Scan(...any) error }) (adminUser, error) {
 	// SQLite returns an aggregate over a timestamp as text.
 	var lastSeen nullableTime
 	err := row.Scan(&id, &u.Username, &u.Role, &u.Quota, &u.Used, &u.Disabled,
-		&u.TOTPEnabled, &u.Created, &lastSeen)
+		&u.TOTPEnabled, &u.Created, &lastSeen, &u.UploadedBytes, &u.DownloadedBytes)
 	u.ID = strconv.FormatInt(id, 10)
 	u.LastSeen = lastSeen.value
 	return u, err

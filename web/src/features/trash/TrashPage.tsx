@@ -196,7 +196,7 @@ export function TrashPage() {
                       onContextMenu={() => !isSel && setSelection(select(selection, order, n.id, { shift: false, toggle: false }))}
                       className={cn(
                         "group grid h-full items-center gap-3 rounded-lg px-2 text-sm select-none",
-                        mobile ? "grid-cols-[auto_minmax(0,1fr)]" : "grid-cols-[20px_minmax(0,1fr)_minmax(0,0.8fr)_120px_120px_88px]",
+                        mobile ? "grid-cols-[minmax(0,1fr)]" : "grid-cols-[20px_minmax(0,1fr)_minmax(0,0.8fr)_120px_120px_88px]",
                         isSel ? "bg-accent-soft" : "hover:bg-hover",
                       )}
                     >

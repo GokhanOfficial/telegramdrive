@@ -254,7 +254,7 @@ func (d protocolDrive) s3UploadPart(w http.ResponseWriter, r *http.Request, body
 		return s3Busy
 	}
 	m.mu.Unlock()
-	part, err := d.s.s3Stage(r, body, s3MaxPartBytes, algorithm, deadline)
+	part, err := d.s.s3Stage(r, d.owner, body, s3MaxPartBytes, algorithm, deadline)
 	if err != nil {
 		return err
 	}

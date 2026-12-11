@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Copy, Globe2, HardDrive, KeyRound, Link2, Monitor, Moon, Plus, ShieldCheck, Sun, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, Check, Copy, Globe2, HardDrive, KeyRound, Link2, Monitor, Moon, Plus, ShieldCheck, Sun, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, NavLink, Navigate, useParams } from "react-router";
@@ -118,10 +118,28 @@ function GeneralTab() {
           <dt className="text-ink-2">{t("settings.role")}</dt>
           <dd>{t(`roles.${user.role}`)}</dd>
           <dt className="text-ink-2">{t("quota.storage")}</dt>
-          <dd className="tabular">
-            {user.quota_bytes === null
-              ? t("quota.usedUnlimited", { used: formatBytes(user.used_bytes, i18n.language) })
-              : t("quota.usedOf", { used: formatBytes(user.used_bytes, i18n.language), total: formatBytes(user.quota_bytes, i18n.language) })}
+          <dd className="flex flex-wrap items-center gap-x-3 gap-y-1 tabular">
+            <span>
+              {user.quota_bytes === null
+                ? t("quota.usedUnlimited", { used: formatBytes(user.used_bytes, i18n.language) })
+                : t("quota.usedOf", { used: formatBytes(user.used_bytes, i18n.language), total: formatBytes(user.quota_bytes, i18n.language) })}
+            </span>
+            <Link to="/storage" className="text-xs font-medium text-accent hover:underline">
+              {t("usage.open")}
+            </Link>
+          </dd>
+          <dt className="text-ink-2">{t("usage.bandwidth")}</dt>
+          <dd className="flex flex-wrap items-center gap-x-4 gap-y-1 tabular">
+            <span className="inline-flex items-center gap-1">
+              <ArrowUp className="size-3.5 text-accent" aria-hidden />
+              <span className="text-ink-2">{t("usage.uploaded")}:</span>
+              <span className="font-medium">{formatBytes(user.uploaded_bytes ?? 0, i18n.language)}</span>
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <ArrowDown className="size-3.5 text-ok" aria-hidden />
+              <span className="text-ink-2">{t("usage.downloaded")}:</span>
+              <span className="font-medium">{formatBytes(user.downloaded_bytes ?? 0, i18n.language)}</span>
+            </span>
           </dd>
         </dl>
       </Section>

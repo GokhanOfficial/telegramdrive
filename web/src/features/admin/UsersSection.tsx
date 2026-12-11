@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Ban, KeyRound, Link2, MoreHorizontal, Pencil, Plus, ShieldCheck, Trash2, UserPlus, UserRound } from "lucide-react";
+import { ArrowDown, ArrowUp, Ban, KeyRound, Link2, MoreHorizontal, Pencil, Plus, ShieldCheck, Trash2, UserPlus, UserRound } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { admin } from "@/api/endpoints";
@@ -222,8 +222,11 @@ function UserRow({
   const { t, i18n } = useTranslation();
   const lang = i18n.language;
   const self = useUser();
+  const uploaded = u.uploaded_bytes ?? 0;
+  const downloaded = u.downloaded_bytes ?? 0;
+  const bandwidthLabel = `${t("usage.uploaded")}: ${formatBytes(uploaded, lang)} · ${t("usage.downloaded")}: ${formatBytes(downloaded, lang)}`;
   return (
-    <li className="grid grid-cols-[32px_minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 md:grid-cols-[32px_minmax(0,1.2fr)_minmax(0,1fr)_120px_auto]">
+    <li className="grid grid-cols-[32px_minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 md:grid-cols-[32px_minmax(0,1.2fr)_minmax(0,1fr)_120px_auto] lg:grid-cols-[32px_minmax(0,1.1fr)_minmax(0,1fr)_minmax(0,0.9fr)_110px_auto]">
       <span className="inline-flex size-8 items-center justify-center rounded-full bg-hover text-sm font-medium text-ink-2 uppercase">{u.username.slice(0, 1)}</span>
       <div className="min-w-0">
         <div className="flex min-w-0 items-center gap-2">
@@ -233,9 +236,10 @@ function UserRow({
           {u.totp_enabled && <ShieldCheck className="size-3.5 shrink-0 text-ok" aria-label={t("totp.on")} />}
           {self.id === u.id && <span className="text-2xs text-ink-3">{t("users.you")}</span>}
         </div>
-        <div className="truncate text-xs text-ink-2 md:hidden">
+        <div className="truncate text-xs text-ink-2 tabular md:hidden">
           {formatBytes(u.used_bytes, lang)}
           {u.quota_bytes !== null && ` / ${formatBytes(u.quota_bytes, lang)}`}
+          {` · ↑ ${formatBytes(uploaded, lang)} · ↓ ${formatBytes(downloaded, lang)}`}
         </div>
       </div>
       <div className="hidden min-w-0 md:block">
@@ -245,6 +249,26 @@ function UserRow({
             : t("quota.usedOf", { used: formatBytes(u.used_bytes, lang), total: formatBytes(u.quota_bytes, lang) })}
         </div>
         {u.quota_bytes !== null && <ProgressBar className="mt-1 max-w-48" value={u.used_bytes} max={u.quota_bytes} tone={u.used_bytes / u.quota_bytes > 0.9 ? "danger" : "accent"} label={u.username} />}
+        <div className="mt-1 flex items-center gap-2.5 text-2xs text-ink-3 tabular lg:hidden" title={bandwidthLabel}>
+          <span className="inline-flex items-center gap-0.5">
+            <ArrowUp className="size-3" aria-hidden />
+            {formatBytes(uploaded, lang)}
+          </span>
+          <span className="inline-flex items-center gap-0.5">
+            <ArrowDown className="size-3" aria-hidden />
+            {formatBytes(downloaded, lang)}
+          </span>
+        </div>
+      </div>
+      <div className="hidden min-w-0 flex-col gap-0.5 text-xs text-ink-2 tabular lg:flex" title={bandwidthLabel} aria-label={bandwidthLabel}>
+        <span className="inline-flex items-center gap-1 truncate">
+          <ArrowUp className="size-3 shrink-0 text-accent" aria-hidden />
+          <span className="truncate">{formatBytes(uploaded, lang)}</span>
+        </span>
+        <span className="inline-flex items-center gap-1 truncate">
+          <ArrowDown className="size-3 shrink-0 text-ok" aria-hidden />
+          <span className="truncate">{formatBytes(downloaded, lang)}</span>
+        </span>
       </div>
       <div className="hidden text-xs text-ink-2 tabular md:block" title={u.last_seen_at ?? undefined}>
         {u.last_seen_at ? formatRelative(u.last_seen_at, lang) : t("users.never")}

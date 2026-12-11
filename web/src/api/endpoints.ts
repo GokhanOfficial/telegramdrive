@@ -34,6 +34,9 @@ import type {
   SettingValue,
   SortKey,
   SortOrder,
+  StorageBandwidth,
+  StorageCategoryKind,
+  StorageSummary,
   TelegramInfo,
   TrashedNode,
   UploadStatus,
@@ -98,6 +101,15 @@ export const nodes = {
     get<Page<LocatedNode>>("/search", { q, cursor, limit: 200 }, signal),
   recent: (cursor?: string | null, signal?: AbortSignal) =>
     get<Page<LocatedNode>>("/recent", { cursor, limit: 100 }, signal),
+};
+
+export const storage = {
+  summary: (signal?: AbortSignal) => get<StorageSummary>("/me/storage", undefined, signal),
+  bandwidth: (days?: number, signal?: AbortSignal) =>
+    get<StorageBandwidth>("/me/storage/bandwidth", { days }, signal),
+  /** Live files, largest first. Omit `category` for every kind. */
+  files: (q: { category?: StorageCategoryKind; cursor?: string | null; limit?: number }, signal?: AbortSignal) =>
+    get<Page<LocatedNode>>("/me/storage/files", { ...q }, signal),
 };
 
 export const downloads = {

@@ -231,8 +231,10 @@ func (s *server) enablePrefetch(ctx context.Context, r *downloadReader) error {
 
 func (s *server) downloadParts(ctx context.Context, id int64) ([]downloadPart, error) {
 	rows, err := s.db.QueryContext(ctx, s.db.Rebind(`SELECT p.plain_offset, p.plain_size, p.stored_size,
-		p.channel_id, c.telegram_id, p.message_id, p.account_id, p.part_hash FROM file_parts p
-		JOIN channels c ON c.id = p.channel_id WHERE p.node_id = ? ORDER BY p.part_no`), id)
+		p.channel_id, c.telegram_id, p.message_id, a.id, p.part_hash, COALESCE(c.owner_user_id = n.user_id, FALSE)
+		FROM file_parts p JOIN nodes n ON n.id = p.node_id JOIN channels c ON c.id = p.channel_id
+		LEFT JOIN accounts a ON a.id = p.account_id AND a.owner_user_id = c.owner_user_id
+		WHERE p.node_id = ? ORDER BY p.part_no`), id)
 	if err != nil {
 		return nil, err
 	}
@@ -240,8 +242,12 @@ func (s *server) downloadParts(ctx context.Context, id int64) ([]downloadPart, e
 	var parts []downloadPart
 	for rows.Next() {
 		var p downloadPart
-		if err := rows.Scan(&p.offset, &p.size, &p.stored, &p.channelID, &p.ref.Channel, &p.ref.MessageID, &p.account, &p.hash); err != nil {
+		var owned bool
+		if err := rows.Scan(&p.offset, &p.size, &p.stored, &p.channelID, &p.ref.Channel, &p.ref.MessageID, &p.account, &p.hash, &owned); err != nil {
 			return nil, err
+		}
+		if !owned {
+			return nil, tg.ErrForbidden
 		}
 		parts = append(parts, p)
 	}
@@ -263,11 +269,17 @@ func (s *server) downloadParts(ctx context.Context, id int64) ([]downloadPart, e
 }
 
 func (s *server) channelReaders(ctx context.Context, channelID int64, fallback *int64) ([]tg.AccountID, error) {
+	return s.channelAccounts(ctx, channelID, fallback, false)
+}
+
+func (s *server) channelAccounts(ctx context.Context, channelID int64, fallback *int64, botsOnly bool) ([]tg.AccountID, error) {
 	rows, err := s.db.QueryContext(ctx, s.db.Rebind(`SELECT a.id FROM accounts a
 		JOIN account_channels ac ON ac.account_id = a.id
-		WHERE ac.channel_id = ? AND ac.is_admin = TRUE AND a.enabled = TRUE
+		JOIN channels c ON c.id = ac.channel_id AND c.owner_user_id = a.owner_user_id
+		WHERE c.id = ? AND ac.is_admin = TRUE AND a.enabled = TRUE
+		AND (a.kind = 'bot' OR (? = FALSE AND a.is_premium = TRUE))
 		AND (a.paused_until IS NULL OR a.paused_until <= ?)
-		ORDER BY CASE WHEN a.kind = 'bot' THEN 0 WHEN a.id = ? THEN 1 ELSE 2 END, a.id`), channelID, time.Now().UTC(), fallback)
+		ORDER BY CASE WHEN a.kind = 'bot' THEN 0 WHEN a.id = ? THEN 1 ELSE 2 END, a.id`), channelID, botsOnly, time.Now().UTC(), fallback)
 	if err != nil {
 		return nil, err
 	}

@@ -310,7 +310,7 @@ func TestPhase1DeleteChannel(t *testing.T) {
 		phase1SQL(t, database, "INSERT INTO channels (telegram_id,owner_user_id,active,created_at,vault_sending) VALUES (100,1,FALSE,?,TRUE)", now)
 		remove("1", 409, "channel_in_use")
 		phase1SQL(t, database, "UPDATE channels SET vault_sending=FALSE WHERE id=1")
-		phase1SQL(t, database, "INSERT INTO accounts (kind,created_at) VALUES ('bot',?)", now)
+		phase1SQL(t, database, "INSERT INTO accounts (kind,owner_user_id,created_at) VALUES ('bot',1,?)", now)
 		phase1SQL(t, database, "INSERT INTO account_channels (account_id,channel_id,is_admin) VALUES (1,1,TRUE)")
 		phase1SQL(t, database, `INSERT INTO nodes (uid,user_id,name,kind,size,created_at,modified_at)
 			VALUES ('00000000000000000000000000000001',1,'stored','file',1,?,?)`, now, now)

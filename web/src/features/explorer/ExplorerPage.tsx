@@ -6,6 +6,7 @@ import {
   FolderInput,
   FolderPlus,
   FolderX,
+  HardDriveUpload,
   LayoutGrid,
   List,
   MoreHorizontal,
@@ -23,6 +24,7 @@ import { nodes } from "@/api/endpoints";
 import { errorMessage } from "@/api/errors";
 import type { DriveNode, Id, PathEntry } from "@/api/types";
 import { commands, currentFolder } from "@/app/commands";
+import { useMe } from "@/app/session";
 import { Button, EmptyState, IconButton, Notice } from "@/components/ui/controls";
 import { DropdownMenu, Sheet } from "@/components/ui/overlays";
 import { cn } from "@/lib/cn";
@@ -97,6 +99,7 @@ export function ExplorerPage() {
   const params = useParams();
   const folderId: Id = params.id && /^\d+$/.test(params.id) ? params.id : "0";
   const mobile = useIsMobile();
+  const needsStorage = useMe().data?.storage_ready === false;
   const [sort, setSort] = useSortPref();
   const [view, setView] = useViewMode(folderId);
   const [details, setDetailsState] = useState(() => readPref<boolean>(DETAILS_KEY, false));
@@ -189,12 +192,18 @@ export function ExplorerPage() {
       <EmptyState
         icon={<UploadCloud className="size-11" strokeWidth={1.3} />}
         title={folderId === "0" ? t("explorer.emptyRootTitle") : t("explorer.emptyTitle")}
-        body={t("explorer.emptyBody")}
+        body={needsStorage ? t("explorer.emptyNeedsStorage") : t("explorer.emptyBody")}
         action={
           <>
-            <Button variant="primary" icon={<Upload className="size-4" />} onClick={() => commands.emit("upload-files")}>
-              {t("nav.uploadFiles")}
-            </Button>
+            {needsStorage ? (
+              <Button variant="primary" icon={<HardDriveUpload className="size-4" />} onClick={() => navigate("/settings/telegram")}>
+                {t("storage.action")}
+              </Button>
+            ) : (
+              <Button variant="primary" icon={<Upload className="size-4" />} onClick={() => commands.emit("upload-files")}>
+                {t("nav.uploadFiles")}
+              </Button>
+            )}
             <Button icon={<FolderPlus className="size-4" />} onClick={ctl.openNewFolder}>
               {t("nav.newFolder")}
             </Button>

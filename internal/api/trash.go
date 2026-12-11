@@ -281,7 +281,7 @@ func (s *server) purgeTree(ctx context.Context, owner, root int64) error {
 	for channel, g := range groups {
 		for start := 0; start < len(g.ids); start += tg.MaxDeleteIDs {
 			messageIDs := g.ids[start:min(len(g.ids), start+tg.MaxDeleteIDs)]
-			if err := s.withChannelAccount(ctx, channel, g.account, func(acct tg.AccountID) error {
+			if err := s.withChannelAccount(ctx, channel, g.account, false, func(acct tg.AccountID) error {
 				return s.storage.DeleteMessages(ctx, acct, g.telegram, messageIDs)
 			}); err != nil {
 				return err

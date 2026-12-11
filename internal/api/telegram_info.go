@@ -67,12 +67,12 @@ func (s *server) nodeTelegram(w http.ResponseWriter, r *http.Request, auth user,
 			failed(w, r, err)
 			return
 		}
-		t.Account, err = s.partAccount(ctx, uploadPart{Account: p.account})
+		t.Account, err = s.partAccount(ctx, owner, uploadPart{Account: p.account})
 		if err != nil {
 			failed(w, r, err)
 			return
 		}
-		err = s.withChannelAccount(ctx, p.channelID, p.account, func(account tg.AccountID) error {
+		err = s.withChannelAccount(ctx, p.channelID, p.account, true, func(account tg.AccountID) error {
 			messages, err := s.storage.GetMessages(ctx, account, p.ref.Channel, []int{p.ref.MessageID})
 			if err != nil {
 				return err
@@ -83,7 +83,7 @@ func (s *server) nodeTelegram(w http.ResponseWriter, r *http.Request, auth user,
 			message := messages[0]
 			t.Name, t.Caption, t.PostedAt, t.EditedAt = message.FileName, message.Caption, message.Date.UTC(), message.EditedAt
 			if t.Account == nil {
-				t.Account, err = s.partAccount(ctx, uploadPart{Account: new(int64(account))})
+				t.Account, err = s.partAccount(ctx, owner, uploadPart{Account: new(int64(account))})
 			}
 			return err
 		})

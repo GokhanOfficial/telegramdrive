@@ -40,10 +40,11 @@ const maxErrorLen = 4096
 
 // Account is an upload account.
 type Account struct {
-	ID      int64
-	Kind    string // KindBot or KindUser
-	Label   string
-	Premium bool
+	ID          int64
+	OwnerUserID int64
+	Kind        string // KindBot or KindUser
+	Label       string
+	Premium     bool
 	// Enabled is false for an account the admin took out of rotation. Add
 	// ignores it (new accounts start enabled); see SetEnabled.
 	Enabled bool
@@ -111,9 +112,9 @@ func (s *Store) Add(ctx context.Context, a Account, sessionEnc []byte) (int64, e
 	}
 	var id int64
 	err := s.db.QueryRowContext(ctx, s.db.Rebind(
-		`INSERT INTO accounts (kind, label, session_enc, is_premium, enabled, daily_quota_bytes, created_at)
-		 VALUES (?, ?, ?, ?, TRUE, ?, ?) RETURNING id`),
-		a.Kind, a.Label, sessionEnc, a.Premium, quota, s.now()).Scan(&id)
+		`INSERT INTO accounts (kind, label, session_enc, is_premium, enabled, daily_quota_bytes, created_at, owner_user_id)
+		 VALUES (?, ?, ?, ?, TRUE, ?, ?, NULLIF(CAST(? AS BIGINT), 0)) RETURNING id`),
+		a.Kind, a.Label, sessionEnc, a.Premium, quota, s.now(), a.OwnerUserID).Scan(&id)
 	if err != nil {
 		return 0, fmt.Errorf("accounts: add: %w", err)
 	}
@@ -127,12 +128,22 @@ func (s *Store) List(ctx context.Context) ([]AccountStatus, error) {
 
 // listAt is List with usage taken from the UTC day of now.
 func (s *Store) listAt(ctx context.Context, now time.Time) ([]AccountStatus, error) {
+	return s.listOwnedAt(ctx, now, 0)
+}
+
+// ListOwned returns accounts belonging to a drive user, ordered by id.
+func (s *Store) ListOwned(ctx context.Context, owner int64) ([]AccountStatus, error) {
+	return s.listOwnedAt(ctx, s.now(), owner)
+}
+
+func (s *Store) listOwnedAt(ctx context.Context, now time.Time, owner int64) ([]AccountStatus, error) {
 	rows, err := s.db.QueryContext(ctx, s.db.Rebind(
-		`SELECT a.id, a.kind, a.label, a.is_premium, a.enabled, a.daily_quota_bytes,
+		`SELECT a.id, COALESCE(a.owner_user_id, 0), a.kind, a.label, a.is_premium, a.enabled, a.daily_quota_bytes,
 		        a.paused_until, a.last_error, COALESCE(u.bytes_uploaded, 0)
 		 FROM accounts a
 		 LEFT JOIN account_usage u ON u.account_id = a.id AND u.day = ?
-		 ORDER BY a.id`), day(now))
+		 WHERE (? OR a.owner_user_id = ?)
+		 ORDER BY a.id`), day(now), owner == 0, owner)
 	if err != nil {
 		return nil, fmt.Errorf("accounts: list: %w", err)
 	}
@@ -145,7 +156,7 @@ func (s *Store) listAt(ctx context.Context, now time.Time) ([]AccountStatus, err
 			paused  sql.NullTime
 			lastErr sql.NullString
 		)
-		if err := rows.Scan(&st.ID, &st.Kind, &st.Label, &st.Premium, &st.Enabled, &quota,
+		if err := rows.Scan(&st.ID, &st.OwnerUserID, &st.Kind, &st.Label, &st.Premium, &st.Enabled, &quota,
 			&paused, &lastErr, &st.UsedToday); err != nil {
 			return nil, fmt.Errorf("accounts: list: %w", err)
 		}

@@ -33,7 +33,7 @@ func correctnessServer(t *testing.T, database *db.DB) (*server, *fake.Storage) {
 		jobs: jobs.New(database, nil), storage: storage, activeParts: make(map[int64]int), uploadWork: make(chan struct{}, 3)}
 	now := time.Now().UTC()
 	correctnessSQL(t, s, "INSERT INTO users (username,password_hash,created_at) VALUES ('owner','unused',?)", now)
-	correctnessSQL(t, s, "INSERT INTO accounts (kind,created_at) VALUES ('bot',?)", now)
+	correctnessSQL(t, s, "INSERT INTO accounts (kind,owner_user_id,created_at) VALUES ('bot',1,?)", now)
 	correctnessSQL(t, s, "INSERT INTO channels (telegram_id,owner_user_id,created_at) VALUES (100,1,?)", now)
 	correctnessSQL(t, s, "INSERT INTO account_channels (account_id,channel_id,is_admin) VALUES (1,1,TRUE)")
 	correctnessSQL(t, s, "INSERT INTO settings (key,value_json,updated_at) VALUES (?,'null',?), ('runtime.dedup-min-bytes','0',?)", encryptionSetting, now, now)
@@ -152,7 +152,7 @@ func TestUploadLosesAssignedAccountAfterProgress(t *testing.T) {
 		ctx := t.Context()
 		s, storage := correctnessServer(t, database)
 		now := time.Now().UTC()
-		correctnessSQL(t, s, "INSERT INTO accounts (kind,created_at) VALUES ('bot',?)", now)
+		correctnessSQL(t, s, "INSERT INTO accounts (kind,owner_user_id,created_at) VALUES ('bot',1,?)", now)
 		correctnessSQL(t, s, "INSERT INTO account_channels (account_id,channel_id,is_admin) VALUES (2,1,TRUE)")
 		u := correctnessUpload(t, s, "partial", plainChunkSize+1)
 		p := correctnessPart(t, s, u)
@@ -232,7 +232,7 @@ func TestReconciliationResumesWithBotAfterFailedBatch(t *testing.T) {
 	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
 		ctx := t.Context()
 		s, storage := correctnessServer(t, database)
-		correctnessSQL(t, s, "INSERT INTO accounts (kind,is_premium,created_at) VALUES ('user',TRUE,?)", time.Now().UTC())
+		correctnessSQL(t, s, "INSERT INTO accounts (kind,is_premium,owner_user_id,created_at) VALUES ('user',TRUE,1,?)", time.Now().UTC())
 		correctnessSQL(t, s, "INSERT INTO account_channels (account_id,channel_id,is_admin) VALUES (2,1,TRUE)")
 		u := correctnessUpload(t, s, "uncertain", 1)
 		p := correctnessPart(t, s, u)
@@ -416,7 +416,7 @@ func TestRolloverMaintainsTwoChannelsWithPremium(t *testing.T) {
 			t.Fatal(err)
 		}
 		countOpen(1)
-		correctnessSQL(t, s, "INSERT INTO accounts (kind,is_premium,created_at) VALUES ('user',TRUE,?)", now)
+		correctnessSQL(t, s, "INSERT INTO accounts (kind,is_premium,owner_user_id,created_at) VALUES ('user',TRUE,1,?)", now)
 		if err := s.rolloverChannels(t.Context(), nil); err != nil {
 			t.Fatal(err)
 		}
@@ -532,7 +532,7 @@ func TestQueuedCopyReroutesAndReconcilesBeforeCancellation(t *testing.T) {
 		s, storage := correctnessServer(t, database)
 		ctx := t.Context()
 		now := time.Now().UTC()
-		correctnessSQL(t, s, "INSERT INTO accounts (kind,created_at) VALUES ('bot',?)", now)
+		correctnessSQL(t, s, "INSERT INTO accounts (kind,owner_user_id,created_at) VALUES ('bot',1,?)", now)
 		correctnessSQL(t, s, "INSERT INTO account_channels (account_id,channel_id,is_admin) VALUES (2,1,TRUE)")
 		content := []byte{1}
 		source := correctnessUpload(t, s, "copy-source", 1)
@@ -683,7 +683,7 @@ func TestHealthRevocationRemovesAccountFromRouting(t *testing.T) {
 func TestRejectedUploadChannelGrantCanReroute(t *testing.T) {
 	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
 		s, storage := correctnessServer(t, database)
-		correctnessSQL(t, s, "INSERT INTO accounts (kind,created_at) VALUES ('bot',?)", time.Now().UTC())
+		correctnessSQL(t, s, "INSERT INTO accounts (kind,owner_user_id,created_at) VALUES ('bot',1,?)", time.Now().UTC())
 		correctnessSQL(t, s, "INSERT INTO account_channels (account_id,channel_id,is_admin) VALUES (2,1,TRUE)")
 		u := correctnessUpload(t, s, "rejected-post", 1)
 		put := func(p *uploadPart) error {
@@ -778,7 +778,7 @@ func TestCopyPlacementFindsCapacityForRestrictedSourcePart(t *testing.T) {
 	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
 		s, _ := correctnessServer(t, database)
 		now := time.Now().UTC()
-		correctnessSQL(t, s, "INSERT INTO accounts (kind,created_at) VALUES ('bot',?)", now)
+		correctnessSQL(t, s, "INSERT INTO accounts (kind,owner_user_id,created_at) VALUES ('bot',1,?)", now)
 		correctnessSQL(t, s, `INSERT INTO channels (telegram_id,owner_user_id,active,created_at)
 			VALUES (200,1,TRUE,?), (300,1,FALSE,?), (400,1,FALSE,?)`, now, now, now)
 		correctnessSQL(t, s, `INSERT INTO account_channels (account_id,channel_id,is_admin)
@@ -829,7 +829,7 @@ func TestCopyReroutesAfterTelegramRejectsGrant(t *testing.T) {
 		s, storage := correctnessServer(t, database)
 		ctx := t.Context()
 		now := time.Now().UTC()
-		correctnessSQL(t, s, "INSERT INTO accounts (kind,created_at) VALUES ('bot',?)", now)
+		correctnessSQL(t, s, "INSERT INTO accounts (kind,owner_user_id,created_at) VALUES ('bot',1,?)", now)
 		correctnessSQL(t, s, "INSERT INTO account_channels (account_id,channel_id,is_admin) VALUES (2,1,TRUE)")
 		source := correctnessUpload(t, s, "copy-source", 1)
 		p := correctnessPart(t, s, source)

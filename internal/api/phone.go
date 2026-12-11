@@ -9,22 +9,33 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/GokhanOfficial/telegramdrive/internal/tg"
 	"github.com/GokhanOfficial/telegramdrive/internal/tg/gotd"
 )
 
 var phonePattern = regexp.MustCompile(`^\+[1-9][0-9]{6,14}$`)
 
-type phoneLogin struct {
-	login    gotd.PhoneChallenge
-	session  string
-	label    string
-	expires  time.Time
-	inUse    bool
-	attempts int
+type phoneAuthenticator interface {
+	StartPhoneLogin(context.Context, string, int, string) (gotd.PhoneChallenge, error)
+	CompletePhoneLogin(context.Context, *gotd.PhoneChallenge, string, string, int, string) (tg.SelfInfo, error)
 }
 
-func (s *server) startPhone(w http.ResponseWriter, r *http.Request, _ user, session string) {
-	remote, ok := s.storage.(*gotd.Storage)
+type phoneLogin struct {
+	login       gotd.PhoneChallenge
+	session     string
+	actor       string
+	owner       int64
+	ownerFilter int64
+	appID       int
+	appHash     string
+	label       string
+	expires     time.Time
+	inUse       bool
+	attempts    int
+}
+
+func (s *server) startPhone(w http.ResponseWriter, r *http.Request, u user, session string) {
+	remote, ok := s.storage.(phoneAuthenticator)
 	if !ok {
 		problem(w, http.StatusConflict, "remote_required", "Phone login requires the Telegram backend")
 		return
@@ -32,12 +43,22 @@ func (s *server) startPhone(w http.ResponseWriter, r *http.Request, _ user, sess
 	var body struct {
 		Phone string `json:"phone"`
 		Label string `json:"label"`
+		Owner string `json:"owner_user_id"`
+		telegramAPIInput
 	}
 	if !decode(w, r, &body) {
 		return
 	}
 	if !phonePattern.MatchString(body.Phone) || len(body.Label) > 128 {
 		problem(w, http.StatusBadRequest, "invalid_phone", "Use an international phone number")
+		return
+	}
+	appID, appHash, ok := s.validateTelegramAPI(w, body.telegramAPIInput)
+	if !ok {
+		return
+	}
+	owner, ok := s.accountOwner(w, r, u, body.Owner)
+	if !ok {
 		return
 	}
 	if !s.limitPasswords(w, r) {
@@ -59,12 +80,13 @@ func (s *server) startPhone(w http.ResponseWriter, r *http.Request, _ user, sess
 	var raw [24]byte
 	rand.Read(raw[:])
 	id := hex.EncodeToString(raw[:])
-	entry := &phoneLogin{session: session, label: body.Label, expires: now.Add(10 * time.Minute), inUse: true}
+	entry := &phoneLogin{session: session, label: body.Label, actor: u.ID, owner: owner,
+		ownerFilter: storageOwnerFilter(r, u), appID: appID, appHash: appHash, expires: now.Add(10 * time.Minute), inUse: true}
 	s.phoneLogins[id] = entry
 	s.phoneMu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 	defer cancel()
-	challenge, err := remote.StartPhoneLogin(ctx, body.Phone)
+	challenge, err := remote.StartPhoneLogin(ctx, body.Phone, entry.appID, entry.appHash)
 	s.phoneMu.Lock()
 	entry.inUse, entry.login = false, challenge
 	if err != nil {
@@ -78,8 +100,8 @@ func (s *server) startPhone(w http.ResponseWriter, r *http.Request, _ user, sess
 	respond(w, http.StatusCreated, map[string]any{"id": id, "step": "code", "expires_at": entry.expires.UTC()})
 }
 
-func (s *server) completePhone(w http.ResponseWriter, r *http.Request, _ user, session string) {
-	remote, ok := s.storage.(*gotd.Storage)
+func (s *server) completePhone(w http.ResponseWriter, r *http.Request, u user, session string) {
+	remote, ok := s.storage.(phoneAuthenticator)
 	if !ok {
 		problem(w, http.StatusConflict, "remote_required", "Phone login requires the Telegram backend")
 		return
@@ -102,7 +124,7 @@ func (s *server) completePhone(w http.ResponseWriter, r *http.Request, _ user, s
 	id := r.PathValue("id")
 	s.phoneMu.Lock()
 	entry := s.phoneLogins[id]
-	if entry == nil || entry.session != session || !entry.expires.After(time.Now()) {
+	if entry == nil || entry.session != session || entry.actor != u.ID || entry.ownerFilter != storageOwnerFilter(r, u) || !entry.expires.After(time.Now()) {
 		s.phoneMu.Unlock()
 		problem(w, http.StatusNotFound, "login_expired", "Telegram login expired")
 		return
@@ -117,7 +139,7 @@ func (s *server) completePhone(w http.ResponseWriter, r *http.Request, _ user, s
 	s.phoneMu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 	defer cancel()
-	info, err := remote.CompletePhoneLogin(ctx, &entry.login, body.Code, body.Password)
+	info, err := remote.CompletePhoneLogin(ctx, &entry.login, body.Code, body.Password, entry.appID, entry.appHash)
 	s.phoneMu.Lock()
 	entry.inUse = false
 	if err == nil || entry.attempts >= 5 {
@@ -139,11 +161,12 @@ func (s *server) completePhone(w http.ResponseWriter, r *http.Request, _ user, s
 			failed(w, r, err)
 			return
 		}
-		sealed, err := s.credentials.seal(storedCredential{Session: raw})
+		defer clear(raw)
+		sealed, err := s.credentials.seal(storedCredential{Session: raw, AppID: entry.appID, AppHash: entry.appHash})
 		if err != nil {
 			failed(w, r, err)
 			return
 		}
-		s.persistAccount(w, r, "user", entry.label, fingerprint, sealed, info)
+		s.persistAccount(w, r, entry.owner, "user", entry.label, fingerprint, sealed, info)
 	}
 }

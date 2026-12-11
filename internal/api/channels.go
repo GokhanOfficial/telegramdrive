@@ -21,7 +21,7 @@ type channelAdminChecker interface {
 
 var errChannelInUse = errors.New("channel is used by files, unfinished uploads or vault publication")
 
-func (s *server) deleteChannel(w http.ResponseWriter, r *http.Request, _ user, _ string) {
+func (s *server) deleteChannel(w http.ResponseWriter, r *http.Request, u user, _ string) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		problem(w, http.StatusBadRequest, "invalid_id", "Invalid channel ID")
@@ -30,14 +30,15 @@ func (s *server) deleteChannel(w http.ResponseWriter, r *http.Request, _ user, _
 	s.vaultMu.Lock()
 	defer s.vaultMu.Unlock()
 	ctx := r.Context()
+	owner := storageOwnerFilter(r, u)
 	err = s.db.InTx(ctx, func(tx *sql.Tx) error {
-		query := "SELECT vault_sending FROM channels WHERE id = ?"
+		query := "SELECT vault_sending FROM channels WHERE id = ? AND (? OR owner_user_id = ?)"
 		if s.db.Dialect == db.Postgres {
 			// Prevent concurrent inserts of references to the channel.
 			query += " FOR UPDATE"
 		}
 		var sending bool
-		if err := tx.QueryRowContext(ctx, s.db.Rebind(query), id).Scan(&sending); err != nil {
+		if err := tx.QueryRowContext(ctx, s.db.Rebind(query), id, owner == 0, owner).Scan(&sending); err != nil {
 			return err
 		}
 		if sending {
@@ -108,9 +109,9 @@ func (s *server) fillChannelAccess(ctx context.Context, list []channel) error {
 	if len(list) == 0 {
 		return nil
 	}
-	acctRows, err := s.db.QueryContext(ctx, `SELECT id, label, telegram_username, kind
+	acctRows, err := s.db.QueryContext(ctx, `SELECT id, label, telegram_username, kind, owner_user_id
 		FROM accounts
-		WHERE enabled = TRUE AND (kind = 'bot' OR is_premium = TRUE)
+		WHERE enabled = TRUE AND (kind = 'bot' OR is_premium = TRUE) AND owner_user_id IS NOT NULL
 		ORDER BY id`)
 	if err != nil {
 		return err
@@ -120,19 +121,22 @@ func (s *server) fillChannelAccess(ctx context.Context, list []channel) error {
 		id  int64
 		ref channelAccountRef
 	}
-	var accts []enabledAcct
+	accts := make(map[int64][]enabledAcct)
 	for acctRows.Next() {
 		var a enabledAcct
-		if err := acctRows.Scan(&a.id, &a.ref.Label, &a.ref.Username, &a.ref.Kind); err != nil {
+		var owner int64
+		if err := acctRows.Scan(&a.id, &a.ref.Label, &a.ref.Username, &a.ref.Kind, &owner); err != nil {
 			return err
 		}
 		a.ref.ID = strconv.FormatInt(a.id, 10)
-		accts = append(accts, a)
+		accts[owner] = append(accts[owner], a)
 	}
 	if err := acctRows.Err(); err != nil {
 		return err
 	}
-	grantRows, err := s.db.QueryContext(ctx, `SELECT channel_id, account_id FROM account_channels WHERE is_admin = TRUE`)
+	grantRows, err := s.db.QueryContext(ctx, `SELECT ac.channel_id, ac.account_id FROM account_channels ac
+		JOIN channels c ON c.id=ac.channel_id JOIN accounts a ON a.id=ac.account_id
+		WHERE ac.is_admin = TRUE AND a.owner_user_id=c.owner_user_id`)
 	if err != nil {
 		return err
 	}
@@ -153,10 +157,11 @@ func (s *server) fillChannelAccess(ctx context.Context, list []channel) error {
 	}
 	for i := range list {
 		chID, _ := strconv.ParseInt(list[i].ID, 10, 64)
+		owner, _ := strconv.ParseInt(list[i].Owner.ID, 10, 64)
 		adminSet := grants[chID]
 		missing := make([]channelAccountRef, 0)
 		adminCount := 0
-		for _, a := range accts {
+		for _, a := range accts[owner] {
 			if adminSet[a.id] {
 				adminCount++
 			} else {
@@ -169,9 +174,10 @@ func (s *server) fillChannelAccess(ctx context.Context, list []channel) error {
 	return nil
 }
 
-func (s *server) channels(w http.ResponseWriter, r *http.Request, _ user, _ string) {
+func (s *server) channels(w http.ResponseWriter, r *http.Request, u user, _ string) {
 	ctx := r.Context()
-	rows, err := s.db.QueryContext(ctx, channelSelect+" ORDER BY c.id")
+	owner := storageOwnerFilter(r, u)
+	rows, err := s.db.QueryContext(ctx, s.db.Rebind(channelSelect+" WHERE (? OR c.owner_user_id = ?) ORDER BY c.id"), owner == 0, owner)
 	if err != nil {
 		failed(w, r, err)
 		return
@@ -197,13 +203,16 @@ func (s *server) channels(w http.ResponseWriter, r *http.Request, _ user, _ stri
 	respond(w, http.StatusOK, map[string]any{"channels": list})
 }
 
-func (s *server) addChannel(w http.ResponseWriter, r *http.Request, _ user, _ string) {
+func (s *server) addChannel(w http.ResponseWriter, r *http.Request, u user, _ string) {
 	var body struct {
 		Owner      string `json:"owner_user_id"`
 		TelegramID int64  `json:"telegram_id"`
 	}
 	if !decode(w, r, &body) {
 		return
+	}
+	if storageOwnerFilter(r, u) != 0 {
+		body.Owner = u.ID
 	}
 	owner, err := strconv.ParseInt(body.Owner, 10, 64)
 	if err != nil || owner < 1 || body.TelegramID < 0 {
@@ -246,7 +255,19 @@ func (s *server) provisionChannel(ctx context.Context, owner, telegramID int64) 
 	if err != nil {
 		return channel{}, err
 	}
-	all, err := s.accounts.List(ctx)
+	if telegramID != 0 {
+		var foreign bool
+		err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT EXISTS (SELECT 1 FROM channels
+			WHERE telegram_id = ? AND (owner_user_id IS NULL OR owner_user_id <> ?))`),
+			telegramID, owner).Scan(&foreign)
+		if err != nil {
+			return channel{}, err
+		}
+		if foreign {
+			return channel{}, errChannelOwner
+		}
+	}
+	all, err := s.accounts.ListOwned(ctx, owner)
 	if err != nil {
 		return channel{}, err
 	}
@@ -349,8 +370,10 @@ func (s *server) storeChannel(ctx context.Context, owner, telegramID int64, titl
 		}
 		for account, hash := range grants {
 			if _, err := tx.ExecContext(ctx, s.db.Rebind(`INSERT INTO account_channels
-				(account_id,channel_id,access_hash,is_admin) VALUES (?,?,?,TRUE) ON CONFLICT (account_id,channel_id) DO UPDATE
-				SET access_hash = excluded.access_hash, is_admin = TRUE`), account, id, hash); err != nil {
+				(account_id,channel_id,access_hash,is_admin)
+				SELECT a.id, ?, ?, TRUE FROM accounts a WHERE a.id = ? AND a.owner_user_id = ?
+				ON CONFLICT (account_id,channel_id) DO UPDATE
+				SET access_hash = excluded.access_hash, is_admin = TRUE`), id, hash, account, owner); err != nil {
 				return err
 			}
 		}
@@ -376,25 +399,19 @@ func (s *server) rolloverChannels(ctx context.Context, _ *jobs.Job) error {
 		return err
 	}
 	limit := settingValue(defs, "channel-max-messages", defaultChannelMaxMessages)
-	var premium bool
-	if err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT EXISTS (SELECT 1 FROM accounts
-		WHERE kind = 'user' AND enabled = TRUE AND is_premium = TRUE AND (paused_until IS NULL OR paused_until <= ?))`),
-		time.Now().UTC()).Scan(&premium); err != nil {
-		return err
-	}
-	if !premium {
-		return nil
-	}
 	rows, err := s.db.QueryContext(ctx, s.db.Rebind(`SELECT u.id, (
 		SELECT COUNT(*) FROM channels c WHERE c.owner_user_id=u.id AND c.active=TRUE
 		AND c.message_count + (SELECT COUNT(*) FROM upload_parts p WHERE p.channel_id=c.id AND p.message_id IS NULL) < ?
 		AND EXISTS (SELECT 1 FROM account_channels ac JOIN accounts a ON a.id=ac.account_id
-			WHERE ac.channel_id=c.id AND ac.is_admin=TRUE AND a.enabled=TRUE AND (a.kind='bot' OR a.is_premium))
+			WHERE ac.channel_id=c.id AND ac.is_admin=TRUE AND a.owner_user_id=u.id
+			AND a.enabled=TRUE AND (a.kind='bot' OR a.is_premium))
 		) FROM users u WHERE u.disabled_at IS NULL
+		AND EXISTS (SELECT 1 FROM accounts a WHERE a.owner_user_id=u.id AND a.kind='user'
+			AND a.enabled=TRUE AND a.is_premium=TRUE AND (a.paused_until IS NULL OR a.paused_until <= ?))
 		AND (EXISTS (SELECT 1 FROM channels WHERE owner_user_id=u.id AND active=TRUE)
 			OR (NOT EXISTS (SELECT 1 FROM channels WHERE owner_user_id=u.id)
 				AND EXISTS (SELECT 1 FROM settings WHERE key=?)))
-		ORDER BY u.id`), limit, encryptionSetting)
+		ORDER BY u.id`), limit, time.Now().UTC(), encryptionSetting)
 	if err != nil {
 		return err
 	}
@@ -423,7 +440,7 @@ func (s *server) rolloverChannels(ctx context.Context, _ *jobs.Job) error {
 	for _, entry := range owners {
 		for n := entry.count; n < activeChannelsPerUser; n++ {
 			_, err := s.provisionChannel(ctx, entry.owner, 0)
-			if errors.Is(err, errProvisionPending) {
+			if errors.Is(err, errProvisionPending) || errors.Is(err, errNoProvisioner) {
 				break
 			}
 			if err != nil {
@@ -440,7 +457,7 @@ func (s *server) rolloverChannels(ctx context.Context, _ *jobs.Job) error {
 	return provisionErr
 }
 
-func (s *server) updateChannel(w http.ResponseWriter, r *http.Request, _ user, _ string) {
+func (s *server) updateChannel(w http.ResponseWriter, r *http.Request, u user, _ string) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id < 1 {
 		problem(w, http.StatusBadRequest, "invalid_id", "Invalid channel ID")
@@ -457,8 +474,10 @@ func (s *server) updateChannel(w http.ResponseWriter, r *http.Request, _ user, _
 		return
 	}
 	ctx := r.Context()
+	owner := storageOwnerFilter(r, u)
 	var updated int64
-	err = s.db.QueryRowContext(ctx, s.db.Rebind("UPDATE channels SET active = ? WHERE id = ? RETURNING id"), *body.Active, id).Scan(&updated)
+	err = s.db.QueryRowContext(ctx, s.db.Rebind("UPDATE channels SET active = ? WHERE id = ? AND (? OR owner_user_id = ?) RETURNING id"),
+		*body.Active, id, owner == 0, owner).Scan(&updated)
 	if err != nil {
 		failed(w, r, err)
 		return
@@ -483,22 +502,23 @@ type channelCheckSummary struct {
 	Errors  int `json:"errors"`
 }
 
-func (s *server) syncChannelAccess(ctx context.Context, accountFilter, channelFilter int64) (channelCheckSummary, error) {
+func (s *server) syncChannelAccess(ctx context.Context, owner, accountFilter, channelFilter int64) (channelCheckSummary, error) {
 	var summary channelCheckSummary
 	checker, ok := s.storage.(channelAdminChecker)
 	if !ok {
 		return summary, nil
 	}
-	allAccounts, err := s.accounts.List(ctx)
+	allAccounts, err := s.accounts.ListOwned(ctx, owner)
 	if err != nil {
 		return summary, err
 	}
 	type targetChannel struct {
 		id         int64
 		telegramID int64
+		owner      int64
 	}
-	chQuery := "SELECT id, telegram_id FROM channels WHERE active = TRUE"
-	var chArgs []any
+	chQuery := "SELECT id, telegram_id, COALESCE(owner_user_id, 0) FROM channels WHERE active = TRUE AND (? OR owner_user_id = ?)"
+	chArgs := []any{owner == 0, owner}
 	if channelFilter > 0 {
 		chQuery += " AND id = ?"
 		chArgs = append(chArgs, channelFilter)
@@ -512,7 +532,7 @@ func (s *server) syncChannelAccess(ctx context.Context, accountFilter, channelFi
 	var channels []targetChannel
 	for rows.Next() {
 		var ch targetChannel
-		if err := rows.Scan(&ch.id, &ch.telegramID); err != nil {
+		if err := rows.Scan(&ch.id, &ch.telegramID, &ch.owner); err != nil {
 			return summary, err
 		}
 		channels = append(channels, ch)
@@ -532,6 +552,9 @@ func (s *server) syncChannelAccess(ctx context.Context, accountFilter, channelFi
 			continue
 		}
 		for _, ch := range channels {
+			if ch.owner == 0 || a.OwnerUserID != ch.owner {
+				continue
+			}
 			summary.Checked++
 			_, hash, err := checker.ChannelAdmin(ctx, tg.AccountID(a.ID), ch.telegramID)
 			if err == nil {
@@ -565,7 +588,7 @@ func (s *server) syncChannelAccess(ctx context.Context, accountFilter, channelFi
 	return summary, nil
 }
 
-func (s *server) checkChannelAccess(w http.ResponseWriter, r *http.Request, _ user, _ string) {
+func (s *server) checkChannelAccess(w http.ResponseWriter, r *http.Request, u user, _ string) {
 	var body struct {
 		AccountID string `json:"account_id"`
 		ChannelID string `json:"channel_id"`
@@ -592,9 +615,16 @@ func (s *server) checkChannelAccess(w http.ResponseWriter, r *http.Request, _ us
 		}
 		channelID = id
 	}
+	owner := storageOwnerFilter(r, u)
+	if owner != 0 {
+		if err := s.checkStorageOwnership(r, owner, accountID, channelID); err != nil {
+			failed(w, r, err)
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 	defer cancel()
-	summary, err := s.syncChannelAccess(ctx, accountID, channelID)
+	summary, err := s.syncChannelAccess(ctx, owner, accountID, channelID)
 	if err != nil {
 		failed(w, r, err)
 		return

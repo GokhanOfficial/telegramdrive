@@ -92,7 +92,7 @@ func (s *server) nextCaption(ctx context.Context) (captionTarget, error) {
 		n.caption_rev, u.username, n.uid, p.part_no, (SELECT COUNT(*) FROM file_parts p2 WHERE p2.node_id = n.id),
 		p.plain_offset, n.size, n.modified_at, p.part_hash, COALESCE(n.content_hash, ''), n.encrypted
 		FROM file_parts p JOIN nodes n ON p.node_id = n.id JOIN users u ON u.id = n.user_id
-		JOIN channels c ON c.id = p.channel_id
+		JOIN channels c ON c.id = p.channel_id AND c.owner_user_id = n.user_id
 		WHERE p.caption_rev_applied < n.caption_rev AND n.trashed_at IS NULL ORDER BY n.id, p.part_no LIMIT 1`).
 		Scan(&target.node, &target.channel, &target.ref.Channel, &target.ref.MessageID, &target.account,
 			&target.revision, &target.meta.User, &target.meta.ID, &target.meta.Part, &target.meta.Parts,
@@ -145,7 +145,7 @@ func (s *server) syncCaptions(ctx context.Context, _ *jobs.Job) error {
 		if err != nil {
 			return err
 		}
-		if err := s.withChannelAccount(ctx, target.channel, target.account, func(account tg.AccountID) error {
+		if err := s.withChannelAccount(ctx, target.channel, target.account, false, func(account tg.AccountID) error {
 			return s.storage.EditCaption(ctx, account, target.ref, encoded)
 		}); err != nil {
 			return err
@@ -157,8 +157,8 @@ func (s *server) syncCaptions(ctx context.Context, _ *jobs.Job) error {
 	}
 }
 
-func (s *server) withChannelAccount(ctx context.Context, channel int64, fallback *int64, call func(tg.AccountID) error) error {
-	ids, err := s.channelReaders(ctx, channel, fallback)
+func (s *server) withChannelAccount(ctx context.Context, channel int64, fallback *int64, botsOnly bool, call func(tg.AccountID) error) error {
+	ids, err := s.channelAccounts(ctx, channel, fallback, botsOnly)
 	if err != nil {
 		return err
 	}
@@ -266,7 +266,7 @@ func (s *server) expireUploads(ctx context.Context, _ *jobs.Job) error {
 func (s *server) purgeUpload(ctx context.Context, id int64) error {
 	var u upload
 	u.ID = id
-	err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT uid, state FROM upload_sessions WHERE id = ?`), id).Scan(&u.UID, &u.State)
+	err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT uid, state, user_id FROM upload_sessions WHERE id = ?`), id).Scan(&u.UID, &u.State, &u.Owner)
 	if errors.Is(err, sql.ErrNoRows) || u.State == "completed" {
 		return nil
 	}
@@ -298,7 +298,7 @@ func (s *server) purgeUpload(ctx context.Context, id int64) error {
 
 func (s *server) deleteUploadPost(ctx context.Context, u upload, p *uploadPart) error {
 	var telegram int64
-	if err := s.db.QueryRowContext(ctx, s.db.Rebind("SELECT telegram_id FROM channels WHERE id = ?"), *p.Channel).Scan(&telegram); err != nil {
+	if err := s.db.QueryRowContext(ctx, s.db.Rebind("SELECT telegram_id FROM channels WHERE id = ? AND owner_user_id = ?"), *p.Channel, u.Owner).Scan(&telegram); err != nil {
 		return err
 	}
 	if p.Message == nil {
@@ -313,7 +313,7 @@ func (s *server) deleteUploadPost(ctx context.Context, u upload, p *uploadPart) 
 			return err
 		}
 	}
-	return s.withChannelAccount(ctx, *p.Channel, p.Account, func(account tg.AccountID) error {
+	return s.withChannelAccount(ctx, *p.Channel, p.Account, false, func(account tg.AccountID) error {
 		return s.storage.DeleteMessages(ctx, account, telegram, []int{int(*p.Message)})
 	})
 }
@@ -336,7 +336,7 @@ func (s *server) checkAccounts(ctx context.Context, _ *jobs.Job) error {
 			return err
 		}
 		if info.Bot || info.Premium {
-			_, _ = s.syncChannelAccess(ctx, a.ID, 0)
+			_, _ = s.syncChannelAccess(ctx, a.OwnerUserID, a.ID, 0)
 		}
 	}
 	return nil

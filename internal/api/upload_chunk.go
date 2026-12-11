@@ -47,13 +47,16 @@ var (
 	errChunkBody      = errors.New("invalid chunk length")
 )
 
-func (s *server) partAccount(ctx context.Context, p uploadPart) (*accountRef, error) {
+func (s *server) partAccount(ctx context.Context, owner int64, p uploadPart) (*accountRef, error) {
 	if p.Account == nil {
 		return nil, nil
 	}
 	a := &accountRef{ID: strconv.FormatInt(*p.Account, 10)}
-	err := s.db.QueryRowContext(ctx, s.db.Rebind("SELECT label, kind, is_premium FROM accounts WHERE id = ?"),
-		*p.Account).Scan(&a.Label, &a.Kind, &a.Premium)
+	err := s.db.QueryRowContext(ctx, s.db.Rebind("SELECT label, kind, is_premium FROM accounts WHERE id = ? AND owner_user_id = ?"),
+		*p.Account, owner).Scan(&a.Label, &a.Kind, &a.Premium)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
 	return a, err
 }
 
@@ -112,14 +115,14 @@ func (s *server) uploadStatus(w http.ResponseWriter, r *http.Request, auth user,
 	}
 	status := make([]uploadPartStatus, 0, len(parts))
 	for _, part := range parts {
-		account, err := s.partAccount(ctx, part)
+		account, err := s.partAccount(ctx, owner, part)
 		if err != nil {
 			failed(w, r, err)
 			return
 		}
 		entry := uploadPartStatus{No: part.No, Offset: part.Offset, Size: part.Size, Confirmed: part.confirmed(u), Account: account}
 		if u.State == "uploading" && u.CopySource == nil && part.Message == nil && part.Channel != nil && !part.Sending && part.oversized() {
-			route, err := s.assignedUploadRoute(ctx, part)
+			route, err := s.assignedUploadRoute(ctx, owner, part)
 			if err != nil {
 				failed(w, r, err)
 				return
@@ -172,7 +175,7 @@ func (p uploadPart) oversized() bool {
 	return p.Stored > int64(tg.BotMaxPieces)*tg.PieceSize || p.Pieces > tg.BotMaxPieces
 }
 
-func (s *server) assignedUploadRoute(ctx context.Context, p uploadPart) (assignedRoute, error) {
+func (s *server) assignedUploadRoute(ctx context.Context, owner int64, p uploadPart) (assignedRoute, error) {
 	var route assignedRoute
 	if p.Channel == nil {
 		return route, nil
@@ -181,13 +184,13 @@ func (s *server) assignedUploadRoute(ctx context.Context, p uploadPart) (assigne
 		COALESCE(ac.is_admin AND a.enabled AND (a.kind = 'bot' OR a.is_premium)
 			AND ((a.kind='user' AND a.is_premium) OR ? = FALSE), FALSE), a.paused_until
 		FROM channels c LEFT JOIN account_channels ac ON ac.channel_id = c.id AND ac.account_id = ?
-		LEFT JOIN accounts a ON a.id = ac.account_id WHERE c.id = ?`),
-		p.oversized(), p.Account, *p.Channel).Scan(&route.telegram, &route.vault, &route.eligible, &route.paused)
+		LEFT JOIN accounts a ON a.id = ac.account_id AND a.owner_user_id = c.owner_user_id AND a.owner_user_id = ?
+		WHERE c.id = ?`), p.oversized(), p.Account, owner, *p.Channel).Scan(&route.telegram, &route.vault, &route.eligible, &route.paused)
 	return route, err
 }
 
 func (s *server) selectUploadRoute(ctx context.Context, u upload, p *uploadPart) (int64, error) {
-	route, err := s.assignedUploadRoute(ctx, *p)
+	route, err := s.assignedUploadRoute(ctx, u.Owner, *p)
 	if err != nil {
 		return 0, err
 	}
@@ -232,7 +235,7 @@ func (s *server) selectUploadRoute(ctx context.Context, u upload, p *uploadPart)
 	capacityFilter := `c.active = TRUE AND c.occupied < ? + CASE WHEN c.id = ? THEN 1 ELSE 0 END`
 	rows, err := s.db.QueryContext(ctx, s.db.Rebind(channelCapacity+`SELECT DISTINCT ac.account_id,a.max_concurrent_parts
 		FROM channel_capacity c JOIN account_channels ac ON ac.channel_id = c.id
-		JOIN accounts a ON a.id=ac.account_id AND a.enabled=TRUE AND (a.kind='bot' OR a.is_premium)
+		JOIN accounts a ON a.id=ac.account_id AND a.owner_user_id=c.owner_user_id AND a.enabled=TRUE AND (a.kind='bot' OR a.is_premium)
 		WHERE ac.is_admin = TRUE AND (c.is_vault_published = TRUE OR ? = FALSE) AND `+capacityFilter),
 		u.Owner, u.Encrypted, maxMessages, p.Channel)
 	if err != nil {
@@ -295,7 +298,7 @@ func (s *server) selectUploadRoute(ctx context.Context, u upload, p *uploadPart)
 		}
 		err := tx.QueryRowContext(ctx, s.db.Rebind(channelCapacity+`SELECT c.id,c.telegram_id FROM channel_capacity c
 			JOIN account_channels ac ON ac.channel_id = c.id AND ac.account_id = ? AND ac.is_admin = TRUE
-			JOIN accounts a ON a.id = ac.account_id AND a.enabled = TRUE AND (a.kind='bot' OR a.is_premium)
+			JOIN accounts a ON a.id = ac.account_id AND a.owner_user_id = c.owner_user_id AND a.enabled = TRUE AND (a.kind='bot' OR a.is_premium)
 			WHERE (a.paused_until IS NULL OR a.paused_until <= ?) AND (c.is_vault_published = TRUE OR ? = FALSE)
 			AND `+capacityFilter+` ORDER BY c.placement_seq,c.id LIMIT 1`),
 			u.Owner, reservation.Account.ID, time.Now().UTC(), u.Encrypted, maxMessages, p.Channel).Scan(&channel, &telegram)
@@ -635,8 +638,9 @@ func (s *server) finishUpload(ctx context.Context, u upload) (*node, error) {
 		id, _ := strconv.ParseInt(r.ID, 10, 64)
 		if _, err := tx.ExecContext(ctx, s.db.Rebind(`INSERT INTO file_parts
 			(node_id, part_no, channel_id, message_id, account_id, plain_offset, plain_size, stored_size, part_hash)
-			SELECT ?, part_no, channel_id, message_id, account_id, plain_offset, plain_size, stored_size, part_hash
-			FROM upload_parts WHERE upload_id = ?`), id, u.ID); err != nil {
+			SELECT ?, p.part_no, p.channel_id, p.message_id, a.id, p.plain_offset, p.plain_size, p.stored_size, p.part_hash
+			FROM upload_parts p LEFT JOIN accounts a ON a.id = p.account_id AND a.owner_user_id = ?
+			WHERE p.upload_id = ?`), id, u.Owner, u.ID); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, s.db.Rebind("UPDATE upload_sessions SET state = 'completed', updated_at = ? WHERE id = ?"),
@@ -755,7 +759,7 @@ func (s *server) putChunk(w http.ResponseWriter, r *http.Request, auth user, _ s
 			out["node"], out["upload_state"] = n, "completed"
 		}
 	}
-	account, err := s.partAccount(ctx, *part)
+	account, err := s.partAccount(ctx, owner, *part)
 	if err != nil {
 		failed(w, r, err)
 		return

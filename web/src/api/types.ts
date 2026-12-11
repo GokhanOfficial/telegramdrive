@@ -46,6 +46,13 @@ export interface MeResponse {
   encryption_enabled?: boolean;
   /** The drive is encrypted and the server doesn't hold the master key yet. */
   key_locked?: boolean;
+  /**
+   * The user owns an active channel that one of their enabled bots or Premium
+   * accounts administers. Only an explicit `false` means setup is incomplete.
+   */
+  storage_ready?: boolean;
+  own_accounts_count?: number;
+  own_channels_count?: number;
 }
 
 export interface LoginRequest {
@@ -280,13 +287,31 @@ export interface AdminAccount extends AccountStatus {
   last_error: string | null;
   created_at: Timestamp;
   missing_channels: ChannelRef[];
+  owner_user_id?: Id;
+  owner_username?: string;
+  has_custom_api_credentials?: boolean;
+  /** The API hash is write-only and never returned. */
+  custom_app_id?: number | null;
 }
 
-export type AddAccountRequest =
-  | { kind: "bot"; token: string; label?: string }
-  | { kind: "user"; session_string: string; label?: string };
+export interface AccountsResponse {
+  accounts: AdminAccount[];
+  /** False when the server has no default Telegram API ID and hash. */
+  server_api_configured?: boolean;
+}
 
-export interface AccountPatch {
+/** A per-account Telegram API ID and hash; send both or neither. */
+export interface ApiCredentials {
+  app_id?: number;
+  app_hash?: string;
+}
+
+export type AddAccountRequest = ApiCredentials &
+  ({ kind: "bot"; token: string; label?: string } | { kind: "user"; session_string: string; label?: string });
+
+export interface AccountPatch extends ApiCredentials {
+  /** Return to the server's default API credentials. */
+  clear_api_credentials?: boolean;
   label?: string;
   enabled?: boolean;
   daily_quota?: number;

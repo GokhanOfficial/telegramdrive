@@ -191,11 +191,26 @@ func (s *server) writeMe(w http.ResponseWriter, r *http.Request, status int, u u
 		failed(w, r, err)
 		return
 	}
-	respond(w, status, map[string]any{"user": u, "encryption_enabled": enabled, "key_locked": locked, "config": map[string]int64{
-		"dedup_min_bytes":      settingValue(defs, "dedup-min-bytes", int64(50_000_000)),
-		"upload_concurrency":   min(int64(cap(s.uploadWork)), settingValue(defs, "upload-concurrency", int64(3))),
-		"trash_retention_days": settingValue(defs, "trash-days", int64(30)), "max_path_bytes": int64(caption.MaxPathLen()),
-	}})
+	owner, _ := strconv.ParseInt(u.ID, 10, 64)
+	var ready bool
+	var accountCount, channelCount int
+	err = s.db.QueryRowContext(r.Context(), s.db.Rebind(`SELECT
+		(SELECT COUNT(*) FROM accounts WHERE owner_user_id = ? AND enabled = TRUE AND (kind = 'bot' OR is_premium = TRUE)),
+		(SELECT COUNT(*) FROM channels WHERE owner_user_id = ? AND active = TRUE),
+		EXISTS (SELECT 1 FROM channels c JOIN account_channels ac ON ac.channel_id = c.id
+			JOIN accounts a ON a.id = ac.account_id AND a.owner_user_id = c.owner_user_id
+			WHERE c.owner_user_id = ? AND c.active = TRUE AND ac.is_admin = TRUE AND a.enabled = TRUE
+			AND (a.kind = 'bot' OR a.is_premium = TRUE))`), owner, owner, owner).Scan(&accountCount, &channelCount, &ready)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	respond(w, status, map[string]any{"user": u, "encryption_enabled": enabled, "key_locked": locked,
+		"storage_ready": ready, "own_accounts_count": accountCount, "own_channels_count": channelCount, "config": map[string]int64{
+			"dedup_min_bytes":      settingValue(defs, "dedup-min-bytes", int64(50_000_000)),
+			"upload_concurrency":   min(int64(cap(s.uploadWork)), settingValue(defs, "upload-concurrency", int64(3))),
+			"trash_retention_days": settingValue(defs, "trash-days", int64(30)), "max_path_bytes": int64(caption.MaxPathLen()),
+		}})
 }
 
 func (s *server) me(w http.ResponseWriter, r *http.Request, u user, _ string) {

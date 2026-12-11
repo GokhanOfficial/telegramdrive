@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,6 +29,8 @@ import (
 type Credentials struct {
 	BotToken string
 	Session  []byte
+	AppID    int    `json:"app_id,omitempty"`
+	AppHash  string `json:"app_hash,omitempty"`
 }
 
 // CredentialSource provides account credentials and keeps the sessions gotd
@@ -469,7 +472,11 @@ func (s *Storage) connectGotd(ctx context.Context, a *account) error {
 	if err != nil {
 		return err
 	}
-	c := telegram.NewClient(s.cfg.AppID, s.cfg.AppHash, s.clientOptions(a, creds, resolver))
+	appID, appHash, err := s.resolveApp(creds.AppID, creds.AppHash)
+	if err != nil {
+		return err
+	}
+	c := telegram.NewClient(appID, appHash, s.clientOptions(a, creds, resolver))
 	if err := c.Start(ctx); err != nil {
 		return err
 	}
@@ -498,6 +505,17 @@ func (s *Storage) connectGotd(ctx context.Context, a *account) error {
 	a.client, a.api, a.files, a.closeFn = c, c.API(), c.FileDC, c.Close
 	ok = true
 	return nil
+}
+
+func (s *Storage) resolveApp(appID int, appHash string) (int, string, error) {
+	if appID == 0 && appHash == "" {
+		appID, appHash = s.cfg.AppID, s.cfg.AppHash
+	}
+	appHash = strings.TrimSpace(appHash)
+	if appID < 1 || appID > math.MaxInt32 || appHash == "" {
+		return 0, "", errors.New("Telegram API credentials are missing or incomplete")
+	}
+	return appID, appHash, nil
 }
 
 // clientOptions are the gotd options of a's client.

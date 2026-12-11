@@ -42,11 +42,11 @@ func (s *server) copyRoutes(ctx context.Context, tx *sql.Tx, source, owner, limi
 		dst.occupied - CASE WHEN dst.id = ? THEN 1 ELSE 0 END, a.kind
 		FROM file_parts p JOIN channels src ON src.id = p.channel_id
 		JOIN account_channels access ON access.channel_id = src.id AND access.is_admin = TRUE
-		JOIN accounts a ON a.id = access.account_id AND a.enabled = TRUE AND (a.kind='bot' OR a.is_premium)
+		JOIN accounts a ON a.id = access.account_id AND a.owner_user_id = src.owner_user_id AND a.enabled = TRUE AND (a.kind='bot' OR a.is_premium)
 		JOIN account_channels dest ON dest.account_id = a.id AND dest.is_admin = TRUE
-		JOIN channel_capacity dst ON dst.id = dest.channel_id AND (dst.active = TRUE OR dst.id = ?)
+		JOIN channel_capacity dst ON dst.id = dest.channel_id AND dst.owner_user_id = a.owner_user_id AND (dst.active = TRUE OR dst.id = ?)
 			AND dst.occupied < ? + CASE WHEN dst.id = ? THEN 1 ELSE 0 END
-		JOIN nodes n ON n.id = p.node_id AND (n.encrypted = FALSE OR dst.is_vault_published = TRUE)
+		JOIN nodes n ON n.id = p.node_id AND n.user_id = src.owner_user_id AND (n.encrypted = FALSE OR dst.is_vault_published = TRUE)
 		WHERE p.node_id = ? AND (? = 0 OR p.part_no = ?) AND (a.paused_until IS NULL OR a.paused_until <= ? OR ?)
 		ORDER BY p.part_no, CASE WHEN a.kind = 'bot' THEN 0 ELSE 1 END, dst.placement_seq, dst.id, a.id`),
 		owner, reuse, reuse, limit, reuse, source, only, only, time.Now().UTC(), includePaused)
@@ -129,12 +129,12 @@ func placeCopyParts(groups [][]copyPart, available map[int64]int64) []copyPart {
 	return result
 }
 
-// Prefer the user's own files, while retaining global deduplication for a
-// verified segment proof. A candidate can still fail routing for some parts.
+// Find matching files owned by the uploader. A candidate can still fail
+// routing for some parts.
 func (s *server) dedupSources(ctx context.Context, tx *sql.Tx, u upload, hash string) ([]int64, error) {
-	rows, err := tx.QueryContext(ctx, s.db.Rebind(`SELECT id FROM nodes WHERE content_hash = ?
-		AND kind = 'file' AND size = ? AND encrypted = ? AND trashed_at IS NULL
-		ORDER BY CASE WHEN user_id = ? THEN 0 ELSE 1 END, id`), hash, u.Size, u.Encrypted, u.Owner)
+	rows, err := tx.QueryContext(ctx, s.db.Rebind(`SELECT n.id FROM nodes n WHERE n.content_hash = ?
+		AND n.kind = 'file' AND n.size = ? AND n.encrypted = ? AND n.trashed_at IS NULL
+		AND n.user_id = ? ORDER BY n.id`), hash, u.Size, u.Encrypted, u.Owner)
 	if err != nil {
 		return nil, err
 	}
@@ -163,11 +163,11 @@ func (s *server) planCopy(ctx context.Context, tx *sql.Tx, source, owner, limit 
 	var count int
 	query := `SELECT size,enc_header,content_hash,COALESCE(mime,''),COALESCE(s3_etag,''),
 		encrypted,(SELECT COUNT(*) FROM file_parts WHERE node_id = n.id)
-		FROM nodes n WHERE id = ? AND kind = 'file' AND trashed_at IS NULL`
+		FROM nodes n WHERE id = ? AND user_id = ? AND kind = 'file' AND trashed_at IS NULL`
 	if s.db.Dialect == db.Postgres {
 		query += " FOR SHARE"
 	}
-	err := tx.QueryRowContext(ctx, s.db.Rebind(query), source).
+	err := tx.QueryRowContext(ctx, s.db.Rebind(query), source, owner).
 		Scan(&meta.size, &meta.header, &meta.hash, &meta.mime, &meta.etag, &meta.encrypted, &count)
 	if errors.Is(err, sql.ErrNoRows) {
 		return meta, nil, errCopyUnavailable
@@ -452,8 +452,8 @@ func (s *server) copyUpload(ctx context.Context, u upload) (*node, error) {
 							channel = rejected.ChannelID
 						}
 						if _, err := tx.ExecContext(dbCtx, s.db.Rebind(`UPDATE account_channels SET is_admin=FALSE
-							WHERE account_id=? AND channel_id=(SELECT id FROM channels WHERE telegram_id=?)`),
-							*p.Account, channel); err != nil {
+							WHERE account_id=? AND channel_id=(SELECT id FROM channels WHERE telegram_id=? AND owner_user_id=?)`),
+							*p.Account, channel, u.Owner); err != nil {
 							return err
 						}
 					}
@@ -486,11 +486,13 @@ func (s *server) selectCopyRoute(ctx context.Context, u upload, p *uploadPart) (
 	var paused nullableTime
 	err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT source.telegram_id,sp.message_id,dest.telegram_id,dest.is_vault_published,
 		COALESCE(a.enabled AND (a.kind='bot' OR a.is_premium) AND src_grant.is_admin AND dst_grant.is_admin, FALSE), a.paused_until
-		FROM file_parts sp JOIN channels source ON source.id=sp.channel_id JOIN channels dest ON dest.id=?
-		LEFT JOIN accounts a ON a.id=?
+		FROM file_parts sp JOIN nodes n ON n.id=sp.node_id
+		JOIN channels source ON source.id=sp.channel_id AND source.owner_user_id=n.user_id
+		JOIN channels dest ON dest.id=?
+		LEFT JOIN accounts a ON a.id=? AND a.owner_user_id=n.user_id AND a.owner_user_id=dest.owner_user_id
 		LEFT JOIN account_channels src_grant ON src_grant.account_id=a.id AND src_grant.channel_id=source.id
 		LEFT JOIN account_channels dst_grant ON dst_grant.account_id=a.id AND dst_grant.channel_id=dest.id
-		WHERE sp.node_id=? AND sp.part_no=?`), *p.Channel, p.Account, *u.CopySource, p.No).
+		WHERE sp.node_id=? AND sp.part_no=? AND n.user_id=?`), *p.Channel, p.Account, *u.CopySource, p.No, u.Owner).
 		Scan(&src.Channel, &src.MessageID, &dst.ChannelID, &vault, &eligible, &paused)
 	if err != nil {
 		return src, dst, err

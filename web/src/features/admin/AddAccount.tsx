@@ -4,14 +4,25 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { encode } from "uqr";
 import { isApiError } from "@/api/client";
-import { admin } from "@/api/endpoints";
+import type { AccountsApi } from "@/api/endpoints";
 import { errorMessage } from "@/api/errors";
-import type { AdminAccount, PhoneStep, QRView } from "@/api/types";
+import type { AdminAccount, ApiCredentials, PhoneStep, QRView } from "@/api/types";
 import { Button, Field, Input, Notice, PasswordInput, Spinner, Textarea } from "@/components/ui/controls";
+import { ApiCredentialsSection } from "@/features/telegram/ApiCredentialsFields";
+import { checkApiCredentials, emptyApiCredentials } from "@/features/telegram/apiCredentials";
 import { cn } from "@/lib/cn";
 import { formatDuration } from "@/lib/format";
 
 type Method = "bot" | "session" | "phone" | "qr";
+
+interface FormProps {
+  api: AccountsApi;
+  onAdded: (a: AdminAccount) => void;
+  /** The shared "custom API credentials" section, rendered inside each form. */
+  credentialsFields: ReactNode;
+  credentials: ApiCredentials;
+  credentialsOk: boolean;
+}
 
 /** Renders a QR code as crisp SVG modules (always dark on light for scanners). */
 export function QRImage({ value, size = 208 }: { value: string; size?: number }) {
@@ -28,7 +39,7 @@ export function QRImage({ value, size = 208 }: { value: string; size?: number })
   );
 }
 
-function BotForm({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
+function BotForm({ api, onAdded, credentialsFields, credentials, credentialsOk }: FormProps) {
   const { t } = useTranslation();
   const [token, setToken] = useState("");
   const [label, setLabel] = useState("");
@@ -42,7 +53,7 @@ function BotForm({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
         setBusy(true);
         setError(null);
         try {
-          onAdded(await admin.addAccount({ kind: "bot", token: token.trim(), label: label.trim() || undefined }));
+          onAdded(await api.add({ kind: "bot", token: token.trim(), label: label.trim() || undefined, ...credentials }));
           setToken("");
           setLabel("");
         } catch (err) {
@@ -59,9 +70,10 @@ function BotForm({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
       <Field label={t("accounts.label")} hint={t("accounts.labelHint")}>
         {(id, d) => <Input id={id} aria-describedby={d} value={label} onChange={(e) => setLabel(e.target.value)} maxLength={128} />}
       </Field>
+      {credentialsFields}
       {error && <Notice tone="danger">{error}</Notice>}
       <div>
-        <Button type="submit" variant="primary" loading={busy} disabled={!token.trim()}>
+        <Button type="submit" variant="primary" loading={busy} disabled={!token.trim() || !credentialsOk}>
           {t("accounts.addBot")}
         </Button>
       </div>
@@ -69,7 +81,7 @@ function BotForm({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
   );
 }
 
-function SessionForm({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
+function SessionForm({ api, onAdded, credentialsFields, credentials, credentialsOk }: FormProps) {
   const { t } = useTranslation();
   const [session, setSession] = useState("");
   const [label, setLabel] = useState("");
@@ -83,7 +95,7 @@ function SessionForm({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
         setBusy(true);
         setError(null);
         try {
-          onAdded(await admin.addAccount({ kind: "user", session_string: session.trim(), label: label.trim() || undefined }));
+          onAdded(await api.add({ kind: "user", session_string: session.trim(), label: label.trim() || undefined, ...credentials }));
           setSession("");
           setLabel("");
         } catch (err) {
@@ -102,9 +114,10 @@ function SessionForm({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
       <Field label={t("accounts.label")} hint={t("accounts.labelHint")}>
         {(id, d) => <Input id={id} aria-describedby={d} value={label} onChange={(e) => setLabel(e.target.value)} maxLength={128} />}
       </Field>
+      {credentialsFields}
       {error && <Notice tone="danger">{error}</Notice>}
       <div>
-        <Button type="submit" variant="primary" loading={busy} disabled={!session.trim()}>
+        <Button type="submit" variant="primary" loading={busy} disabled={!session.trim() || !credentialsOk}>
           {t("accounts.importSession")}
         </Button>
       </div>
@@ -112,7 +125,7 @@ function SessionForm({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
   );
 }
 
-function PhoneForm({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
+function PhoneForm({ api, onAdded, credentialsFields, credentials, credentialsOk }: FormProps) {
   const { t } = useTranslation();
   const [phone, setPhone] = useState("");
   const [label, setLabel] = useState("");
@@ -142,10 +155,10 @@ function PhoneForm({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
         e.preventDefault();
         void run(async () => {
           if (!step) {
-            setStep(await admin.phoneStart({ phone: phone.replace(/[\s-]/g, ""), label: label.trim() || undefined }));
+            setStep(await api.phoneStart({ phone: phone.replace(/[\s-]/g, ""), label: label.trim() || undefined, ...credentials }));
             return;
           }
-          const res = await admin.phoneContinue(step.id, step.step === "code" ? { code } : { code, password });
+          const res = await api.phoneContinue(step.id, step.step === "code" ? { code } : { code, password });
           if ("step" in res) setStep({ ...step, step: res.step });
           else {
             onAdded(res);
@@ -166,6 +179,7 @@ function PhoneForm({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
           <Field label={t("accounts.label")} hint={t("accounts.labelHint")}>
             {(id, d) => <Input id={id} aria-describedby={d} value={label} onChange={(e) => setLabel(e.target.value)} maxLength={128} />}
           </Field>
+          {credentialsFields}
         </>
       )}
       {step?.step === "code" && (
@@ -182,7 +196,7 @@ function PhoneForm({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
       )}
       {error && <Notice tone="danger">{error}</Notice>}
       <div className="flex gap-2">
-        <Button type="submit" variant="primary" loading={busy}>
+        <Button type="submit" variant="primary" loading={busy} disabled={!step && !credentialsOk}>
           {!step ? t("accounts.sendCode") : step.step === "code" ? t("accounts.verifyCode") : t("accounts.signIn")}
         </Button>
         {step && (
@@ -195,7 +209,7 @@ function PhoneForm({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
   );
 }
 
-function QRFlow({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
+function QRFlow({ api, onAdded, credentialsFields, credentials, credentialsOk }: FormProps) {
   const { t } = useTranslation();
   const [label, setLabel] = useState("");
   const [attempt, setAttempt] = useState<string | null>(null);
@@ -207,7 +221,7 @@ function QRFlow({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
 
   const poll = useQuery({
     queryKey: ["qr", attempt],
-    queryFn: ({ signal }) => admin.qrStatus(attempt!, signal),
+    queryFn: ({ signal }) => api.qrStatus(attempt!, signal),
     enabled: !!attempt,
     refetchInterval: 1000,
     retry: false,
@@ -232,7 +246,7 @@ function QRFlow({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
   useEffect(() => {
     if (view?.step !== "ready" || !attempt || registering.current) return;
     registering.current = true;
-    admin
+    api
       .qrSubmit(attempt, {})
       .then((res) => {
         if (!("step" in res)) onAdded(res);
@@ -245,16 +259,16 @@ function QRFlow({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
       .finally(() => {
         registering.current = false;
       });
-  }, [view?.step, attempt, onAdded, t]);
+  }, [view?.step, attempt, api, onAdded, t]);
 
   // Leaving the flow cancels the attempt and closes its Telegram connection.
   const attemptRef = useRef(attempt);
   attemptRef.current = attempt;
   useEffect(
     () => () => {
-      if (attemptRef.current) void admin.qrCancel(attemptRef.current).catch(() => undefined);
+      if (attemptRef.current) void api.qrCancel(attemptRef.current).catch(() => undefined);
     },
-    [],
+    [api],
   );
 
   if (!attempt) {
@@ -266,7 +280,7 @@ function QRFlow({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
           setBusy(true);
           setError(null);
           try {
-            const v = await admin.qrStart({ label: label.trim() || undefined });
+            const v = await api.qrStart({ label: label.trim() || undefined, ...credentials });
             setAttempt(v.id);
           } catch (err) {
             setError(errorMessage(err, t));
@@ -279,9 +293,10 @@ function QRFlow({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
         <Field label={t("accounts.label")} hint={t("accounts.labelHint")}>
           {(id, d) => <Input id={id} aria-describedby={d} value={label} onChange={(e) => setLabel(e.target.value)} maxLength={128} />}
         </Field>
+        {credentialsFields}
         {error && <Notice tone="danger">{error}</Notice>}
         <div>
-          <Button type="submit" variant="primary" loading={busy}>
+          <Button type="submit" variant="primary" loading={busy} disabled={!credentialsOk}>
             {t("accounts.showQr")}
           </Button>
         </div>
@@ -321,7 +336,7 @@ function QRFlow({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
                 e.preventDefault();
                 setBusy(true);
                 try {
-                  await admin.qrSubmit(attempt, { password });
+                  await api.qrSubmit(attempt, { password });
                   setPassword("");
                   void poll.refetch();
                 } catch (err) {
@@ -349,7 +364,7 @@ function QRFlow({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
         <Button
           variant="ghost"
           onClick={() => {
-            void admin.qrCancel(attempt).catch(() => undefined);
+            void api.qrCancel(attempt).catch(() => undefined);
             setAttempt(null);
           }}
         >
@@ -360,9 +375,29 @@ function QRFlow({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
   );
 }
 
-export function AddAccountPanel({ onAdded }: { onAdded: (a: AdminAccount) => void }) {
+export function AddAccountPanel({
+  api,
+  serverApiConfigured,
+  onAdded,
+}: {
+  api: AccountsApi;
+  /** `false` makes the custom API credentials mandatory; unknown leaves them optional. */
+  serverApiConfigured?: boolean;
+  onAdded: (a: AdminAccount) => void;
+}) {
   const { t } = useTranslation();
   const [method, setMethod] = useState<Method>("bot");
+  // Held here so switching sign-in methods keeps what was typed.
+  const [draft, setDraft] = useState(emptyApiCredentials);
+  const required = serverApiConfigured === false;
+  const check = checkApiCredentials(draft, required);
+  const form: FormProps = {
+    api,
+    onAdded,
+    credentials: check.value,
+    credentialsOk: check.ok,
+    credentialsFields: <ApiCredentialsSection draft={draft} onChange={setDraft} check={check} required={required} />,
+  };
   const methods: { v: Method; label: string; icon: ReactNode }[] = [
     { v: "bot", label: t("accounts.methodBot"), icon: <Bot className="size-4" /> },
     { v: "qr", label: t("accounts.methodQr"), icon: <QrCode className="size-4" /> },
@@ -389,10 +424,10 @@ export function AddAccountPanel({ onAdded }: { onAdded: (a: AdminAccount) => voi
           </button>
         ))}
       </div>
-      {method === "bot" && <BotForm onAdded={onAdded} />}
-      {method === "session" && <SessionForm onAdded={onAdded} />}
-      {method === "phone" && <PhoneForm onAdded={onAdded} />}
-      {method === "qr" && <QRFlow onAdded={onAdded} />}
+      {method === "bot" && <BotForm {...form} />}
+      {method === "session" && <SessionForm {...form} />}
+      {method === "phone" && <PhoneForm {...form} />}
+      {method === "qr" && <QRFlow {...form} />}
       {method !== "bot" && <p className="mt-4 text-xs text-ink-3">{t("accounts.premiumNote")}</p>}
     </div>
   );

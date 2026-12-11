@@ -178,8 +178,9 @@ func (s *server) deleteUser(w http.ResponseWriter, r *http.Request, u user, _ st
 		if err := tx.QueryRowContext(ctx, s.db.Rebind(`SELECT
 			EXISTS (SELECT 1 FROM nodes WHERE user_id = ?) OR
 			EXISTS (SELECT 1 FROM channels WHERE owner_user_id = ?) OR
+			EXISTS (SELECT 1 FROM accounts WHERE owner_user_id = ?) OR
 			EXISTS (SELECT 1 FROM upload_sessions WHERE user_id = ? AND state <> 'completed')`),
-			id, id, id).Scan(&inUse); err != nil {
+			id, id, id, id).Scan(&inUse); err != nil {
 			return err
 		}
 		if inUse {
@@ -203,7 +204,7 @@ func (s *server) deleteUser(w http.ResponseWriter, r *http.Request, u user, _ st
 	case errors.Is(err, errLastAdmin):
 		problem(w, http.StatusConflict, "last_admin", "At least one active administrator is required")
 	case errors.Is(err, errUserInUse):
-		problem(w, http.StatusConflict, "user_in_use", "User owns files, channels or unfinished uploads")
+		problem(w, http.StatusConflict, "user_in_use", "User owns files, Telegram accounts, channels or unfinished uploads")
 	case err != nil:
 		failed(w, r, err)
 	default:

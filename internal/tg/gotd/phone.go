@@ -27,9 +27,9 @@ type PhoneChallenge struct {
 }
 
 // StartPhoneLogin requests Telegram's verification code for an existing user.
-func (s *Storage) StartPhoneLogin(ctx context.Context, phone string) (PhoneChallenge, error) {
+func (s *Storage) StartPhoneLogin(ctx context.Context, phone string, appID int, appHash string) (PhoneChallenge, error) {
 	out := PhoneChallenge{Phone: phone}
-	err := s.phoneClient(ctx, nil, func(c *telegram.Client) error {
+	err := s.phoneClient(ctx, appID, appHash, nil, func(c *telegram.Client) error {
 		result, err := c.Auth().SendCode(ctx, phone, auth.SendCodeOptions{})
 		if err != nil {
 			return mapErr(err)
@@ -46,9 +46,9 @@ func (s *Storage) StartPhoneLogin(ctx context.Context, phone string) (PhoneChall
 
 // CompletePhoneLogin signs an existing user in and returns serializable
 // credentials. A two-factor challenge can be resumed with its password.
-func (s *Storage) CompletePhoneLogin(ctx context.Context, challenge *PhoneChallenge, code, password string) (tg.SelfInfo, error) {
+func (s *Storage) CompletePhoneLogin(ctx context.Context, challenge *PhoneChallenge, code, password string, appID int, appHash string) (tg.SelfInfo, error) {
 	var out tg.SelfInfo
-	err := s.phoneClient(ctx, challenge.Session, func(c *telegram.Client) error {
+	err := s.phoneClient(ctx, appID, appHash, challenge.Session, func(c *telegram.Client) error {
 		var authorization *tdtg.AuthAuthorization
 		var err error
 		if challenge.NeedsPassword {
@@ -81,9 +81,10 @@ func (s *Storage) CompletePhoneLogin(ctx context.Context, challenge *PhoneChalle
 	return out, err
 }
 
-func (s *Storage) phoneClient(ctx context.Context, previous []byte, f func(*telegram.Client) error, output *[]byte) error {
-	if s.cfg.AppID < 1 || s.cfg.AppHash == "" {
-		return errors.New("Telegram API credentials are missing")
+func (s *Storage) phoneClient(ctx context.Context, appID int, appHash string, previous []byte, f func(*telegram.Client) error, output *[]byte) error {
+	appID, appHash, err := s.resolveApp(appID, appHash)
+	if err != nil {
+		return err
 	}
 	resolver, err := s.resolver()
 	if err != nil {
@@ -95,7 +96,7 @@ func (s *Storage) phoneClient(ctx context.Context, previous []byte, f func(*tele
 			return err
 		}
 	}
-	client := telegram.NewClient(s.cfg.AppID, s.cfg.AppHash, telegram.Options{SessionStorage: memory, Resolver: resolver})
+	client := telegram.NewClient(appID, appHash, telegram.Options{SessionStorage: memory, Resolver: resolver})
 	if err := client.Start(ctx); err != nil {
 		return mapErr(err)
 	}

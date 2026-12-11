@@ -10,7 +10,7 @@ import { Badge, Button, Field, IconButton, Input, Notice, ProgressBar, Select, S
 import { ConfirmDialog, Dialog, DropdownMenu } from "@/components/ui/overlays";
 import { toast } from "@/components/ui/toast";
 import { NewPasswordFields, passwordOk } from "@/features/auth/passwords";
-import { CopyField } from "@/features/settings/SettingsPage";
+import { CopyField } from "@/components/ui/CopyField";
 import { formatBytes, formatDate, formatRelative } from "@/lib/format";
 import { BytesInput, QueryState, Rows, SectionHeader } from "./common";
 

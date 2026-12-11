@@ -8,10 +8,13 @@ import { errorMessage } from "@/api/errors";
 import type { DriveCredential, Locale } from "@/api/types";
 import { meKey, useUser } from "@/app/session";
 import { Badge, Button, Field, IconButton, Input, Notice, PasswordInput, Spinner } from "@/components/ui/controls";
+import { CopyField } from "@/components/ui/CopyField";
 import { ConfirmDialog, Dialog } from "@/components/ui/overlays";
 import { toast } from "@/components/ui/toast";
 import { QRImage } from "@/features/admin/AddAccount";
 import { ChangePasswordDialog } from "./ChangePasswordDialog";
+import { Section } from "./Section";
+import { TelegramTab } from "./TelegramTab";
 import { applyLocale } from "@/i18n";
 import { copyText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
@@ -19,47 +22,8 @@ import { formatBytes, formatDate } from "@/lib/format";
 import { setTheme, useTheme, type ThemePref } from "@/lib/theme";
 import { groupSecret, newTotpSecret, otpauthUri } from "@/lib/totp";
 
-const TABS = ["general", "security", "connections"] as const;
+const TABS = ["general", "telegram", "security", "connections"] as const;
 type Tab = (typeof TABS)[number];
-
-export function Section({ title, lead, children, action }: { title: ReactNode; lead?: ReactNode; children: ReactNode; action?: ReactNode }) {
-  return (
-    <section className="border-b border-line py-7 first:pt-2 last:border-b-0">
-      <div className="mb-4 flex items-start gap-4">
-        <div className="min-w-0 flex-1">
-          <h2 className="text-md font-semibold">{title}</h2>
-          {lead && <p className="mt-1 max-w-[62ch] text-sm text-ink-2">{lead}</p>}
-        </div>
-        {action}
-      </div>
-      {children}
-    </section>
-  );
-}
-
-export function CopyField({ value, label, mono = true, secret }: { value: string; label: string; mono?: boolean; secret?: boolean }) {
-  const { t } = useTranslation();
-  const [done, setDone] = useState(false);
-  return (
-    <div className="flex min-w-0 items-center gap-1 rounded-lg border border-line bg-shelf pl-3">
-      <span className={cn("min-w-0 flex-1 truncate py-2 text-sm select-all", mono && "font-mono text-xs", secret && "text-ink")} aria-label={label}>
-        {value}
-      </span>
-      <IconButton
-        label={done ? t("common.copied") : t("common.copy")}
-        size="sm"
-        onClick={async () => {
-          if (await copyText(value)) {
-            setDone(true);
-            setTimeout(() => setDone(false), 1500);
-          } else toast.error(t("common.copyFailed"));
-        }}
-      >
-        {done ? <Check className="size-4 text-ok" /> : <Copy className="size-4" />}
-      </IconButton>
-    </div>
-  );
-}
 
 export function CodeBlock({ code, label }: { code: string; label: string }) {
   const { t } = useTranslation();
@@ -624,7 +588,7 @@ export default function SettingsPage() {
     <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto w-full max-w-3xl px-4 pt-4 pb-16 md:px-8">
         <h1 className="text-lg font-semibold">{t("nav.settings")}</h1>
-        <nav className="mt-4 flex gap-1 border-b border-line" aria-label={t("nav.settings")}>
+        <nav className="scroll-thin mt-4 flex gap-1 overflow-x-auto overflow-y-hidden border-b border-line" aria-label={t("nav.settings")}>
           {TABS.map((v) => (
             <NavLink
               key={v}
@@ -632,7 +596,7 @@ export default function SettingsPage() {
               end
               className={({ isActive }) =>
                 cn(
-                  "-mb-px border-b-2 px-3 pb-2.5 text-sm transition-colors",
+                  "border-b-2 px-3 pb-2.5 text-sm whitespace-nowrap transition-colors",
                   isActive || (v === "general" && current === "general") ? "border-accent font-medium text-ink" : "border-transparent text-ink-2 hover:text-ink",
                 )
               }
@@ -643,6 +607,7 @@ export default function SettingsPage() {
         </nav>
         <div className="anim-fade" key={current}>
           {current === "general" && <GeneralTab />}
+          {current === "telegram" && <TelegramTab />}
           {current === "security" && <SecurityTab />}
           {current === "connections" && <ConnectionsTab />}
         </div>

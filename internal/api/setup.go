@@ -46,7 +46,7 @@ func (s *server) setupStatus(w http.ResponseWriter, r *http.Request) {
 		EXISTS (SELECT 1 FROM settings WHERE key = ?),
 		EXISTS (SELECT 1 FROM accounts WHERE enabled = TRUE AND (kind = 'bot' OR is_premium = TRUE)),
 		EXISTS (SELECT 1 FROM channels c JOIN account_channels ac ON ac.channel_id = c.id
-			JOIN accounts a ON a.id = ac.account_id WHERE c.active = TRUE AND ac.is_admin = TRUE
+			JOIN accounts a ON a.id = ac.account_id AND a.owner_user_id = c.owner_user_id WHERE c.active = TRUE AND ac.is_admin = TRUE
 			AND a.enabled = TRUE AND (a.kind = 'bot' OR a.is_premium = TRUE))`), encryptionSetting).
 		Scan(&administrator, &encryption, &account, &channel)
 	if err != nil {

@@ -42,7 +42,7 @@ func (s *server) publishVaults(ctx context.Context, _ *jobs.Job) error {
 		if err != nil {
 			return err
 		}
-		err = s.withChannelAccount(ctx, id, nil, func(acct tg.AccountID) error {
+		err = s.withChannelAccount(ctx, id, nil, sending && message == nil, func(acct tg.AccountID) error {
 			if message == nil {
 				var sent tg.Message
 				var err error

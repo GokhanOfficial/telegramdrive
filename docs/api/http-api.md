@@ -28,7 +28,7 @@ the server throttles a request. A 204 response has an empty body.
 | GET `/auth/oidc/login` | Starts the OIDC authorization code + PKCE flow and redirects to the configured provider. Accepts an optional local `next` redirect path. |
 | GET `/auth/oidc/callback` | Completes the OIDC callback, validates `state`/`nonce`/ID token, and either signs the user in, auto-registers (if enabled), or redirects to `/setup?oidc=1` on an empty instance. |
 | POST `/auth/login` | Accepts `username`, `password`, and optional `totp_code`. Returns the same fields as GET `/auth/me`. |
-| GET, PATCH `/auth/me` | Returns `{user,config,encryption_enabled,key_locked}`. The user includes `root_id` and `has_password`. PATCH accepts `locale` set to `en` or `tr`. |
+| GET, PATCH `/auth/me` | Returns `{user,config,encryption_enabled,key_locked,storage_ready,own_accounts_count,own_channels_count}`. The user includes `root_id` and `has_password`. PATCH accepts `locale` set to `en` or `tr`. |
 | POST `/auth/logout` | Revokes the current session. |
 | POST `/auth/password` | Changes the signed-in user's password using `current_password`, `new_password`, and `totp_code` (required when TOTP is enabled). Returns 204 and revokes other sessions, WebDAV application passwords, and S3 credentials. |
 | POST `/auth/totp` | Sets a base32 `secret` with a current `code` and the drive `password`. Use `secret:null` and `current_code` to remove an existing TOTP secret. Changing an existing secret also requires `current_code`. |
@@ -36,22 +36,20 @@ the server throttles a request. A 204 response has an empty body.
 | POST `/invites/{token}/accept` | Consumes the invitation using `username` and `password`. Returns `{user,config}`. |
 | GET, POST `/admin/users` | Lists users or creates one with `username`, `password`, `role` and optional `quota_bytes`. |
 | PATCH `/admin/users/{id}` | Changes role, disabled status, password, or quota. A null quota is unlimited. |
-| DELETE `/admin/users/{id}` | Deletes an empty user and returns 204. Returns 400 `cannot_delete_self` for the caller's account, 409 `last_admin` for the last enabled administrator, or 409 `user_in_use` when the user owns files, folders, channels, or unfinished uploads. |
+| DELETE `/admin/users/{id}` | Deletes an empty user and returns 204. Returns 400 `cannot_delete_self` for the caller's account, 409 `last_admin` for the last enabled administrator, or 409 `user_in_use` when the user owns files, folders, Telegram accounts, channels, or unfinished uploads. |
 | GET, POST `/admin/invites` | Lists invitations or issues a single-use invitation with `role` and `expires_in_hours`. The creation response contains the URL. |
 | DELETE `/admin/invites/{id}` | Revokes an invitation. |
-| GET `/accounts` | Returns Telegram account availability and daily usage. |
-| GET, POST `/admin/accounts` | Lists Telegram accounts or registers a bot token (`kind:"bot",token`) or Premium user session (`kind:"user",session_string`). `label` is optional. |
-| PATCH, DELETE `/admin/accounts/{id}` | Changes `label`, `enabled`, `daily_quota`, or `rps` (1–100), or removes the account. Give another account access to its channels first to preserve access to documents. |
-| POST `/admin/accounts/phone` | Starts a Telegram phone challenge with `phone` and optional `label`. Returns `id`, `step`, and `expires_at`. |
-| POST `/admin/accounts/phone/{id}` | Continues the challenge with `code`, then with `password` if the response calls for Telegram two-step verification. A successful login registers a Premium account. |
-| POST `/admin/accounts/qr` | Starts a QR attempt with optional `label`. Returns 201 with `id`, `step:"starting"`, and `expires_at`. |
-| GET `/admin/accounts/qr/{id}` | Polls for the current step, QR URL, or terminal error. |
-| POST `/admin/accounts/qr/{id}` | Submits the Telegram two-step password when requested, or registers the account when ready. |
-| DELETE `/admin/accounts/qr/{id}` | Cancels the attempt and closes its Telegram connection. Returns 204. |
-| GET, POST `/admin/channels` | Lists channels or connects a channel using `owner_user_id` and its positive bare `telegram_id`. Omit the Telegram ID to create a private channel with a Premium account. Re-registering a channel for the same user refreshes verified access. |
-| PATCH `/admin/channels/{id}` | Sets `active` for future writes. Existing files stay readable through configured accounts. |
-| DELETE `/admin/channels/{id}` | Removes an empty channel registration and returns 204. Returns 409 `channel_in_use` when files, unfinished uploads, or pending vault publication use the channel. The Telegram channel and its messages stay in Telegram. |
-| POST `/admin/channels/check` | Verifies bot/account admin access against configured Telegram channels and refreshes access status. |
+| GET `/accounts` | Returns the signed-in user's Telegram accounts, availability, daily usage, and access to their own active channels. |
+| GET, POST `/me/accounts`, `/admin/accounts` | Lists accounts or registers a bot (`kind:"bot",token`) or Premium user session (`kind:"user",session_string`). Accepts optional `label` and Telegram API credentials. |
+| PATCH, DELETE `/me/accounts/{id}`, `/admin/accounts/{id}` | Updates `label`, `enabled`, `daily_quota`, `rps` (1–100), `max_concurrent_parts` (1–8), or API credentials, or removes the account. Give a same-owner replacement access to its channels before removing an account that they depend on. Keep a bot for file reads. |
+| POST `/me/accounts/phone`, `/admin/accounts/phone` | Starts a Telegram phone challenge with `phone`, optional `label`, and optional Telegram API credentials. Returns `id`, `step`, and `expires_at`. |
+| POST `/me/accounts/phone/{id}`, `/admin/accounts/phone/{id}` | Continues the challenge with `code`, then with `password` if Telegram asks for two-step verification. A successful login registers a Premium account. |
+| POST `/me/accounts/qr`, `/admin/accounts/qr` | Starts a QR attempt with optional `label` and Telegram API credentials. Returns 201 with `id`, `step:"starting"`, and `expires_at`. |
+| GET, POST, DELETE `/me/accounts/qr/{id}`, `/admin/accounts/qr/{id}` | Polls the attempt, submits the two-step password or registers the account once ready, or cancels the attempt and returns 204. |
+| GET, POST `/me/channels`, `/admin/channels` | Lists channels or registers a positive bare `telegram_id`. Omit the Telegram ID to create a private channel with a Premium account belonging to the owner. Re-registering a channel refreshes verified access. |
+| PATCH `/me/channels/{id}`, `/admin/channels/{id}` | Sets `active` for future writes. Existing files stay readable through the owner's configured bots. |
+| DELETE `/me/channels/{id}`, `/admin/channels/{id}` | Removes an empty channel registration and returns 204. Returns 409 `channel_in_use` when files, unfinished uploads, or pending vault publication use the channel. The Telegram channel and its messages stay in Telegram. |
+| POST `/me/channels/check`, `/admin/channels/check` | Verifies same-owner Telegram admin grants and returns `checked`, `granted`, `missing`, and `errors` counts. Accepts optional `account_id` and `channel_id`. |
 | POST `/admin/unlock` | Unlocks the in-memory master key with `passphrase` when restart locking is enabled. |
 | PATCH `/admin/vault` | Takes `current_passphrase` and `new_passphrase` to rewrap the same key. Channel vault messages update asynchronously. |
 | GET, PATCH `/admin/settings` | Reads runtime settings or changes a `values` map. YAML and environment overrides appear locked. |
@@ -73,6 +71,47 @@ User passwords are at least 12 bytes. Usernames are 1–32 ASCII letters,
 digits, underscores, dashes, or dots. Administrative operations require an
 active drive administrator.
 
+### Telegram storage ownership
+
+Signed-in users manage their own Telegram accounts and channels under
+`/me`. A self-service request for another user's account or channel ID
+returns 404. Administrator lists cover all users. For administrator account
+registration, including phone and QR sign-in, `owner_user_id` defaults to
+the signed-in administrator. Administrator channel registration requires an
+`owner_user_id`. Account management responses include `owner_user_id` and
+`owner_username`.
+
+`storage_ready` becomes true once an enabled bot or Premium account has a
+verified admin grant on an active channel belonging to the same user.
+`own_accounts_count` counts the user's enabled bots and Premium accounts.
+`own_channels_count` counts the user's active channels. Nonempty uploads
+require storage for the uploader and otherwise return 409
+`storage_required`. Downloads and reconciliation scans use the channel
+owner's bots. Server-side copies and deduplication use only the uploader's
+files and same-owner routes.
+
+On upgrade, existing Telegram accounts go to the earliest active
+administrator, or to the earliest user if no active administrator exists.
+Channel ownership stays with the current owner. Users whose channels
+previously used a shared account must connect their own Telegram accounts
+and grant them admin access to those channels.
+
+### Per-account Telegram API credentials
+
+Send a positive `app_id` (up to 2,147,483,647) and nonblank `app_hash`
+together on account registration, including the first phone or QR request.
+Omit both to use the server's Telegram API credentials. If the Telegram
+backend has no server credentials, supply an override when registering the
+account. An incomplete or invalid pair returns 400 `invalid_api_credentials`.
+
+Use PATCH with both fields to replace the override, or send
+`{"clear_api_credentials":true}` by itself or with non-credential fields
+to restore the server defaults. Updates invalidate the account's cached
+Telegram connection. Credentials are stored in the encrypted account
+session. Account list responses include `server_api_configured`, and each
+account includes `has_custom_api_credentials` and, when set,
+`custom_app_id`. The API hash remains write-only.
+
 ### Telegram QR login
 
 Poll the attempt about once per second. During `step:"scan"`, render
@@ -91,9 +130,9 @@ returns 409 `account_exists`. Posting before the expected step returns
 409 `login_not_ready`. A non-Premium account is rejected. Responses
 contain no Telegram session credentials.
 
-The attempt belongs to the initiating administrator's drive session.
-Unknown, cancelled, expired, and other sessions' attempt IDs return 404
-`login_expired` to authenticated administrators. Attempts last five
+The attempt belongs to the initiating drive session and route
+(`/me` or `/admin`). Unknown, cancelled, expired, and other sessions'
+attempt IDs return 404 `login_expired`. Attempts last five
 minutes and end on logout or server shutdown. Cancelling before
 registration discards the drive's attempt. If Telegram already approved
 the scan, manage the resulting Telegram authorization in Telegram's
@@ -195,8 +234,9 @@ before resuming to get the current chunk size and offset. If Telegram
 forgets a partial file, the part restarts with a new Telegram upload
 ID and an offset of zero. Temporary account pauses preserve this
 checkpoint and return `Retry-After`. If the assigned account loses
-access permanently, a part within the validated stored size limit can
-restart on another account. The client receives the usual
+access permanently or belongs to another user after the upgrade, a part
+within the validated stored size limit can restart on an account owned by
+the uploader. The client receives the usual
 `offset_mismatch` with `confirmed:0` if it tries the old offset.
 Previously planned oversized parts can start on an eligible Premium
 account or continue on their current Premium account. If that route is
@@ -206,14 +246,14 @@ that code. Cancel the session and request a new part plan.
 
 Telegram postings with an uncertain outcome are reconciled against channel
 messages before a retry can publish another document. Reconciliation
-prefers an eligible bot reader and saves the next unread ID after each
+uses an eligible bot owned by the channel owner and saves the next unread ID after each
 batch. The scan uses an exact upper bound and checks back to the
 recorded send floor, or to the start of the channel for older sessions.
 If a scan cannot establish the outcome, the send stays pending. PUT
 can return HTTP 503 with `upload_outcome_pending` while reconciliation
 is in progress. Cleanup retains unresolved posts and proceeds with other
 parts and sessions. A channel creation with an uncertain outcome is held
-until an administrator checks Telegram and registers the channel ID.
+until the drive user or an administrator checks Telegram and registers the channel ID.
 
 ## Channel capacity and account admission
 
@@ -222,11 +262,11 @@ channel before posting. Each channel's limit includes its prior document
 posts and current reservations. New placements rotate among eligible
 channels. With an available Premium channel creator, maintenance keeps
 two usable channels per user and provisions replacements when capacity
-runs out. A bot-only installation uses channels supplied by the admin.
+runs out. Bot-only users register their own Telegram channels.
 Existing reservations can finish on a channel taken out of rotation.
 
-The admin account response includes `max_concurrent_parts`. Set it with
-`PATCH /admin/accounts/{id}` to an integer from 1 to 8. It defaults to 2
+Account management responses include `max_concurrent_parts`. Change it with
+`PATCH /me/accounts/{id}` or `PATCH /admin/accounts/{id}`, using an integer from 1 to 8. It defaults to 2
 and limits active chunks and document posts per account, including
 server-side copies and worker retries. An idle resumable part keeps its
 channel reservation and releases the account slot. If the account is

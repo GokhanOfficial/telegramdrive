@@ -1,15 +1,18 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, ExternalLink, Lock, LockOpen, Plus, RefreshCw, RotateCcw, Unlink } from "lucide-react";
+import { Lock, LockOpen, Plus, RefreshCw, RotateCcw } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { admin } from "@/api/endpoints";
 import { errorMessage } from "@/api/errors";
 import type { Channel, Job, JobState, Setting, SettingValue } from "@/api/types";
 import { setKeyLocked, useKeyLocked, useMe } from "@/app/session";
-import { Badge, Button, Field, IconButton, Input, Notice, PasswordInput, Select, Spinner, Switch } from "@/components/ui/controls";
-import { ConfirmDialog, Dialog } from "@/components/ui/overlays";
+import { Badge, Button, Field, Input, Notice, PasswordInput, Select, Spinner } from "@/components/ui/controls";
+import { Dialog } from "@/components/ui/overlays";
 import { toast } from "@/components/ui/toast";
 import { NewPasswordFields, passwordOk } from "@/features/auth/passwords";
+import { ChannelRow, RemoveChannelDialog } from "@/features/telegram/ChannelRow";
+import { invalidateTelegram } from "@/features/telegram/invalidate";
+import { useAccessCheck } from "@/features/telegram/useAccessCheck";
 import i18n from "@/i18n";
 import { parseChannelId } from "@/lib/channel";
 import { cn } from "@/lib/cn";
@@ -48,8 +51,7 @@ function AddChannelDialog({ open, onOpenChange }: { open: boolean; onOpenChange:
         try {
           await admin.addChannel({ owner_user_id: owner, telegram_id: mode === "existing" ? id! : undefined });
           toast.success(t("channels.added"));
-          void qc.invalidateQueries({ queryKey: ["admin", "channels"] });
-          void qc.invalidateQueries({ queryKey: ["setup"] });
+          invalidateTelegram(qc);
           onOpenChange(false);
           setRaw("");
         } catch (e) {
@@ -101,11 +103,10 @@ function AddChannelDialog({ open, onOpenChange }: { open: boolean; onOpenChange:
 }
 
 export function ChannelsSection() {
-  const { t, i18n: inst } = useTranslation();
-  const qc = useQueryClient();
+  const { t } = useTranslation();
   const q = useQuery({ queryKey: ["admin", "channels"], queryFn: admin.channels });
+  const access = useAccessCheck(admin.checkChannelAccess);
   const [adding, setAdding] = useState(false);
-  const [checking, setChecking] = useState(false);
   const [removing, setRemoving] = useState<Channel | null>(null);
   const list = q.data?.channels ?? [];
   return (
@@ -116,29 +117,7 @@ export function ChannelsSection() {
         action={
           <div className="flex flex-wrap items-center gap-2">
             {list.length > 0 && (
-              <Button
-                variant="ghost"
-                icon={<RefreshCw className="size-4" />}
-                loading={checking}
-                onClick={async () => {
-                  setChecking(true);
-                  try {
-                    const res = await admin.checkChannelAccess();
-                    if (res.missing > 0) {
-                      toast.info(t("accounts.checkDoneMissing", { count: res.missing }));
-                    } else {
-                      toast.success(t("accounts.checkDoneAllOk"));
-                    }
-                    void qc.invalidateQueries({ queryKey: ["admin", "channels"] });
-                    void qc.invalidateQueries({ queryKey: ["admin", "accounts"] });
-                    void qc.invalidateQueries({ queryKey: ["accounts-status"] });
-                  } catch (e) {
-                    toast.error(errorMessage(e, t));
-                  } finally {
-                    setChecking(false);
-                  }
-                }}
-              >
+              <Button variant="ghost" icon={<RefreshCw className="size-4" />} loading={access.checking === "all"} onClick={() => void access.run()}>
                 {t("channels.checkAccess")}
               </Button>
             )}
@@ -154,83 +133,13 @@ export function ChannelsSection() {
         ) : (
           <Rows>
             {list.map((c) => (
-              <li key={c.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 px-4 py-3 md:grid-cols-[minmax(0,1.3fr)_minmax(0,0.8fr)_minmax(0,1fr)_auto]">
-                <div className="min-w-0">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span className={cn("truncate text-sm font-medium", !c.active && "text-ink-3")}>{c.title}</span>
-                    <a
-                      href={`https://t.me/c/${c.telegram_id}`}
-                      target="_blank"
-                      rel="noreferrer noopener"
-                      className="shrink-0 text-ink-3 hover:text-accent"
-                      aria-label={t("telegram.open")}
-                    >
-                      <ExternalLink className="size-3.5" />
-                    </a>
-                  </div>
-                  <div className="truncate font-mono text-2xs text-ink-3">{c.telegram_id}</div>
-                  {c.active && c.missing_accounts.length > 0 && (
-                    <div className="mt-1 flex items-center gap-1 text-2xs text-warn">
-                      <AlertTriangle className="size-3 shrink-0" />
-                      <span className="truncate">
-                        {t("channels.missingAccounts", {
-                          accounts: c.missing_accounts
-                            .map((a) => (a.username && a.username.toLowerCase() !== (a.label || "").toLowerCase() ? `${a.label || a.id} (@${a.username})` : a.username ? `@${a.username}` : a.label || a.id))
-                            .join(", "),
-                        })}
-                      </span>
-                    </div>
-                  )}
-                </div>
-                <div className="hidden text-xs text-ink-2 md:block">{c.owner.username}</div>
-                <div className="col-start-1 flex flex-wrap items-center gap-2 text-xs text-ink-2 tabular md:col-start-auto">
-                  {t("channels.messages", { count: c.message_count, formatted: formatNumber(c.message_count, inst.language) })}
-                  {c.vault_published ? <Badge tone="ok">{t("channels.vault")}</Badge> : <Badge tone="warn">{t("channels.noVault")}</Badge>}
-                </div>
-                <div className="col-start-2 row-start-1 flex items-center gap-2 justify-self-end md:col-start-auto md:row-start-auto">
-                  <Switch
-                    checked={c.active}
-                    label={c.active ? t("channels.active") : t("channels.inactive")}
-                    onCheckedChange={async (v) => {
-                      try {
-                        await admin.updateChannel(c.id, { active: v });
-                      } catch (e) {
-                        toast.error(errorMessage(e, t));
-                      } finally {
-                        void qc.invalidateQueries({ queryKey: ["admin", "channels"] });
-                      }
-                    }}
-                  />
-                  <IconButton label={t("channels.removeLabel", { name: c.title })} size="sm" className="hover:bg-danger-soft hover:text-danger" onClick={() => setRemoving(c)}>
-                    <Unlink className="size-4" />
-                  </IconButton>
-                </div>
-              </li>
+              <ChannelRow key={c.id} c={c} showOwner update={admin.updateChannel} onRemove={() => setRemoving(c)} />
             ))}
           </Rows>
         )}
       </QueryState>
       <AddChannelDialog open={adding} onOpenChange={setAdding} />
-      <ConfirmDialog
-        open={!!removing}
-        onOpenChange={(o) => !o && setRemoving(null)}
-        title={t("channels.removeTitle", { name: removing?.title ?? "" })}
-        body={t("channels.removeBody")}
-        confirmLabel={t("channels.remove")}
-        danger
-        onConfirm={async () => {
-          if (!removing) return;
-          try {
-            await admin.deleteChannel(removing.id);
-            toast.success(t("channels.removed"));
-          } finally {
-            void qc.invalidateQueries({ queryKey: ["admin", "channels"] });
-            void qc.invalidateQueries({ queryKey: ["admin", "accounts"] });
-            void qc.invalidateQueries({ queryKey: ["accounts-status"] });
-            void qc.invalidateQueries({ queryKey: ["setup"] });
-          }
-        }}
-      />
+      <RemoveChannelDialog channel={removing} remove={admin.deleteChannel} onClose={() => setRemoving(null)} />
     </>
   );
 }

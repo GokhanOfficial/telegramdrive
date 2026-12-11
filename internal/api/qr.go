@@ -21,7 +21,7 @@ var (
 	errQRPasswordLimit = errors.New("Telegram password attempt limit reached")
 )
 
-type qrRunner func(context.Context, func(string, time.Time), func(context.Context, bool) (string, error)) (tg.SelfInfo, []byte, error)
+type qrRunner func(context.Context, int, string, func(string, time.Time), func(context.Context, bool) (string, error)) (tg.SelfInfo, []byte, error)
 
 type qrView struct {
 	ID              string     `json:"id"`
@@ -36,6 +36,11 @@ type qrView struct {
 type qrLogin struct {
 	view           qrView
 	session, label string
+	actor          string
+	owner          int64
+	ownerFilter    int64
+	appID          int
+	appHash        string
 	cancel         context.CancelFunc
 	password       chan string
 	attempts       int
@@ -45,13 +50,15 @@ type qrLogin struct {
 	err            error
 }
 
-func (s *server) startQR(w http.ResponseWriter, r *http.Request, _ user, session string) {
+func (s *server) startQR(w http.ResponseWriter, r *http.Request, u user, session string) {
 	if s.qrRun == nil {
 		problem(w, http.StatusConflict, "remote_required", "QR login requires the Telegram backend")
 		return
 	}
 	var body struct {
 		Label string `json:"label"`
+		Owner string `json:"owner_user_id"`
+		telegramAPIInput
 	}
 	if !decode(w, r, &body) {
 		return
@@ -61,6 +68,14 @@ func (s *server) startQR(w http.ResponseWriter, r *http.Request, _ user, session
 		return
 	}
 
+	appID, appHash, ok := s.validateTelegramAPI(w, body.telegramAPIInput)
+	if !ok {
+		return
+	}
+	owner, ok := s.accountOwner(w, r, u, body.Owner)
+	if !ok {
+		return
+	}
 	s.qrMu.Lock()
 	if s.qrClosed || len(s.qrLogins) >= qrLimit || s.qrWorkers >= qrLimit {
 		s.qrMu.Unlock()
@@ -69,7 +84,8 @@ func (s *server) startQR(w http.ResponseWriter, r *http.Request, _ user, session
 	}
 	view := qrView{ID: rand.Text(), Step: "starting", Expires: time.Now().UTC().Add(qrLifetime)}
 	ctx, cancel := context.WithDeadline(context.Background(), view.Expires)
-	entry := &qrLogin{view: view, session: session, label: body.Label, password: make(chan string, 1), cancel: cancel}
+	entry := &qrLogin{view: view, session: session, label: body.Label, actor: u.ID, owner: owner,
+		ownerFilter: storageOwnerFilter(r, u), appID: appID, appHash: appHash, password: make(chan string, 1), cancel: cancel}
 	s.qrLogins[view.ID] = entry
 	context.AfterFunc(ctx, func() {
 		s.qrMu.Lock()
@@ -83,7 +99,7 @@ func (s *server) startQR(w http.ResponseWriter, r *http.Request, _ user, session
 }
 
 func (s *server) runQR(ctx context.Context, entry *qrLogin) {
-	info, raw, err := s.qrRun(ctx, func(url string, expires time.Time) {
+	info, raw, err := s.qrRun(ctx, entry.appID, entry.appHash, func(url string, expires time.Time) {
 		expires = expires.UTC()
 		s.qrMu.Lock()
 		entry.view.Step, entry.view.URL, entry.view.TokenExpires = "scan", url, &expires
@@ -114,7 +130,7 @@ func (s *server) runQR(ctx context.Context, entry *qrLogin) {
 			var normalized []byte
 			normalized, fingerprint, err = gotd.ValidateUserSession(ctx, raw)
 			if err == nil {
-				sealed, err = s.credentials.seal(storedCredential{Session: normalized})
+				sealed, err = s.credentials.seal(storedCredential{Session: normalized, AppID: entry.appID, AppHash: entry.appHash})
 				clear(normalized)
 			}
 		}
@@ -133,9 +149,9 @@ func (s *server) runQR(ctx context.Context, entry *qrLogin) {
 	}
 }
 
-func (s *server) qrStatus(w http.ResponseWriter, r *http.Request, _ user, session string) {
+func (s *server) qrStatus(w http.ResponseWriter, r *http.Request, u user, session string) {
 	s.qrMu.Lock()
-	entry := s.qrEntry(r.PathValue("id"), session)
+	entry := s.qrEntry(r.PathValue("id"), session, u.ID, storageOwnerFilter(r, u))
 	if entry == nil {
 		s.qrMu.Unlock()
 		qrExpired(w)
@@ -153,7 +169,7 @@ func (s *server) qrStatus(w http.ResponseWriter, r *http.Request, _ user, sessio
 	respond(w, http.StatusOK, view)
 }
 
-func (s *server) completeQR(w http.ResponseWriter, r *http.Request, _ user, session string) {
+func (s *server) completeQR(w http.ResponseWriter, r *http.Request, u user, session string) {
 	var body struct {
 		Password string `json:"password"`
 	}
@@ -166,7 +182,7 @@ func (s *server) completeQR(w http.ResponseWriter, r *http.Request, _ user, sess
 	}
 	id := r.PathValue("id")
 	s.qrMu.Lock()
-	entry := s.qrEntry(id, session)
+	entry := s.qrEntry(id, session, u.ID, storageOwnerFilter(r, u))
 	if entry == nil {
 		s.qrMu.Unlock()
 		qrExpired(w)
@@ -188,17 +204,17 @@ func (s *server) completeQR(w http.ResponseWriter, r *http.Request, _ user, sess
 		delete(s.qrLogins, id)
 		entry.cancel()
 		s.qrMu.Unlock()
-		s.persistAccount(w, r, "user", entry.label, entry.fingerprint, entry.sealed, entry.info)
+		s.persistAccount(w, r, entry.owner, "user", entry.label, entry.fingerprint, entry.sealed, entry.info)
 	default:
 		s.qrMu.Unlock()
 		problem(w, http.StatusConflict, "login_not_ready", "Telegram login is waiting for the current step")
 	}
 }
 
-func (s *server) cancelQR(w http.ResponseWriter, r *http.Request, _ user, session string) {
+func (s *server) cancelQR(w http.ResponseWriter, r *http.Request, u user, session string) {
 	id := r.PathValue("id")
 	s.qrMu.Lock()
-	entry := s.qrEntry(id, session)
+	entry := s.qrEntry(id, session, u.ID, storageOwnerFilter(r, u))
 	if entry != nil {
 		delete(s.qrLogins, id)
 		entry.cancel()
@@ -233,9 +249,9 @@ func (s *server) stopQR() {
 	s.qrWait.Wait()
 }
 
-func (s *server) qrEntry(id, session string) *qrLogin {
+func (s *server) qrEntry(id, session, actor string, ownerFilter int64) *qrLogin {
 	entry := s.qrLogins[id]
-	if entry == nil || entry.session != session || !entry.view.Expires.After(time.Now()) {
+	if entry == nil || entry.session != session || entry.actor != actor || entry.ownerFilter != ownerFilter || !entry.view.Expires.After(time.Now()) {
 		return nil
 	}
 	return entry

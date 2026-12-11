@@ -3,7 +3,7 @@ import { Bot, Check, LogIn, ShieldAlert, ShieldCheck, UserRound } from "lucide-r
 import { useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Navigate, useNavigate, useSearchParams } from "react-router";
-import { admin, auth, setup } from "@/api/endpoints";
+import { admin, adminAccounts, auth, setup } from "@/api/endpoints";
 import { errorMessage } from "@/api/errors";
 import type { AdminAccount, SetupStep } from "@/api/types";
 import { FullPageLoader } from "@/app/App";
@@ -258,7 +258,7 @@ function AccountRow({ a }: { a: AdminAccount }) {
 
 function AccountsStep({ onDone }: { onDone: () => void }) {
   const { t } = useTranslation();
-  const list = useQuery({ queryKey: ["admin", "accounts"], queryFn: admin.accounts });
+  const list = useQuery({ queryKey: ["admin", "accounts"], queryFn: adminAccounts.list });
   const accounts = list.data?.accounts ?? [];
   return (
     <Panel title={t("setup.accTitle")} lead={t("setup.accLead")}>
@@ -270,6 +270,8 @@ function AccountsStep({ onDone }: { onDone: () => void }) {
         </ul>
       )}
       <AddAccountPanel
+        api={adminAccounts}
+        serverApiConfigured={list.data?.server_api_configured}
         onAdded={() => {
           void list.refetch();
           onDone();
@@ -282,8 +284,10 @@ function AccountsStep({ onDone }: { onDone: () => void }) {
 function ChannelStep({ onDone }: { onDone: () => void }) {
   const { t } = useTranslation();
   const me = useMe();
-  const accounts = useQuery({ queryKey: ["admin", "accounts"], queryFn: admin.accounts });
-  const canCreate = (accounts.data?.accounts ?? []).some((a) => a.kind === "user" && a.premium && a.enabled);
+  const accounts = useQuery({ queryKey: ["admin", "accounts"], queryFn: adminAccounts.list });
+  const canCreate = (accounts.data?.accounts ?? []).some(
+    (a) => a.kind === "user" && a.premium && a.enabled && (!a.owner_user_id || a.owner_user_id === me.data?.user.id),
+  );
   const [mode, setMode] = useState<"existing" | "create">("existing");
   const [raw, setRaw] = useState("");
   const [busy, setBusy] = useState(false);

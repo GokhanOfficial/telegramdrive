@@ -34,7 +34,16 @@ func (s *server) findPostedPart(ctx context.Context, u upload, p *uploadPart, pe
 	if p.Channel == nil {
 		return found, tg.ErrOutcomeUnknown
 	}
-	err := s.withChannelAccount(ctx, *p.Channel, p.Account, func(account tg.AccountID) error {
+	var owned bool
+	err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT EXISTS (SELECT 1 FROM channels
+		WHERE id = ? AND owner_user_id = ? AND telegram_id = ?)`), *p.Channel, u.Owner, peer.ChannelID).Scan(&owned)
+	if err != nil {
+		return found, err
+	}
+	if !owned {
+		return found, tg.ErrOutcomeUnknown
+	}
+	err = s.withChannelAccount(ctx, *p.Channel, p.Account, true, func(account tg.AccountID) error {
 		var err error
 		found, err = s.scanPostedPart(ctx, u, p, peer, account)
 		return err
@@ -45,7 +54,8 @@ func (s *server) findPostedPart(ctx context.Context, u upload, p *uploadPart, pe
 		var until time.Time
 		err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT a.paused_until FROM accounts a
 			JOIN account_channels ac ON ac.account_id = a.id
-			WHERE ac.channel_id = ? AND ac.is_admin = TRUE AND a.enabled = TRUE AND a.paused_until > ?
+			JOIN channels c ON c.id = ac.channel_id AND c.owner_user_id = a.owner_user_id
+			WHERE c.id = ? AND ac.is_admin = TRUE AND a.enabled = TRUE AND a.kind = 'bot' AND a.paused_until > ?
 			ORDER BY a.paused_until LIMIT 1`), *p.Channel, time.Now().UTC()).Scan(&until)
 		switch {
 		case err == nil:

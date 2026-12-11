@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -32,7 +33,7 @@ func testAdminQRLogin(t *testing.T, database *db.DB) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run := func(ctx context.Context, show func(string, time.Time), password func(context.Context, bool) (string, error)) (tg.SelfInfo, []byte, error) {
+	run := func(ctx context.Context, appID int, appHash string, show func(string, time.Time), password func(context.Context, bool) (string, error)) (tg.SelfInfo, []byte, error) {
 		defer func() { stopped <- struct{}{} }()
 		show("tg://login?token=test", time.Now().Add(time.Minute))
 		select {
@@ -46,6 +47,9 @@ func testAdminQRLogin(t *testing.T, database *db.DB) {
 				return tg.SelfInfo{}, nil, err
 			}
 			if value == "test-password" {
+				if appID != 42 || appHash != "offline-qr-hash" {
+					return tg.SelfInfo{}, nil, errors.New("QR login received the wrong API credentials")
+				}
 				return tg.SelfInfo{ID: 999, Username: "premium", Premium: true}, bytes.Clone(raw), nil
 			}
 		}
@@ -71,23 +75,24 @@ func testAdminQRLogin(t *testing.T, database *db.DB) {
 	other := call("POST", "/api/auth/login", credentials, nil, 200).Result().Cookies()[0]
 	call("POST", "/api/admin/users", `{"username":"friend","password":"other-long-password","role":"user"}`, owner, 201)
 	friend := call("POST", "/api/auth/login", `{"username":"friend","password":"other-long-password"}`, nil, 200).Result().Cookies()[0]
-	const base = "/api/admin/accounts/qr"
-	call("POST", base, "{}", nil, 401)
-	call("POST", base, "{}", friend, 403)
-	start := func() string {
+	const adminPath = "/api/admin/accounts/qr"
+	const selfPath = "/api/me/accounts/qr"
+	call("POST", adminPath, "{}", nil, 401)
+	call("POST", adminPath, "{}", friend, 403)
+	start := func(base string, cookie *http.Cookie, body string) string {
 		t.Helper()
-		out := call("POST", base, `{"label":"Local test"}`, owner, 201)
+		out := call("POST", base, body, cookie, 201)
 		var result struct{ ID string }
 		if json.Unmarshal(out.Body.Bytes(), &result) != nil || result.ID == "" {
 			t.Fatalf("missing attempt ID: %s", out.Body)
 		}
 		return base + "/" + result.ID
 	}
-	wait := func(path, field string) {
+	wait := func(path, field string, cookie *http.Cookie) {
 		t.Helper()
 		deadline := time.Now().Add(3 * time.Second)
 		for {
-			result := call("GET", path, "", owner, 200)
+			result := call("GET", path, "", cookie, 200)
 			if strings.Contains(result.Body.String(), field) {
 				return
 			}
@@ -105,8 +110,8 @@ func testAdminQRLogin(t *testing.T, database *db.DB) {
 			t.Fatal("QR connection did not stop")
 		}
 	}
-	path := start()
-	wait(path, `"url":"tg://login?token=test"`)
+	path := start(adminPath, owner, "{}")
+	wait(path, `"url":"tg://login?token=test"`, owner)
 	call("GET", path, "", other, 404)
 	call("POST", path, `{"password":"guess"}`, other, 404)
 	call("DELETE", path, "", other, 404)
@@ -115,26 +120,30 @@ func testAdminQRLogin(t *testing.T, database *db.DB) {
 	waitStopped()
 	call("GET", path, "", owner, 404)
 
-	path = start()
+	path = start(selfPath, friend, `{"label":"Local test","owner_user_id":"1","app_id":42,"app_hash":"offline-qr-hash"}`)
+	call("GET", path, "", owner, 404)
 	close(scan)
-	wait(path, `"step":"password"`)
-	call("POST", path, `{"password":"wrong"}`, owner, 202)
-	wait(path, `"invalid_password":true`)
-	call("POST", path, `{"password":"test-password"}`, owner, 202)
-	wait(path, `"step":"ready"`)
+	wait(path, `"step":"password"`, friend)
+	call("POST", path, `{"password":"wrong"}`, friend, 202)
+	wait(path, `"invalid_password":true`, friend)
+	call("POST", path, `{"password":"test-password"}`, friend, 202)
+	wait(path, `"step":"ready"`, friend)
 	var count int
 	if err := database.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM accounts").Scan(&count); err != nil || count != 0 {
 		t.Fatalf("account persisted before completion: count %d, error %v", count, err)
 	}
-	out := call("POST", path, "{}", owner, 201)
-	if !strings.Contains(out.Body.String(), "Local test") || strings.Contains(out.Body.String(), "session_enc") {
+	out := call("POST", path, "{}", friend, 201)
+	account := isolationJSON[adminAccount](t, out.Body.Bytes())
+	if account.Label != "Local test" || account.OwnerUsername != "friend" || !account.HasCustomAPI ||
+		account.CustomAppID == nil || *account.CustomAppID != 42 ||
+		strings.Contains(out.Body.String(), "session_enc") || strings.Contains(out.Body.String(), "offline-qr-hash") {
 		t.Fatalf("unexpected account response: %s", out.Body)
 	}
-	call("POST", path, "{}", owner, 404)
+	call("POST", path, "{}", friend, 404)
 	waitStopped()
 
-	path = start()
-	wait(path, `"step":"password"`)
+	path = start(adminPath, owner, "{}")
+	wait(path, `"step":"password"`, owner)
 	call("POST", "/api/auth/logout", "", owner, 204)
 	waitStopped()
 	call("GET", path, "", owner, 401)

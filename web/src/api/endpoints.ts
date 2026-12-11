@@ -2,8 +2,10 @@ import { del, get, patch, post, withQuery } from "./client";
 import type {
   AccountPatch,
   AccountStatus,
+  AccountsResponse,
   AddAccountRequest,
   AdminAccount,
+  ApiCredentials,
   AdminUser,
   AuthProviders,
   Channel,
@@ -121,6 +123,44 @@ export const accounts = {
   status: (signal?: AbortSignal) => get<{ accounts: AccountStatus[] }>("/accounts", undefined, signal),
 };
 
+/**
+ * Telegram account management. The same shape serves every user's own accounts
+ * (`/me/accounts`) and the administrator's view (`/admin/accounts`).
+ */
+function accountsApi(base: "/me/accounts" | "/admin/accounts") {
+  const at = (kind: "" | "/phone" | "/qr", id: Id) => `${base}${kind}/${encodeURIComponent(id)}`;
+  return {
+    list: () => get<AccountsResponse>(base),
+    add: (body: AddAccountRequest) => post<AdminAccount>(base, body),
+    update: (id: Id, body: AccountPatch) => patch<AdminAccount>(at("", id), body),
+    remove: (id: Id) => del(at("", id)),
+    phoneStart: (body: ApiCredentials & { phone: string; label?: string }) => post<PhoneStep>(`${base}/phone`, body),
+    /** Returns the next step (202) or the registered account (201). */
+    phoneContinue: (id: Id, body: { code?: string; password?: string }) =>
+      post<PhoneStep | AdminAccount>(at("/phone", id), body),
+    qrStart: (body: ApiCredentials & { label?: string }) => post<QRView>(`${base}/qr`, body),
+    qrStatus: (id: Id, signal?: AbortSignal) => get<QRView>(at("/qr", id), undefined, signal),
+    /** `{password}` during step "password"; `{}` during step "ready" registers the account. */
+    qrSubmit: (id: Id, body: { password?: string }) => post<QRView | AdminAccount>(at("/qr", id), body),
+    qrCancel: (id: Id) => del(at("/qr", id)),
+  };
+}
+export type AccountsApi = ReturnType<typeof accountsApi>;
+
+export const meAccounts = accountsApi("/me/accounts");
+export const adminAccounts = accountsApi("/admin/accounts");
+
+/** The signed-in user's own storage channels. */
+export const meChannels = {
+  list: () => get<{ channels: Channel[] }>("/me/channels"),
+  /** Omit `telegram_id` to have the user's Premium account create the channel. */
+  add: (body: { telegram_id?: number }) => post<Channel>("/me/channels", body),
+  check: (body?: { account_id?: Id; channel_id?: Id }) => post<ChannelCheckSummary>("/me/channels/check", body ?? {}),
+  update: (id: Id, body: { active: boolean }) => patch<Channel>(`/me/channels/${encodeURIComponent(id)}`, body),
+  /** Detaches an empty channel from TelegramDrive; the Telegram channel is untouched. */
+  remove: (id: Id) => del(`/me/channels/${encodeURIComponent(id)}`),
+};
+
 export const admin = {
   users: () => get<{ users: AdminUser[] }>("/admin/users"),
   createUser: (body: { username: string; password: string; role: Role; quota_bytes: number | null }) =>
@@ -133,21 +173,6 @@ export const admin = {
   invites: () => get<{ invites: Invite[] }>("/admin/invites"),
   createInvite: (body: { role: Role; expires_in_hours: number }) => post<Invite>("/admin/invites", body),
   deleteInvite: (id: Id) => del(`/admin/invites/${id}`),
-  accounts: () => get<{ accounts: AdminAccount[] }>("/admin/accounts"),
-  addAccount: (body: AddAccountRequest) => post<AdminAccount>("/admin/accounts", body),
-  updateAccount: (id: Id, body: AccountPatch) => patch<AdminAccount>(`/admin/accounts/${id}`, body),
-  deleteAccount: (id: Id) => del(`/admin/accounts/${id}`),
-  phoneStart: (body: { phone: string; label?: string }) => post<PhoneStep>("/admin/accounts/phone", body),
-  /** Returns the next step (202) or the registered account (201). */
-  phoneContinue: (id: Id, body: { code?: string; password?: string }) =>
-    post<PhoneStep | AdminAccount>(`/admin/accounts/phone/${encodeURIComponent(id)}`, body),
-  qrStart: (body: { label?: string }) => post<QRView>("/admin/accounts/qr", body),
-  qrStatus: (id: Id, signal?: AbortSignal) =>
-    get<QRView>(`/admin/accounts/qr/${encodeURIComponent(id)}`, undefined, signal),
-  /** `{password}` during step "password"; `{}` during step "ready" registers the account. */
-  qrSubmit: (id: Id, body: { password?: string }) =>
-    post<QRView | AdminAccount>(`/admin/accounts/qr/${encodeURIComponent(id)}`, body),
-  qrCancel: (id: Id) => del(`/admin/accounts/qr/${encodeURIComponent(id)}`),
   channels: () => get<{ channels: Channel[] }>("/admin/channels"),
   addChannel: (body: { owner_user_id: Id; telegram_id?: number }) => post<Channel>("/admin/channels", body),
   checkChannelAccess: (body?: { account_id?: Id; channel_id?: Id }) =>

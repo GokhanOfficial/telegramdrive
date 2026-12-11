@@ -292,7 +292,7 @@ func (s *server) beginUpload(ctx context.Context, owner int64, req uploadRequest
 		}
 		var eligible, premium bool
 		if err := tx.QueryRowContext(ctx, s.db.Rebind(`SELECT COUNT(*) > 0, COUNT(CASE WHEN a.kind = 'user' AND a.is_premium = TRUE THEN 1 END) > 0
-			FROM channels c JOIN account_channels ac ON ac.channel_id = c.id JOIN accounts a ON a.id = ac.account_id
+			FROM channels c JOIN account_channels ac ON ac.channel_id = c.id JOIN accounts a ON a.id = ac.account_id AND a.owner_user_id = c.owner_user_id
 			WHERE c.owner_user_id = ? AND c.active = TRUE AND ac.is_admin = TRUE AND a.enabled = TRUE
 			AND (a.kind = 'bot' OR a.is_premium = TRUE)`), owner).Scan(&eligible, &premium); err != nil {
 			return err

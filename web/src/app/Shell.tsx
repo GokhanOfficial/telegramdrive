@@ -30,6 +30,7 @@ import { Button, IconButton, Notice, PasswordInput, ProgressBar } from "@/compon
 import { Dialog, DropdownMenu } from "@/components/ui/overlays";
 import { toast } from "@/components/ui/toast";
 import { useFolderDrop } from "@/features/explorer/dnd";
+import { StorageSetupBanner } from "@/features/telegram/StorageSetup";
 import { TransfersDock } from "@/features/transfers/TransfersDock";
 import { applyLocale } from "@/i18n";
 import { cn } from "@/lib/cn";
@@ -40,7 +41,7 @@ import { entriesFromInput } from "@/upload/collect";
 import { UploadProvider, useUploadManager, useUploads } from "@/upload/UploadProvider";
 import { commands, currentFolder, dockVisible } from "./commands";
 import { FolderTree } from "./FolderTree";
-import { meKey, setKeyLocked, useClientConfig, useKeyLocked, useUser } from "./session";
+import { meKey, setKeyLocked, useClientConfig, useKeyLocked, useMe, useUser } from "./session";
 
 // ---- Sidebar ---------------------------------------------------------------------
 
@@ -450,12 +451,24 @@ function UnlockDialog() {
   );
 }
 
+/** Where uploading happens, so a "can't upload yet" hint is useful. */
+const UPLOAD_ROUTES = /^\/(files|recent|transfers)(\/|$)/;
+
+/**
+ * At most one setup banner: the administrator's unfinished server setup wins,
+ * otherwise the user's own storage onboarding.
+ */
 function SetupBanner() {
   const { t } = useTranslation();
   const user = useUser();
+  const me = useMe().data;
+  const { pathname } = useLocation();
   const status = useQuery({ queryKey: ["setup"], queryFn: setup.status, staleTime: 30_000, enabled: user.role === "admin" });
   const step = status.data?.step;
-  if (user.role !== "admin" || !step || step === "done") return null;
+  if (user.role !== "admin" || !step || step === "done") {
+    // Only an explicit `false`: older answers without the field stay quiet.
+    return me?.storage_ready === false && UPLOAD_ROUTES.test(pathname) ? <StorageSetupBanner me={me} /> : null;
+  }
   return (
     <Notice
       tone="accent"

@@ -94,15 +94,13 @@ func testChannelAccessCheckAndReporting(t *testing.T, database *db.DB) {
 	// Add two bots with usernames directly in DB so we control exact usernames.
 	var bot1ID, bot4ID int64
 	if err := database.QueryRowContext(context.Background(), database.Rebind(`INSERT INTO accounts
-		(kind, label, session_enc, is_premium, telegram_id, telegram_username, created_at, credential_fingerprint)
-		VALUES ('bot', 'storage-bot-1', ?, FALSE, 1001, 'StorageBot1', CURRENT_TIMESTAMP, 'fp-bot-1') RETURNING id`),
-		[]byte("x")).Scan(&bot1ID); err != nil {
+		(kind, label, owner_user_id, is_premium, telegram_id, telegram_username, created_at, credential_fingerprint)
+		VALUES ('bot', 'storage-bot-1', 1, FALSE, 1001, 'StorageBot1', CURRENT_TIMESTAMP, 'fp-bot-1') RETURNING id`)).Scan(&bot1ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.QueryRowContext(context.Background(), database.Rebind(`INSERT INTO accounts
-		(kind, label, session_enc, is_premium, telegram_id, telegram_username, created_at, credential_fingerprint)
-		VALUES ('bot', 'storage-bot-4', ?, FALSE, 1004, 'StorageBot4', CURRENT_TIMESTAMP, 'fp-bot-4') RETURNING id`),
-		[]byte("x")).Scan(&bot4ID); err != nil {
+		(kind, label, owner_user_id, is_premium, telegram_id, telegram_username, created_at, credential_fingerprint)
+		VALUES ('bot', 'storage-bot-4', 1, FALSE, 1004, 'StorageBot4', CURRENT_TIMESTAMP, 'fp-bot-4') RETURNING id`)).Scan(&bot4ID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -179,7 +177,7 @@ func testChannelAccessCheckAndReporting(t *testing.T, database *db.DB) {
 	// First check while bot4 is still missing.
 	srv := &server{db: database, storage: stub, accounts: accounts.NewStore(database, nil)}
 	srv.router = accounts.NewRouter(srv.accounts, nil)
-	summary, err := srv.syncChannelAccess(context.Background(), 0, 0)
+	summary, err := srv.syncChannelAccess(context.Background(), 0, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +187,7 @@ func testChannelAccessCheckAndReporting(t *testing.T, database *db.DB) {
 
 	// Grant bot4 admin rights in Telegram, then re-sync!
 	stub.setAdmin(tg.AccountID(bot4ID), 555, true)
-	summary, err = srv.syncChannelAccess(context.Background(), 0, 0)
+	summary, err = srv.syncChannelAccess(context.Background(), 0, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +206,7 @@ func testChannelAccessCheckAndReporting(t *testing.T, database *db.DB) {
 
 	// Revoke bot1 in Telegram, re-sync, verify it becomes missing.
 	stub.setAdmin(tg.AccountID(bot1ID), 555, false)
-	summary, err = srv.syncChannelAccess(context.Background(), 0, 0)
+	summary, err = srv.syncChannelAccess(context.Background(), 0, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

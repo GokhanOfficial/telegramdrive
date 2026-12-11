@@ -17,10 +17,11 @@ import (
 
 // RunQRLogin keeps an isolated client connected while Telegram rotates the
 // token, waits for a scan, migrates DC if needed, and checks any 2FA password.
-func (s *Storage) RunQRLogin(ctx context.Context, show func(string, time.Time), password func(context.Context, bool) (string, error)) (tg.SelfInfo, []byte, error) {
+func (s *Storage) RunQRLogin(ctx context.Context, appID int, appHash string, show func(string, time.Time), password func(context.Context, bool) (string, error)) (tg.SelfInfo, []byte, error) {
 	var info tg.SelfInfo
-	if s.cfg.AppID < 1 || s.cfg.AppHash == "" {
-		return info, nil, errors.New("Telegram API credentials are missing")
+	appID, appHash, err := s.resolveApp(appID, appHash)
+	if err != nil {
+		return info, nil, err
 	}
 	resolver, err := s.resolver()
 	if err != nil {
@@ -29,7 +30,7 @@ func (s *Storage) RunQRLogin(ctx context.Context, show func(string, time.Time), 
 	memory := new(tdsession.StorageMemory)
 	dispatcher := tdtg.NewUpdateDispatcher()
 	loggedIn := qrlogin.OnLoginToken(dispatcher)
-	client := telegram.NewClient(s.cfg.AppID, s.cfg.AppHash, telegram.Options{
+	client := telegram.NewClient(appID, appHash, telegram.Options{
 		SessionStorage: memory,
 		Resolver:       resolver,
 		UpdateHandler:  dispatcher,

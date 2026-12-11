@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -20,6 +21,8 @@ import (
 type storedCredential struct {
 	BotToken string `json:"bot_token,omitempty"`
 	Session  []byte `json:"session,omitempty"`
+	AppID    int    `json:"app_id,omitempty"`
+	AppHash  string `json:"app_hash,omitempty"`
 }
 
 type credentialStore struct {
@@ -43,15 +46,22 @@ func (c *credentialStore) Credentials(ctx context.Context, id tg.AccountID) (got
 			return gotd.Credentials{}, err
 		}
 	}
-	return gotd.Credentials{BotToken: creds.BotToken, Session: creds.Session}, nil
+	return gotd.Credentials{BotToken: creds.BotToken, Session: creds.Session, AppID: creds.AppID, AppHash: creds.AppHash}, nil
 }
 
 func (c *credentialStore) read(ctx context.Context, id tg.AccountID) (storedCredential, error) {
-	var creds storedCredential
 	var sealed []byte
 	if err := c.db.QueryRowContext(ctx, c.db.Rebind("SELECT session_enc FROM accounts WHERE id = ? AND enabled = TRUE"),
 		id).Scan(&sealed); err != nil {
-		return creds, err
+		return storedCredential{}, err
+	}
+	return c.open(sealed)
+}
+
+func (c *credentialStore) open(sealed []byte) (storedCredential, error) {
+	var creds storedCredential
+	if len(sealed) == 0 {
+		return creds, nil
 	}
 	key, err := loadKey(c.keyFile)
 	if err != nil {
@@ -91,18 +101,27 @@ func (c *credentialStore) SaveSession(ctx context.Context, id tg.AccountID, data
 		}
 		return nil
 	}
-	creds, err := c.read(ctx, id)
-	if err != nil {
+	return c.db.InTx(ctx, func(tx *sql.Tx) error {
+		query := "SELECT session_enc FROM accounts WHERE id = ? AND enabled = TRUE"
+		if c.db.Dialect == db.Postgres {
+			query += " FOR NO KEY UPDATE"
+		}
+		var sealed []byte
+		if err := tx.QueryRowContext(ctx, c.db.Rebind(query), id).Scan(&sealed); err != nil {
+			return err
+		}
+		creds, err := c.open(sealed)
+		if err != nil {
+			return err
+		}
+		creds.Session = data
+		sealed, err = c.seal(creds)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, c.db.Rebind("UPDATE accounts SET session_enc = ? WHERE id = ?"), sealed, id)
 		return err
-	}
-	creds.Session = data
-	sealed, err := c.seal(creds)
-	if err != nil {
-		return err
-	}
-	_, err = c.db.ExecContext(ctx, c.db.Rebind("UPDATE accounts SET session_enc = ? WHERE id = ? AND enabled = TRUE"),
-		sealed, id)
-	return err
+	})
 }
 
 func (s *server) initStorage(cfg *config.Config, logger *slog.Logger) {

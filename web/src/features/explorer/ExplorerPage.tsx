@@ -3,6 +3,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  Eye,
   FolderInput,
   FolderPlus,
   FolderX,
@@ -16,7 +17,7 @@ import {
   UploadCloud,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useParams } from "react-router";
 import { isApiError } from "@/api/client";
@@ -27,6 +28,8 @@ import { commands, currentFolder } from "@/app/commands";
 import { useMe } from "@/app/session";
 import { Button, EmptyState, IconButton, Notice } from "@/components/ui/controls";
 import { DropdownMenu, Sheet } from "@/components/ui/overlays";
+import { mediaKind } from "@/features/preview/media";
+import { useMediaPreview } from "@/features/preview/useMediaPreview";
 import { cn } from "@/lib/cn";
 import { formatNumber } from "@/lib/format";
 import { useIsMobile } from "@/lib/media";
@@ -116,20 +119,40 @@ export function ExplorerPage() {
   const folderName = folderId === "0" ? t("nav.myFiles") : (nodeQuery.data?.name ?? "");
   const folder = useMemo(() => ({ id: folderId, name: folderName }), [folderId, folderName]);
 
+  const parents = nodeQuery.data && folderId !== "0" ? [...nodeQuery.data.path.slice(1), nodeQuery.data] : [];
+  const locationText = "/" + parents.map((p) => p.name).join("/");
+  // Following along in the list only matters when something is selected; on
+  // touch screens selecting would switch the list into selection mode.
+  const followRef = useRef<(id: Id) => void>(() => undefined);
+  const preview = useMediaPreview({
+    items: listing.items,
+    hasMore: listing.hasNextPage,
+    loadMore: () => {
+      if (!listing.isFetchingNextPage) void listing.fetchNextPage();
+    },
+    locationOf: () => locationText,
+    onNavigate: (id) => followRef.current(id),
+  });
+  const openPreview = preview.open;
+
   const open = useCallback(
     (n: DriveNode) => {
       if (n.kind === "dir") navigate(`/files/${n.id}`);
+      else if (mediaKind(n)) openPreview(n);
       else downloadNodes([n]);
     },
-    [navigate],
+    [navigate, openPreview],
   );
   const ctl = useBrowserController({
     folder,
     items: listing.items,
     onOpen: open,
+    onPreview: openPreview,
     onToggleDetails: () => setDetails((d) => !d),
   });
   const { selection, setSelection } = ctl;
+  followRef.current = (id) =>
+    setSelection((s) => (s.selected.size ? { selected: new Set([id]), anchor: id, focus: id } : s));
 
   useEffect(() => {
     currentFolder.set(folderId);
@@ -151,7 +174,6 @@ export function ExplorerPage() {
       ? [{ id: "0", name: "" }]
       : [...nodeQuery.data.path, { id: folderId, name: nodeQuery.data.name }]
     : [{ id: "0", name: "" }];
-  const locationText = "/" + path.slice(1).map((p) => p.name).join("/");
 
   const detailsTarget: DetailsTarget = {
     node: selectedItems.length === 1 ? selectedItems[0]! : selectedItems.length === 0 ? (nodeQuery.data ?? null) : null,
@@ -254,6 +276,11 @@ export function ExplorerPage() {
               {t("browser.selectedCount", { count, formatted: formatNumber(count, i18n.language) })}
             </span>
             <div className="ml-auto flex items-center gap-0.5 md:ml-2">
+              {selectedItems.length === 1 && mediaKind(selectedItems[0]!) && (
+                <IconButton label={t("actions.preview")} size="sm" onClick={() => openPreview(selectedItems[0]!)}>
+                  <Eye className="size-4" />
+                </IconButton>
+              )}
               <IconButton label={t("actions.download")} size="sm" onClick={() => downloadNodes(selectedItems)}>
                 <Download className="size-4" />
               </IconButton>
@@ -327,6 +354,7 @@ export function ExplorerPage() {
         </Sheet>
       )}
       {ctl.dialogs}
+      {preview.element}
     </div>
   );
 }

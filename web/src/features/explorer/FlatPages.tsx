@@ -1,13 +1,15 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { Clock3, PanelRight, SearchX } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router";
 import { nodes } from "@/api/endpoints";
 import { errorMessage } from "@/api/errors";
-import type { LocatedNode, Page } from "@/api/types";
+import type { DriveNode, Id, LocatedNode, Page } from "@/api/types";
 import { Button, EmptyState, IconButton, Notice } from "@/components/ui/controls";
 import { Sheet } from "@/components/ui/overlays";
+import { mediaKind } from "@/features/preview/media";
+import { useMediaPreview } from "@/features/preview/useMediaPreview";
 import { formatNumber } from "@/lib/format";
 import { useIsMobile } from "@/lib/media";
 import { prune } from "@/lib/selection";
@@ -47,12 +49,35 @@ function FlatList({
     (n: LocatedNode) => navigate(n.parent_id && n.parent_id !== "0" ? `/files/${n.parent_id}` : "/files"),
     [navigate],
   );
+  const followRef = useRef<(id: Id) => void>(() => undefined);
+  const preview = useMediaPreview({
+    items,
+    hasMore: query.hasNextPage,
+    loadMore: () => {
+      if (!query.isFetchingNextPage) void query.fetchNextPage();
+    },
+    locationOf: (n: DriveNode) => (n as LocatedNode).parent_path || "/",
+    onNavigate: (id) => followRef.current(id),
+  });
+  const openPreview = preview.open;
   const open = useCallback(
-    (n: LocatedNode) => (n.kind === "dir" ? navigate(`/files/${n.id}`) : downloadNodes([n])),
-    [navigate],
+    (n: LocatedNode) => {
+      if (n.kind === "dir") navigate(`/files/${n.id}`);
+      else if (mediaKind(n)) openPreview(n);
+      else downloadNodes([n]);
+    },
+    [navigate, openPreview],
   );
-  const ctl = useBrowserController({ folder: null, items, onOpen: open, onToggleDetails: () => setDetails((d) => !d) });
+  const ctl = useBrowserController({
+    folder: null,
+    items,
+    onOpen: open,
+    onPreview: openPreview,
+    onToggleDetails: () => setDetails((d) => !d),
+  });
   const { selection, setSelection } = ctl;
+  followRef.current = (id) =>
+    setSelection((s) => (s.selected.size ? { selected: new Set([id]), anchor: id, focus: id } : s));
   useEffect(() => setSelection((s) => prune(s, new Set(items.map((n) => n.id)))), [items, setSelection]);
 
   const selected = items.filter((n) => selection.selected.has(n.id));
@@ -126,6 +151,7 @@ function FlatList({
         </Sheet>
       )}
       {ctl.dialogs}
+      {preview.element}
     </div>
   );
 }

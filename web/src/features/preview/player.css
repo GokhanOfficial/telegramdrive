@@ -1,0 +1,784 @@
+/*
+ * The cinema stage: one dark room for photos and videos, in both app themes.
+ * Unlayered on purpose, so it outranks the base layer and (with two classes)
+ * the stylesheet ArtPlayer injects at runtime.
+ */
+
+/* ---- dialog ------------------------------------------------------------- */
+
+.tgd-cinema-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: #0d0f12;
+}
+
+.tgd-cinema {
+  /* App tokens, pinned dark, for the details panel and focus rings inside. */
+  color-scheme: dark;
+  --paper: #0d0f12;
+  --shelf: #14161a;
+  --raised: #1b1e23;
+  --hover: #272a30;
+  --press: #2e3238;
+  --line: #2a2e35;
+  --line-strong: #3a3f46;
+  --ink: #eceef1;
+  --ink-2: #a9b0b9;
+  --ink-3: #7f8791;
+  --accent: #7ea2f5;
+  --accent-ink: #10172a;
+  --accent-soft: #233050;
+  --accent-line: #3a4f80;
+  --ok: #5fbf8c;
+  --warn: #e0a64b;
+  --warn-soft: #3a2f1c;
+  --danger: #ef7b67;
+  --danger-soft: #3d2420;
+  --bubble: #222d3f;
+  --bubble-ink: #e6e7e9;
+  --tgd-glass: rgb(24 27 32 / 0.92);
+
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  display: flex;
+  height: 100dvh;
+  overflow: hidden;
+  color: var(--ink);
+  background: #0d0f12;
+  animation: tgd-fade-in 160ms ease-out;
+}
+
+.tgd-cinema:focus,
+.tgd-cinema:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+.tgd-cinema button,
+.tgd-cinema [role='button'],
+.tgd-cinema .art-video-player .art-control,
+.tgd-cinema .art-video-player .art-setting-item,
+.tgd-cinema .art-video-player .art-selector-item {
+  cursor: pointer;
+}
+
+.tgd-cinema button:disabled {
+  cursor: default;
+  opacity: 0.35;
+}
+
+.tgd-stage {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.tgd-info {
+  flex: none;
+  width: 340px;
+  min-height: 0;
+  border-left: 1px solid var(--line);
+  background: var(--shelf);
+  animation: tgd-panel-in 180ms var(--ease-out-soft);
+}
+
+@media (max-width: 767px) {
+  .tgd-info {
+    position: absolute;
+    inset: auto 0 0;
+    z-index: 90;
+    width: auto;
+    height: 65dvh;
+    padding-bottom: env(safe-area-inset-bottom);
+    border-top: 1px solid var(--line);
+    border-left: 0;
+    border-radius: 20px 20px 0 0;
+    animation: tgd-sheet-in 220ms var(--ease-out-soft);
+  }
+}
+
+/* ---- shared chrome ------------------------------------------------------ */
+
+.tgd-btn,
+.tgd-arrow {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  color: #fff;
+  transition: background-color 0.12s ease;
+}
+
+.tgd-btn svg {
+  width: 20px;
+  height: 20px;
+}
+
+.tgd-btn:hover:not(:disabled) {
+  background: rgb(255 255 255 / 0.16);
+}
+
+.tgd-btn[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.tgd-topbar {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: max(10px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 44px
+    max(12px, env(safe-area-inset-left));
+  background: linear-gradient(to bottom, rgb(6 7 9 / 0.86), rgb(6 7 9 / 0.5) 50%, transparent);
+  color: #fff;
+  /* Only the buttons catch the pointer; the picture below stays draggable. */
+  pointer-events: none;
+  transition: opacity 0.22s ease;
+}
+
+.tgd-topbar button {
+  pointer-events: auto;
+}
+
+.tgd-topbar-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.tgd-topbar-title {
+  overflow: hidden;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tgd-topbar-meta {
+  display: flex;
+  overflow: hidden;
+  margin-top: 1px;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  color: rgb(255 255 255 / 0.68);
+  white-space: nowrap;
+}
+
+.tgd-topbar-meta span + span::before {
+  content: '·';
+  padding: 0 7px;
+}
+
+.tgd-position {
+  flex: none;
+  padding: 4px 11px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.12);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tgd-arrow {
+  position: absolute;
+  top: 50%;
+  z-index: 3;
+  width: 48px;
+  height: 48px;
+  margin-top: -24px;
+  background: rgb(24 27 32 / 0.72);
+  pointer-events: auto;
+  transition:
+    opacity 0.22s ease,
+    background-color 0.12s ease;
+}
+
+.tgd-arrow:hover {
+  background: rgb(60 66 76 / 0.92);
+}
+
+.tgd-arrow-prev {
+  left: max(14px, env(safe-area-inset-left));
+}
+
+.tgd-arrow-next {
+  right: max(14px, env(safe-area-inset-right));
+}
+
+.tgd-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.tgd-spinner {
+  display: block;
+  width: 46px;
+  height: 46px;
+  border: 3px solid rgb(255 255 255 / 0.16);
+  border-top-color: #7ea2f5;
+  border-radius: 50%;
+  animation: tgd-spin 0.85s linear infinite;
+}
+
+@keyframes tgd-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.tgd-failure {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: min(420px, calc(100% - 32px));
+  padding: 28px 24px;
+  border: 1px solid rgb(255 255 255 / 0.09);
+  border-radius: 20px;
+  background: var(--tgd-glass, rgb(24 27 32 / 0.92));
+  box-shadow: 0 24px 60px -16px rgb(0 0 0 / 0.85);
+  color: #fff;
+  text-align: center;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+}
+
+.tgd-failure-icon {
+  width: 36px;
+  height: 36px;
+  color: rgb(255 255 255 / 0.55);
+}
+
+.tgd-failure h2 {
+  margin: 14px 0 6px;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-wrap: balance;
+}
+
+.tgd-failure p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: rgb(255 255 255 / 0.68);
+  text-wrap: balance;
+}
+
+.tgd-failure-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 20px;
+}
+
+.tgd-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 42px;
+  padding: 0 20px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.12);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.tgd-pill svg {
+  width: 17px;
+  height: 17px;
+}
+
+.tgd-pill:hover {
+  background: rgb(255 255 255 / 0.2);
+}
+
+.tgd-pill-primary,
+.tgd-pill-primary:hover {
+  background: #7ea2f5;
+  color: #10172a;
+}
+
+.tgd-pill-primary:hover {
+  filter: brightness(1.08);
+}
+
+/* ---- photo -------------------------------------------------------------- */
+
+.tgd-photo,
+.tgd-photo-canvas {
+  position: absolute;
+  inset: 0;
+}
+
+.tgd-photo-canvas {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  /* We own pan, pinch and swipe. */
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.tgd-photo-img {
+  flex: none;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  opacity: 0;
+  transform-origin: center;
+  transition:
+    transform 0.18s var(--ease-out-soft),
+    opacity 0.2s ease;
+  will-change: transform;
+}
+
+.tgd-photo-img[data-ready='true'] {
+  opacity: 1;
+}
+
+.tgd-photo[data-zoomed='true'] .tgd-photo-canvas {
+  cursor: grab;
+}
+
+.tgd-photo-canvas[data-dragging='true'] {
+  cursor: grabbing;
+}
+
+.tgd-photo-canvas[data-dragging='true'] .tgd-photo-img {
+  transition: none;
+}
+
+.tgd-toolbar {
+  position: absolute;
+  bottom: max(18px, env(safe-area-inset-bottom));
+  left: 50%;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid rgb(255 255 255 / 0.09);
+  border-radius: 999px;
+  background: var(--tgd-glass);
+  box-shadow: 0 16px 40px -12px rgb(0 0 0 / 0.8);
+  transform: translateX(-50%);
+  transition: opacity 0.22s ease;
+}
+
+.tgd-zoom-value {
+  width: 62px;
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.tgd-toolbar-sep {
+  width: 1px;
+  height: 22px;
+  margin: 0 4px;
+  background: rgb(255 255 255 / 0.16);
+}
+
+.tgd-photo[data-chrome='false'] .tgd-topbar:not(:hover):not(:has(:focus-visible)),
+.tgd-photo[data-chrome='false'] .tgd-toolbar:not(:hover):not(:has(:focus-visible)),
+.tgd-photo[data-chrome='false'] .tgd-arrow:not(:hover):not(:focus-visible) {
+  opacity: 0;
+}
+
+/* A tap where a faded control sits must reveal it, not press it. */
+.tgd-photo[data-chrome='false'] .tgd-topbar:not(:hover):not(:has(:focus-visible)) button,
+.tgd-photo[data-chrome='false'] .tgd-toolbar:not(:hover):not(:has(:focus-visible)),
+.tgd-photo[data-chrome='false'] .tgd-arrow:not(:hover):not(:focus-visible) {
+  pointer-events: none;
+}
+
+.tgd-photo[data-chrome='false'][data-zoomed='false'] .tgd-photo-canvas {
+  cursor: none;
+}
+
+/* ---- video: ArtPlayer skin ---------------------------------------------- */
+
+.tgd-video,
+.tgd-video-container,
+.tgd-video-pending {
+  position: absolute;
+  inset: 0;
+}
+
+.tgd-video {
+  background: #000;
+  touch-action: manipulation;
+}
+
+.tgd-video-pending {
+  pointer-events: none;
+}
+
+.tgd-video-pending .tgd-failure,
+.tgd-video-pending .tgd-arrow {
+  pointer-events: auto;
+}
+
+.tgd-art.art-video-player {
+  --art-padding: clamp(12px, 1.8cqw, 26px);
+  --art-bottom-height: 180px;
+  --art-bottom-gap: 2px;
+  --art-control-height: 54px;
+  --art-control-opacity: 0.88;
+  --art-control-icon-size: 24px;
+  --art-control-icon-scale: 1;
+  --art-progress-height: 7px;
+  --art-progress-color: rgb(255 255 255 / 0.2);
+  --art-loaded-color: rgb(255 255 255 / 0.24);
+  --art-hover-color: rgb(255 255 255 / 0.22);
+  --art-border-radius: 10px;
+  --art-state-size: 84px;
+  --art-state-opacity: 1;
+  --art-settings-max-height: 320px;
+  --art-selector-max-height: 320px;
+  --art-widget-background: var(--tgd-glass, rgb(24 27 32 / 0.94));
+  --art-tip-background: rgb(24 27 32 / 0.94);
+  container: tgd-art / inline-size;
+  isolation: isolate;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  text-shadow: none;
+}
+
+.tgd-art.art-video-player .art-mask .art-state {
+  border-radius: 50%;
+  background: #7ea2f5;
+  color: #10172a;
+}
+
+.tgd-art .art-state svg {
+  transform: translateX(3px);
+}
+
+.tgd-art.art-video-player .art-bottom {
+  background-image: linear-gradient(to top, rgb(6 7 9 / 0.92), rgb(6 7 9 / 0.55) 42%, transparent);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.tgd-art .art-control {
+  font-variant-numeric: tabular-nums;
+}
+
+.tgd-art.art-video-player .art-controls .art-control {
+  min-width: 44px;
+}
+
+.tgd-art.art-video-player .art-controls .art-control-time {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.tgd-art .art-control-progress-inner,
+.tgd-art .art-progress-loaded,
+.tgd-art .art-progress-played,
+.tgd-art .art-progress-hover {
+  border-radius: 99px;
+}
+
+.tgd-art.art-video-player .art-progress-indicator {
+  width: 16px;
+  height: 16px;
+}
+
+.tgd-art.art-video-player .art-progress-tip,
+.tgd-art.art-video-player .art-notice .art-notice-inner {
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: rgb(24 27 32 / 0.94);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.tgd-art.art-video-player .art-notice {
+  top: 86px;
+  justify-content: center;
+}
+
+.tgd-art.art-video-player.art-backdrop .art-settings,
+.tgd-art.art-video-player.art-backdrop .art-selector-list,
+.tgd-art.art-video-player.art-backdrop .art-contextmenus,
+.tgd-art.art-video-player.art-backdrop .art-info,
+.tgd-art.art-video-player.art-backdrop .art-volume-inner {
+  border-radius: 14px;
+  background-color: rgb(24 27 32 / 0.95) !important;
+  box-shadow:
+    0 0 0 1px rgb(255 255 255 / 0.09),
+    0 20px 50px -12px rgb(0 0 0 / 0.8);
+}
+
+.tgd-art.art-video-player .art-settings .art-setting-item {
+  padding: 0 14px;
+  font-size: 14px;
+}
+
+.tgd-art.art-video-player .art-settings .art-setting-item.art-current {
+  color: #7ea2f5;
+}
+
+.tgd-art.art-video-player .art-settings .art-setting-item .art-setting-item-right-tooltip {
+  font-size: 13px;
+  color: rgb(255 255 255 / 0.62);
+}
+
+.tgd-art .art-contextmenu-version {
+  display: none;
+}
+
+.tgd-art .art-control svg {
+  fill: currentColor;
+}
+
+.tgd-ctl {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  color: inherit;
+}
+
+.tgd-ctl[aria-pressed='true'] {
+  color: #7ea2f5;
+}
+
+.tgd-art .art-controls [role='button']:focus-visible,
+.tgd-ctl:focus-visible {
+  border-radius: 999px;
+  outline: 2px solid #7ea2f5;
+  outline-offset: -3px;
+  box-shadow: none;
+}
+
+.tgd-art.art-video-player [class*='hint--']::after {
+  padding: 7px 11px;
+  border-radius: 8px;
+  background: rgb(24 27 32 / 0.96);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+}
+
+.tgd-art.art-video-player [class*='hint--']::before {
+  display: none;
+}
+
+.tgd-art.art-video-player .art-subtitle {
+  z-index: 62;
+  font-size: clamp(16px, 2.4cqw, 42px);
+  font-weight: 500;
+  line-height: 1.3;
+  text-wrap: balance;
+}
+
+/* React overlays live here, inside the player, so fullscreen keeps them. */
+.tgd-host {
+  position: absolute;
+  inset: 0;
+  z-index: 85;
+  pointer-events: none;
+}
+
+/* The title bar follows the control bar's auto-hide. */
+.tgd-host .tgd-topbar {
+  opacity: 0;
+}
+
+.tgd-host .tgd-topbar button {
+  pointer-events: none;
+}
+
+.tgd-art.art-control-show .tgd-topbar,
+.tgd-art[data-failed='true'] .tgd-topbar,
+.tgd-art .tgd-topbar:hover,
+.tgd-art .tgd-topbar:has(:focus-visible) {
+  opacity: 1;
+}
+
+.tgd-art.art-control-show .tgd-topbar button,
+.tgd-art[data-failed='true'] .tgd-topbar button,
+.tgd-art .tgd-topbar:has(:focus-visible) button {
+  pointer-events: auto;
+}
+
+.tgd-art[data-failed='true'] .art-bottom,
+.tgd-art[data-failed='true'] .art-mask,
+.tgd-art[data-failed='true'] .art-loading,
+.tgd-art[data-failed='true'] .art-notice {
+  display: none !important;
+}
+
+.tgd-chip {
+  position: absolute;
+  bottom: calc(var(--art-control-height) + 26px);
+  left: var(--art-padding);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: calc(100% - 2 * var(--art-padding));
+  padding: 6px 6px 6px 16px;
+  border-radius: 999px;
+  background: rgb(24 27 32 / 0.94);
+  box-shadow: 0 0 0 1px rgb(255 255 255 / 0.09);
+  font-size: 13.5px;
+  pointer-events: auto;
+  animation: tgd-fade-in 0.18s ease-out;
+}
+
+.tgd-chip button {
+  flex: none;
+  min-height: 34px;
+  padding: 0 14px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.13);
+  font-weight: 600;
+}
+
+.tgd-chip button:hover {
+  background: rgb(255 255 255 / 0.22);
+}
+
+.tgd-chip-warn {
+  top: 84px;
+  bottom: auto;
+  color: #f1c27a;
+  border-radius: 18px;
+}
+
+.tgd-chip-warn button {
+  color: #fff;
+}
+
+.tgd-ripple {
+  position: absolute;
+  top: 50%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 108px;
+  height: 108px;
+  margin: -54px 0 0 -54px;
+  border-radius: 50%;
+  background: rgb(0 0 0 / 0.48);
+  font-size: 14px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  animation: tgd-ripple 0.65s ease-out forwards;
+}
+
+.tgd-ripple svg {
+  width: 30px;
+  height: 30px;
+}
+
+.tgd-ripple[data-zone='left'] {
+  left: 18%;
+}
+
+.tgd-ripple[data-zone='center'] {
+  left: 50%;
+}
+
+.tgd-ripple[data-zone='right'] {
+  left: 82%;
+}
+
+@keyframes tgd-ripple {
+  0% {
+    opacity: 0;
+    transform: scale(0.7);
+  }
+  20% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  70% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.18);
+  }
+}
+
+@container tgd-art (max-width: 640px) {
+  /* Double tap seeks here, so the ±10 buttons make room for prev / next. */
+  .tgd-art .art-control-seek-back,
+  .tgd-art .art-control-seek-forward,
+  .tgd-art .art-control-pip {
+    display: none !important;
+  }
+
+  .tgd-art.art-video-player .art-controls .art-control {
+    min-width: 36px;
+  }
+
+  .tgd-art .tgd-ctl {
+    min-width: 36px;
+  }
+
+  .tgd-art.art-video-player {
+    --art-state-size: 62px;
+  }
+
+  .tgd-art .art-state svg {
+    width: 28px;
+    height: 28px;
+  }
+
+  .tgd-host .tgd-position {
+    display: none;
+  }
+}
+
+@container tgd-art (max-width: 420px) {
+  .tgd-art .art-control-volume {
+    display: none !important;
+  }
+
+  .tgd-art.art-video-player .art-controls .art-control-time {
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 480px) {
+  .tgd-topbar {
+    gap: 4px;
+  }
+
+  .tgd-photo .tgd-position {
+    display: none;
+  }
+
+  .tgd-arrow {
+    width: 40px;
+    height: 40px;
+    margin-top: -20px;
+  }
+}

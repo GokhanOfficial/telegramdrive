@@ -22,7 +22,7 @@ var reserved = []string{"/api", "/healthz", "/webdav", "/s3"}
 // used by positioned popovers and virtualized lists.
 const contentSecurityPolicy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; " +
 	"style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; " +
-	"connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; " +
+	"media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; " +
 	"form-action 'self'; frame-ancestors 'none'"
 
 // types covers extensions Go's built-in table lacks; distroless images have

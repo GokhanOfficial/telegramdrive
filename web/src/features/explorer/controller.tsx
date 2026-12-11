@@ -2,6 +2,7 @@ import {
   ClipboardPaste,
   Copy,
   Download,
+  Eye,
   FolderInput,
   FolderOpen,
   FolderPlus,
@@ -19,6 +20,7 @@ import type { DriveNode, Id } from "@/api/types";
 import { clipboard, commands, useClipboard } from "@/app/commands";
 import { toast } from "@/components/ui/toast";
 import type { MenuEntry } from "@/components/ui/overlays";
+import { mediaKind } from "@/features/preview/media";
 import { modKey } from "@/lib/media";
 import { emptySelection, selectAll, type Selection } from "@/lib/selection";
 import { downloadNodes, useNodeActions } from "./actions";
@@ -34,10 +36,12 @@ export function useBrowserController<T extends DriveNode>({
   items,
   onOpen,
   onToggleDetails,
+  onPreview,
 }: {
   folder: { id: Id; name: string } | null;
   items: T[];
   onOpen: (n: T) => void;
+  onPreview: (n: T) => void;
   onToggleDetails: () => void;
 }) {
   const { t } = useTranslation();
@@ -81,6 +85,9 @@ export function useBrowserController<T extends DriveNode>({
       if (one?.kind === "dir") {
         entries.push({ key: "open", label: t("actions.open"), icon: <FolderOpen className="size-4" />, onSelect: () => onOpen(one) });
       }
+      if (one && mediaKind(one)) {
+        entries.push({ key: "preview", label: t("actions.preview"), icon: <Eye className="size-4" />, onSelect: () => onPreview(one) });
+      }
       entries.push({
         key: "download",
         label: targets.length > 1 || one?.kind === "dir" ? t("actions.downloadZip") : t("actions.download"),
@@ -120,7 +127,7 @@ export function useBrowserController<T extends DriveNode>({
       );
       return entries;
     },
-    [t, onOpen, setClipboard, clip, paste, onToggleDetails, actions],
+    [t, onOpen, onPreview, setClipboard, clip, paste, onToggleDetails, actions],
   );
 
   const backgroundMenu: MenuEntry[] | undefined = folder

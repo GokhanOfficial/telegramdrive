@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -229,6 +230,44 @@ func (s *server) enablePrefetch(ctx context.Context, r *downloadReader) error {
 	return nil
 }
 
+// prefetchDownloadRange is a read-ahead heuristic. ServeContent validates
+// the request and selects which byte ranges to serve.
+func prefetchDownloadRange(header string, size int64) bool {
+	if header == "" {
+		return true
+	}
+	ranges, ok := strings.CutPrefix(header, "bytes=")
+	if !ok {
+		return false
+	}
+	for r := range strings.SplitSeq(ranges, ",") {
+		first, last, ok := strings.Cut(r, "-")
+		if !ok {
+			continue
+		}
+		first, last = strings.TrimSpace(first), strings.TrimSpace(last)
+		if first == "" {
+			length, err := strconv.ParseInt(last, 10, 64)
+			if err == nil && min(length, size) > tg.MaxReadLimit {
+				return true
+			}
+			continue
+		}
+		start, err := strconv.ParseInt(first, 10, 64)
+		if err != nil || start < 0 || start >= size {
+			continue
+		}
+		if last == "" {
+			return true
+		}
+		end, err := strconv.ParseInt(last, 10, 64)
+		if err == nil && end >= start && min(end, size-1)-start >= tg.MaxReadLimit {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *server) downloadParts(ctx context.Context, id int64) ([]downloadPart, error) {
 	rows, err := s.db.QueryContext(ctx, s.db.Rebind(`SELECT p.plain_offset, p.plain_size, p.stored_size,
 		p.channel_id, c.telegram_id, p.message_id, a.id, p.part_hash, COALESCE(c.owner_user_id = n.user_id, FALSE)
@@ -344,7 +383,64 @@ func (s *server) openDownload(ctx context.Context, owner, id int64) (node, *down
 	return n, reader, nil
 }
 
+// Distroless images do not have a system MIME database.
+var downloadMediaTypes = map[string]string{
+	".mp4":  "video/mp4",
+	".m4v":  "video/mp4",
+	".webm": "video/webm",
+	".mov":  "video/quicktime",
+	".ogv":  "video/ogg",
+	".mkv":  "video/x-matroska",
+	".jpg":  "image/jpeg",
+	".jpeg": "image/jpeg",
+	".png":  "image/png",
+	".gif":  "image/gif",
+	".webp": "image/webp",
+	".avif": "image/avif",
+	".bmp":  "image/bmp",
+	".ico":  "image/x-icon",
+	".mp3":  "audio/mpeg",
+	".m4a":  "audio/mp4",
+	".ogg":  "audio/ogg",
+	".oga":  "audio/ogg",
+	".wav":  "audio/wav",
+	".flac": "audio/flac",
+	".opus": "audio/opus",
+	".vtt":  "text/vtt; charset=utf-8",
+	".srt":  "text/plain; charset=utf-8",
+	".svg":  "image/svg+xml",
+}
+
+func downloadContentType(n node) string {
+	const binary = "application/octet-stream"
+	stored, _, err := mime.ParseMediaType(n.MIME)
+	if n.MIME == "" || stored == binary {
+		if inferred := downloadMediaTypes[strings.ToLower(path.Ext(n.Name))]; inferred != "" {
+			return inferred
+		}
+	}
+	if err == nil {
+		return stored
+	}
+	return binary
+}
+
+func inlineDownloadAllowed(contentType string) bool {
+	base, _, _ := mime.ParseMediaType(contentType)
+	switch base {
+	case "image/jpeg", "image/png", "image/gif", "image/webp", "image/avif", "image/bmp",
+		"video/mp4", "video/webm", "video/quicktime", "video/ogg", "video/x-matroska",
+		"audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav", "audio/flac", "audio/opus",
+		"text/vtt":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *server) content(w http.ResponseWriter, r *http.Request, u user, _ string) {
+	h := w.Header()
+	h.Set("Content-Security-Policy", "sandbox")
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		problem(w, http.StatusBadRequest, "invalid_id", "Invalid file ID")
@@ -362,18 +458,26 @@ func (s *server) content(w http.ResponseWriter, r *http.Request, u user, _ strin
 		failed(w, r, err)
 		return
 	}
-	if r.Method == http.MethodGet && r.Header.Get("Range") == "" {
+	if r.Method == http.MethodGet && prefetchDownloadRange(r.Header.Get("Range"), n.Size) {
 		if err := s.enablePrefetch(ctx, reader); err != nil {
 			failed(w, r, err)
 			return
 		}
 	}
-	contentType := "application/octet-stream"
-	if parsed, _, err := mime.ParseMediaType(n.MIME); err == nil && !strings.ContainsAny(parsed, "\r\n") {
-		contentType = parsed
+	contentType := downloadContentType(n)
+	disposition := "attachment"
+	if r.URL.Query().Get("inline") == "1" && inlineDownloadAllowed(contentType) {
+		disposition = "inline"
 	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Content-Security-Policy", "sandbox")
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": n.Name}))
+	h.Set("Content-Type", contentType)
+	h.Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": n.Name}))
+	h.Set("ETag", fmt.Sprintf("\"%s-%d-%d\"", n.UID, n.Size, n.Modified.UnixNano()))
+	h.Set("X-Accel-Buffering", "no")
+	if n.Encrypted {
+		h.Set("Cache-Control", "no-store")
+	} else {
+		h.Set("Cache-Control", "private, no-cache")
+	}
+	h.Add("Vary", "Cookie")
 	http.ServeContent(w, r, n.Name, n.Modified, reader)
 }

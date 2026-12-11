@@ -149,7 +149,7 @@ Devices settings.
 | POST `/nodes/move` | Moves `ids` to the directory `target_id` and returns `{nodes}`. |
 | POST `/nodes/copy` | Copies `ids` to the directory `target_id` and returns `{nodes}`. Copied folders populate through background jobs. |
 | POST `/nodes/trash` | Trashes `ids` and their descendants. |
-| GET `/nodes/{id}/content` | Downloads file content with HTTP Range support. |
+| GET, HEAD `/nodes/{id}/content` | Serves file content with HTTP Range support and optional `?inline=1` for preview. |
 | GET `/nodes/{id}/telegram` | Returns actual Telegram document names, captions, and message IDs for a file. |
 | GET `/zip?ids=…` | Downloads a streaming ZIP of comma-separated node IDs. |
 | GET `/search?q=…` | Finds nodes by name and returns their parent paths. |
@@ -163,6 +163,50 @@ until it is null. During caption synchronization, file nodes report
 `status:"caption_pending"`. A copy uses a new logical file ID but retains
 the original Telegram document filename, as dictated by Telegram's copy
 operation.
+
+## File content and preview
+
+`GET /api/nodes/{id}/content` sends `Content-Disposition: attachment` with
+the file name by default. With `?inline=1`, it sends `inline` only for these
+media types, ignoring MIME parameters when checking the allow-list.
+
+| Category | Inline media types |
+| --- | --- |
+| Raster image | `image/jpeg`, `image/png`, `image/gif`, `image/webp`, `image/avif`, `image/bmp` |
+| Video | `video/mp4`, `video/webm`, `video/quicktime`, `video/ogg`, `video/x-matroska` |
+| Audio | `audio/mpeg`, `audio/mp4`, `audio/ogg`, `audio/wav`, `audio/flac`, `audio/opus` |
+| Text track | `text/vtt` |
+
+All other types, including HTML, JavaScript, XML, SVG, PDF, and generic binary
+data, are served as attachments. Responses carry `Content-Security-Policy: sandbox`
+and `X-Content-Type-Options: nosniff`.
+
+When the stored MIME type is missing or `application/octet-stream`, the server
+looks up the file extension case-insensitively in its built-in table.
+
+| Files | Recognized extensions |
+| --- | --- |
+| Video | `.mp4`, `.m4v`, `.webm`, `.mov`, `.ogv`, `.mkv` |
+| Raster image | `.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.avif`, `.bmp`, `.ico` |
+| Audio | `.mp3`, `.m4a`, `.ogg`, `.oga`, `.wav`, `.flac`, `.opus` |
+| Text track | `.vtt` as `text/vtt; charset=utf-8`, `.srt` as `text/plain; charset=utf-8` |
+| SVG | `.svg` as `image/svg+xml` |
+
+Unrecognized extensions fall back to `application/octet-stream`.
+
+Full downloads and eligible byte ranges use the configured download prefetch.
+Eligible ranges are open-ended or transfer more than one 1 MiB Telegram read
+window. Small bounded probes and `HEAD` skip prefetch. `HEAD` returns the
+download headers without reading file bytes. Satisfiable ranges return `206`.
+Unsatisfiable ranges return `416`.
+
+Content responses carry a strong `ETag`. Clients can revalidate using
+`If-None-Match` and resume a matching representation using `If-Range`.
+`Cache-Control: private, no-cache` (or `no-store` for encrypted files) ensures
+session and vault-lock checks run on every reuse, and `Vary: Cookie` scopes
+revalidation to the session cookie while `ETag` / `304 Not Modified` avoids
+re-reading Telegram storage.
+`X-Accel-Buffering: no` requests unbuffered delivery from proxies that honor it.
 
 ## Download cache
 

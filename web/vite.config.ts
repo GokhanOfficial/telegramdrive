@@ -46,6 +46,8 @@ export default defineConfig(({ mode }) => {
           // Framework code changes rarely; keep it in its own long-cached chunk.
           manualChunks(id) {
             if (!id.includes("node_modules")) return undefined;
+            // Only ever imported on demand: keep it out of the eager chunks.
+            if (/node_modules\/artplayer\//.test(id)) return "player";
             if (/node_modules\/(react|react-dom|react-router|scheduler)\//.test(id)) return "react";
             if (/node_modules\/(@radix-ui|@floating-ui|react-remove-scroll[^/]*|aria-hidden|use-sidecar|use-callback-ref)\//.test(id)) return "ui";
             return "vendor";

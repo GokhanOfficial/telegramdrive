@@ -80,7 +80,7 @@ func TestClientRoutesFallBackToIndex(t *testing.T) {
 			t.Errorf("GET %s headers: %v", target, hdr)
 		}
 		csp := hdr.Get("Content-Security-Policy")
-		for _, want := range []string{"script-src 'self' 'wasm-unsafe-eval'", "frame-ancestors 'none'", "worker-src 'self' blob:"} {
+		for _, want := range []string{"script-src 'self' 'wasm-unsafe-eval'", "frame-ancestors 'none'", "worker-src 'self' blob:", "media-src 'self' blob:"} {
 			if !strings.Contains(csp, want) {
 				t.Errorf("GET %s: CSP %q lacks %q", target, csp, want)
 			}

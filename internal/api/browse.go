@@ -19,6 +19,18 @@ type browseItem struct {
 	OriginalPath string     `json:"original_path,omitempty"`
 }
 
+const trashBrowseEntry = "n.trashed_at IS NOT NULL AND (n.trash_root_id IS NULL OR n.trash_root_id = n.id)"
+
+func (s *server) locateBrowseItem(ctx context.Context, owner int64, item *browseItem) error {
+	parent, _ := strconv.ParseInt(*item.Parent, 10, 64)
+	_, path, err := s.ancestors(ctx, s.db, owner, parent)
+	if path == "" {
+		path = "/"
+	}
+	item.ParentPath = path
+	return err
+}
+
 type extendedNodeRow struct {
 	row     *sql.Rows
 	trashed **time.Time
@@ -76,7 +88,7 @@ func (s *server) browse(mode string) sessionHandler {
 		args := []any{owner}
 		order := "n.modified_at DESC, n.id DESC"
 		if mode == "trash" {
-			base += " AND n.trashed_at IS NOT NULL AND (n.trash_root_id IS NULL OR n.trash_root_id = n.id)"
+			base += " AND " + trashBrowseEntry
 			order = "n.trashed_at DESC, n.id DESC"
 		} else {
 			base += " AND n.trashed_at IS NULL"
@@ -138,8 +150,8 @@ func (s *server) browse(mode string) sessionHandler {
 		}
 		for i := range items {
 			item := &items[i]
-			parent, _ := strconv.ParseInt(*item.Parent, 10, 64)
 			if mode == "trash" {
+				parent, _ := strconv.ParseInt(*item.Parent, 10, 64)
 				path, err := s.pathIncludingTrash(ctx, owner, parent)
 				if err != nil {
 					failed(w, r, err)
@@ -148,16 +160,9 @@ func (s *server) browse(mode string) sessionHandler {
 				item.OriginalPath = path + "/" + item.Name
 				expiry := item.TrashedAt.Add(retention)
 				item.PurgeAt = &expiry
-			} else {
-				_, path, err := s.ancestors(ctx, s.db, owner, parent)
-				if err != nil {
-					failed(w, r, err)
-					return
-				}
-				item.ParentPath = path
-				if path == "" {
-					item.ParentPath = "/"
-				}
+			} else if err := s.locateBrowseItem(ctx, owner, item); err != nil {
+				failed(w, r, err)
+				return
 			}
 		}
 		respond(w, http.StatusOK, map[string]any{"items": items, "total": total, "next_cursor": next})

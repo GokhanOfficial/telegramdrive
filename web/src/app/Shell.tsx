@@ -2,6 +2,7 @@ import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUpDown,
+  ChevronRight,
   Clock3,
   FolderPlus,
   FolderUp,
@@ -124,17 +125,28 @@ function NavItem({
   );
 }
 
-function Quota() {
+function Quota({ onNavigate }: { onNavigate?: () => void }) {
   const { t, i18n } = useTranslation();
   const user = useUser();
   const used = user.used_bytes;
   const quota = user.quota_bytes;
   const ratio = quota ? used / quota : 0;
   return (
-    <div className="border-t border-line px-4 pt-3 pb-4">
+    <NavLink
+      to="/storage"
+      onClick={onNavigate}
+      title={t("usage.open")}
+      className={({ isActive }) =>
+        cn(
+          "group block border-t border-line px-4 pt-3 pb-4 transition-colors",
+          isActive ? "bg-accent-soft" : "hover:bg-hover",
+        )
+      }
+    >
       <div className="flex items-center gap-2 text-xs text-ink-2">
         <HardDrive className="size-3.5" />
-        {t("quota.storage")}
+        <span className="flex-1">{t("quota.storage")}</span>
+        <ChevronRight className="size-3.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100" aria-hidden />
       </div>
       {quota !== null && (
         <ProgressBar
@@ -150,7 +162,7 @@ function Quota() {
           ? t("quota.usedUnlimited", { used: formatBytes(used, i18n.language) })
           : t("quota.usedOf", { used: formatBytes(used, i18n.language), total: formatBytes(quota, i18n.language) })}
       </p>
-    </div>
+    </NavLink>
   );
 }
 
@@ -190,7 +202,7 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
           </>
         )}
       </div>
-      <Quota />
+      <Quota onNavigate={onNavigate} />
     </nav>
   );
 }

@@ -42,6 +42,7 @@ export function UploadProvider({
             void qc.invalidateQueries({ queryKey: ["tree"] });
             void qc.invalidateQueries({ queryKey: ["me"] });
             void qc.invalidateQueries({ queryKey: ["recent"] });
+            void qc.invalidateQueries({ queryKey: ["storage"] });
           }, 400);
         },
       }),

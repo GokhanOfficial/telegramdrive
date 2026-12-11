@@ -27,6 +27,8 @@ export interface User {
   locale: string;
   quota_bytes: number | null;
   used_bytes: number;
+  uploaded_bytes?: number;
+  downloaded_bytes?: number;
   root_id: Id;
   totp_enabled: boolean;
   /** False for SSO-only accounts that never set a local password. */
@@ -133,6 +135,100 @@ export interface TrashedNode extends DriveNode {
   trashed_at: Timestamp;
   purge_at: Timestamp;
   original_path: string;
+}
+
+// ---- storage analytics -----------------------------------------------------
+
+/**
+ * Server-side file classification. Mirrors the web's `fileKind()`:
+ * photos=image, videos=video, audio=audio, documents=pdf|doc|sheet|slides|text,
+ * code=code, archives=archive, other=disk|file (and anything unrecognised).
+ */
+export type StorageCategoryKind = "photos" | "videos" | "audio" | "documents" | "archives" | "code" | "other";
+
+export const STORAGE_CATEGORY_KINDS: readonly StorageCategoryKind[] = [
+  "photos",
+  "videos",
+  "audio",
+  "documents",
+  "archives",
+  "code",
+  "other",
+];
+
+export interface StorageCategory {
+  kind: StorageCategoryKind;
+  /** Logical (plaintext) bytes of live, non-trashed files of this kind. */
+  bytes: number;
+  count: number;
+}
+
+export interface StorageFolder {
+  id: Id;
+  name: string;
+  /** Slash-separated path, e.g. "/Photos/2026". */
+  path: string;
+  /** Recursive size of live files inside. */
+  bytes: number;
+  file_count: number;
+}
+
+export interface StorageMonth {
+  /** Calendar month in UTC, "YYYY-MM". */
+  month: string;
+  /** Bytes of live files created that month. */
+  bytes: number;
+  count: number;
+}
+
+/** GET /api/me/storage */
+export interface StorageSummary {
+  generated_at: Timestamp;
+  /** Same figure as `user.used_bytes` (what counts against the quota, trash included). */
+  used_bytes: number;
+  /** null = unlimited. */
+  quota_bytes: number | null;
+  /** Live (non-trashed) files and folders. */
+  file_count: number;
+  folder_count: number;
+  /** One row per StorageCategoryKind (zero rows included), any order. Live files only. */
+  categories: StorageCategory[];
+  /** Items in the trash that still occupy storage until purged. */
+  trash: { bytes: number; count: number };
+  /** Live files stored with encryption. */
+  encrypted: { bytes: number; count: number };
+  /** Up to 8 folders directly under the drive root by recursive size, largest first. */
+  top_folders: StorageFolder[];
+  /** Last 12 calendar months ending with the current one, oldest first, zero-filled. */
+  monthly: StorageMonth[];
+}
+
+export interface BandwidthTotals {
+  uploaded_bytes: number;
+  downloaded_bytes: number;
+}
+
+export interface BandwidthDay extends BandwidthTotals {
+  /** UTC calendar day, "YYYY-MM-DD". */
+  date: string;
+}
+
+/**
+ * GET /api/me/storage/bandwidth?days=30
+ * The signed-in user's own traffic (web, WebDAV and S3 combined). Uploads
+ * count bytes accepted from the client, downloads bytes served to it.
+ */
+export interface StorageBandwidth {
+  generated_at: Timestamp;
+  /** Window length actually used (default 30, min 7, max 90). */
+  days: number;
+  /** Sum over the window. */
+  window: BandwidthTotals & { upload_count: number; download_count: number };
+  /** Since 00:00 UTC today. */
+  today: BandwidthTotals;
+  all_time: BandwidthTotals;
+  /** Exactly `days` entries ending today (UTC), oldest first, zero-filled. */
+  daily: BandwidthDay[];
 }
 
 export type SortKey = "name" | "modified" | "size";
@@ -244,6 +340,8 @@ export interface AdminUser {
   role: Role;
   quota_bytes: number | null;
   used_bytes: number;
+  uploaded_bytes?: number;
+  downloaded_bytes?: number;
   disabled: boolean;
   totp_enabled: boolean;
   created_at: Timestamp;

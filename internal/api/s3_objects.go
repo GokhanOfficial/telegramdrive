@@ -143,7 +143,7 @@ func (d protocolDrive) s3Put(w http.ResponseWriter, r *http.Request, body *s3aut
 			return err
 		}
 	} else {
-		part, err := d.s.s3Stage(r, body, maxUploadSize, "", deadline)
+		part, err := d.s.s3Stage(r, d.owner, body, maxUploadSize, "", deadline)
 		if err != nil {
 			return err
 		}
@@ -248,7 +248,7 @@ func (d protocolDrive) s3Content(w http.ResponseWriter, r *http.Request, path s3
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": n.Name}))
 	w.Header().Set("ETag", s3ETag(n))
 	w.Header().Set("X-Amz-Meta-Mtime", formatS3Mtime(n.Modified))
-	http.ServeContent(w, r, n.Name, n.Modified, reader)
+	d.s.serveFileContent(w, r, d.owner, n, reader)
 	return nil
 }
 

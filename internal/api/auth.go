@@ -38,6 +38,7 @@ type credentials struct {
 }
 
 type user struct {
+	bandwidthTotals
 	ID          string `json:"id"`
 	Username    string `json:"username"`
 	Role        string `json:"role"`
@@ -200,7 +201,10 @@ func (s *server) writeMe(w http.ResponseWriter, r *http.Request, status int, u u
 		EXISTS (SELECT 1 FROM channels c JOIN account_channels ac ON ac.channel_id = c.id
 			JOIN accounts a ON a.id = ac.account_id AND a.owner_user_id = c.owner_user_id
 			WHERE c.owner_user_id = ? AND c.active = TRUE AND ac.is_admin = TRUE AND a.enabled = TRUE
-			AND (a.kind = 'bot' OR a.is_premium = TRUE))`), owner, owner, owner).Scan(&accountCount, &channelCount, &ready)
+			AND (a.kind = 'bot' OR a.is_premium = TRUE)),
+		COALESCE(b.uploaded_bytes, 0), COALESCE(b.downloaded_bytes, 0)
+		FROM users u LEFT JOIN user_bandwidth b ON b.user_id = u.id WHERE u.id = ?`),
+		owner, owner, owner, owner).Scan(&accountCount, &channelCount, &ready, &u.UploadedBytes, &u.DownloadedBytes)
 	if err != nil {
 		failed(w, r, err)
 		return

@@ -526,5 +526,5 @@ func (s *server) content(w http.ResponseWriter, r *http.Request, u user, _ strin
 		h.Set("Cache-Control", "private, no-cache")
 	}
 	h.Add("Vary", "Cookie")
-	http.ServeContent(w, r, n.Name, n.Modified, reader)
+	s.serveFileContent(w, r, owner, n, reader)
 }

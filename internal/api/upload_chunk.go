@@ -665,6 +665,9 @@ func (s *server) putChunk(w http.ResponseWriter, r *http.Request, auth user, _ s
 		return
 	}
 	ctx := r.Context()
+	owner, _ := strconv.ParseInt(auth.ID, 10, 64)
+	body := &uploadMeter{Reader: r.Body}
+	defer func() { s.recordBandwidth(ctx, owner, body.bytes, 0) }()
 	partLock := &s.partLocks[(uint64(id)*31+uint64(no))%uint64(len(s.partLocks))]
 	if !partLock.TryLock() {
 		w.Header().Set("Retry-After", "1")
@@ -696,7 +699,6 @@ func (s *server) putChunk(w http.ResponseWriter, r *http.Request, auth user, _ s
 		return
 	}
 	defer release()
-	owner, _ := strconv.ParseInt(auth.ID, 10, 64)
 	u, err := s.uploadByID(ctx, owner, id)
 	if err != nil {
 		failed(w, r, err)
@@ -742,7 +744,7 @@ func (s *server) putChunk(w http.ResponseWriter, r *http.Request, auth user, _ s
 			}
 			response := http.NewResponseController(w)
 			defer response.SetReadDeadline(time.Time{})
-			if err := s.storeChunk(ctx, u, part, len(parts), auth.Username, start, end, r.Body, func() {
+			if err := s.storeChunk(ctx, u, part, len(parts), auth.Username, start, end, body, func() {
 				_ = response.SetReadDeadline(time.Now().Add(time.Minute))
 			}); err != nil {
 				chunkError(w, r, err)

@@ -71,6 +71,52 @@ User passwords are at least 12 bytes. Usernames are 1–32 ASCII letters,
 digits, underscores, dashes, or dots. Administrative operations require an
 active drive administrator.
 
+### Transfer totals
+
+The `user` object returned by `/auth/me` and each user returned by
+`/admin/users` include integer `uploaded_bytes` and `downloaded_bytes`
+fields. Admin create and update responses include the same fields. Totals
+start at zero for existing and new users and accumulate across requests.
+
+Uploads count file payload bytes consumed by web chunks, WebDAV PUT, S3
+PUT and S3 multipart UploadPart, including bytes read before an error.
+Downloads count content response body bytes accepted by the HTTP writer,
+including Range and ZIP responses and bytes written before an interrupted
+stream. ZIP headers and multipart range framing are part of those response
+bodies. HEAD, revalidation responses, metadata operations, and server-side
+copies add no bytes. The counters exclude HTTP transport overhead and may
+include bytes buffered by the server before a connection closes.
+
+### Storage analytics
+
+These read-only endpoints require a signed-in session and report the current
+user's own storage and transfers.
+
+- `GET /me/storage` returns the generation time, quota (null for unlimited),
+  and quota usage including trash. Live file and folder counts exclude the
+  virtual root. File categories always include `photos`, `videos`, `audio`,
+  `documents`, `archives`, `code`, and `other`. The filename extension takes
+  precedence over the stored MIME type, including `.ts` as `code` to match
+  the web classifier. Trash bytes include all trashed files,
+  and the trash count matches the entries shown in Trash. Encryption totals
+  cover live encrypted files. The response includes up to eight root folders
+  ranked by recursive live bytes (ascending ID breaks ties), plus 12 UTC
+  calendar months of live files grouped by creation date, oldest first with
+  empty months included.
+- `GET /me/storage/files?category=<kind>&cursor=<cursor>&limit=25` lists live
+  files by descending size and descending ID. The optional category filters the
+  results and the total. The limit accepts integers from 1 through 200.
+  The response includes `items`, `total`, and `next_cursor` (null on the final
+  page). Each item includes `parent_path`, with `/` for root-level files.
+  Invalid category, limit, or cursor values return 400.
+- `GET /me/storage/bandwidth?days=30` returns upload and download bytes and
+  transfer counts for the requested window, plus byte totals for today and all
+  time. The daily series lists every UTC date in the window, oldest first, and
+  includes zeroes for days without traffic. The window ends today and is clamped
+  to 7–90 days. Non-integer values return 400. Each recorded transfer delta
+  adds one count per direction with positive bytes. Transfers recorded before
+  daily tracking began appear in the all-time totals.
+
 ### Telegram storage ownership
 
 Signed-in users manage their own Telegram accounts and channels under

@@ -19,6 +19,7 @@ import { TransfersPage } from "@/features/transfers/TransfersPage";
 import { BrandMark } from "@/components/Brand";
 
 const SettingsPage = lazy(() => import("@/features/settings/SettingsPage"));
+const StoragePage = lazy(() => import("@/features/storage/StoragePage"));
 const AdminPage = lazy(() => import("@/features/admin/AdminPage"));
 
 function makeClient() {
@@ -116,6 +117,14 @@ export function App() {
               <Route path="search" element={<SearchPage />} />
               <Route path="trash" element={<TrashPage />} />
               <Route path="transfers" element={<TransfersPage />} />
+              <Route
+                path="storage"
+                element={
+                  <Suspense fallback={<FullPageLoader />}>
+                    <StoragePage />
+                  </Suspense>
+                }
+              />
               <Route
                 path="settings/:tab?"
                 element={

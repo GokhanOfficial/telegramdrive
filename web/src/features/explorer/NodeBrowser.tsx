@@ -161,7 +161,9 @@ function ListRow<T extends BrowserNode>({ n, ctx, mobile }: { n: T; ctx: RowCtx<
         className={cn(
           "group relative grid h-full items-center gap-3 rounded-lg px-2 text-sm transition-colors duration-75 select-none",
           mobile
-            ? "grid-cols-[auto_minmax(0,1fr)_auto]"
+            ? anySelected
+              ? "grid-cols-[auto_minmax(0,1fr)_auto]"
+              : "grid-cols-[minmax(0,1fr)_auto]"
             : props.showLocation
               ? "grid-cols-[20px_minmax(0,1fr)_minmax(0,0.7fr)_112px_88px_32px]"
               : "grid-cols-[20px_minmax(0,1fr)_24px_128px_96px_32px]",
@@ -188,7 +190,7 @@ function ListRow<T extends BrowserNode>({ n, ctx, mobile }: { n: T; ctx: RowCtx<
             className="ml-1"
           />
         ) : null}
-        <div className={cn("flex min-w-0 items-center gap-3", mobile && anySelected && "col-start-2")}>
+        <div className="flex min-w-0 items-center gap-3">
           <FileIcon node={n} size={mobile ? "lg" : "md"} />
           <div className="min-w-0">
             <div className="flex min-w-0 items-center gap-1.5">

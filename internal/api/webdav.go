@@ -186,11 +186,14 @@ func (d protocolDrive) davPut(w http.ResponseWriter, r *http.Request, path []str
 		http.Error(w, "Partial PUT is unsupported", http.StatusBadRequest)
 		return
 	}
-	body, size := io.Reader(r.Body), r.ContentLength
+	size := r.ContentLength
 	if size > maxUploadSize {
 		http.Error(w, "File exceeds the upload size limit", http.StatusRequestEntityTooLarge)
 		return
 	}
+	meter := &uploadMeter{Reader: r.Body}
+	defer func() { d.s.recordBandwidth(r.Context(), d.owner, meter.bytes, 0) }()
+	var body io.Reader = meter
 	controller := http.NewResponseController(w)
 	defer controller.SetReadDeadline(time.Time{})
 	deadline := func() { _ = controller.SetReadDeadline(time.Now().Add(time.Minute)) }
@@ -271,7 +274,7 @@ func (d protocolDrive) davContent(w http.ResponseWriter, r *http.Request, path [
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": n.Name}))
 	w.Header().Set("ETag", davETag(n))
-	http.ServeContent(w, r, n.Name, n.Modified, reader)
+	d.s.serveFileContent(w, r, d.owner, n, reader)
 }
 
 func davError(w http.ResponseWriter, r *http.Request, err error) {

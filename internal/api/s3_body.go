@@ -122,7 +122,7 @@ type s3StagedPart struct {
 	checksums map[string]string
 }
 
-func (s *server) s3Stage(r *http.Request, body *s3auth.Body, limit int64, algorithm string, readDeadline func()) (s3StagedPart, error) {
+func (s *server) s3Stage(r *http.Request, owner int64, body *s3auth.Body, limit int64, algorithm string, readDeadline func()) (s3StagedPart, error) {
 	var part s3StagedPart
 	if r.ContentLength > limit {
 		return part, s3TooLarge
@@ -148,6 +148,7 @@ func (s *server) s3Stage(r *http.Request, body *s3auth.Body, limit int64, algori
 	for _, sum := range sums {
 		writers = append(writers, sum.hash)
 	}
+	defer func() { s.recordBandwidth(r.Context(), owner, body.BytesRead(), 0) }()
 	f, err := s.spool.stage(r.Context(), io.TeeReader(body, io.MultiWriter(writers...)), limit, false, readDeadline)
 	if err != nil {
 		return part, err

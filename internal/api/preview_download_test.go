@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -109,6 +110,46 @@ func TestDownloadInlineMedia(t *testing.T) {
 					t.Errorf("unexpected payload: %q", out.Body)
 				}
 			})
+		}
+	})
+}
+
+func TestDownloadC1Filename(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		handler, session := previewAPI(t, database)
+		const folder = "Archive\u0084"
+		const originalName = "Reklams\u008dz.pdf"
+		const name = "Junqueiraâ\u0080\u0099s.epub"
+		const payload = "C1 download payload"
+		contentURL := uploadPreviewFile(t, database, handler, session, originalName, "", []byte(payload))
+		nodeURL := strings.TrimSuffix(contentURL, "/content")
+		id := strings.TrimPrefix(nodeURL, "/api/nodes/")
+
+		created := phase1Request(t, handler, session, "POST", "/api/nodes",
+			fmt.Sprintf(`{"parent_id":"0","name":%q}`, folder), 201, "")
+		var dir node
+		if err := json.Unmarshal(created.Body.Bytes(), &dir); err != nil || dir.Name != folder || dir.ID == "" {
+			t.Fatalf("created directory = %+v (%v), want name %q", dir, err, folder)
+		}
+		phase1Request(t, handler, session, "PATCH", nodeURL, fmt.Sprintf(`{"name":%q}`, name), 200, "")
+		moved := phase1Request(t, handler, session, "POST", "/api/nodes/move",
+			fmt.Sprintf(`{"ids":[%q],"target_id":%q}`, id, dir.ID), 200, "")
+		var result struct{ Nodes []node }
+		if err := json.Unmarshal(moved.Body.Bytes(), &result); err != nil || len(result.Nodes) != 1 ||
+			result.Nodes[0].ID != id || result.Nodes[0].Name != name || result.Nodes[0].Parent == nil ||
+			*result.Nodes[0].Parent != dir.ID {
+			t.Fatalf("move response = %q (%v), want file %q under %q", moved.Body, err, name, dir.ID)
+		}
+
+		out := phase1Request(t, handler, session, "GET", contentURL, "", 200, "")
+		disposition := out.Header().Get("Content-Disposition")
+		const want = "attachment; filename*=utf-8''Junqueira%C3%A2%C2%80%C2%99s.epub"
+		_, params, err := mime.ParseMediaType(disposition)
+		if err != nil || disposition != want || params["filename"] != name {
+			t.Fatalf("Content-Disposition = %q (%v), want %q", disposition, err, want)
+		}
+		if got := out.Body.String(); got != payload {
+			t.Fatalf("download body = %q, want %q", got, payload)
 		}
 	})
 }

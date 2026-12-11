@@ -11,12 +11,14 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -253,6 +255,16 @@ func testRcloneWebDAV(t *testing.T, handler http.Handler, testPassword string) {
 		t.Fatal(err)
 	}
 	run(nil, "copyto", local, remote+"/100% &.bin")
+	const c1Name = "Reklams\u008dz.pdf"
+	run(nil, "copyto", local, remote+"/"+c1Name)
+	var entries []struct{ Name string }
+	listJSON := run(nil, "lsjson", remote)
+	if err := json.Unmarshal(listJSON, &entries); err != nil {
+		t.Fatalf("rclone lsjson directory: %v", err)
+	}
+	if !slices.Contains(entries, struct{ Name string }{c1Name}) {
+		t.Fatalf("rclone directory listing missing %q: %q", c1Name, listJSON)
+	}
 	run(content, "rcat", remote+"/stream.bin", "--streaming-upload-cutoff", "1")
 	// rclone may stage stdin to determine its size. Exercise an actual
 	// HTTP/1.1 chunked request as well, then read its result with rclone.
@@ -284,7 +296,7 @@ func testRcloneWebDAV(t *testing.T, handler http.Handler, testPassword string) {
 	if got := run(nil, "cat", remote+"/copied.bin"); !bytes.Equal(got, content) {
 		t.Fatal("rclone copy returned incorrect data")
 	}
-	for _, name := range []string{"moved.bin", "copied.bin", "stream.bin", "chunked.bin"} {
+	for _, name := range []string{"moved.bin", "copied.bin", "stream.bin", "chunked.bin", c1Name} {
 		run(nil, "deletefile", remote+"/"+name)
 	}
 	run(nil, "rmdir", remote)
@@ -318,8 +330,8 @@ func TestWebDAVRejectsInvalidUTF8Paths(t *testing.T) {
 			}
 		}
 		dav("MKCOL", "/webdav/source", "", 201)
-		for _, invalid := range []string{"/webdav/%ff", "/webdav/%c3%28", "/webdav/Reklams%8dz.pdf"} {
-			for _, method := range []string{"PROPFIND", "GET", "PUT", "MKCOL", "DELETE"} {
+		for _, invalid := range []string{"/webdav/%ff", "/webdav/%c3%28", "/webdav/Reklams%8dz.pdf", "/webdav/a%C2%85b", "/webdav/a%00b"} {
+			for _, method := range []string{"PROPFIND", "GET", "HEAD", "PUT", "MKCOL", "DELETE"} {
 				dav(method, invalid, "", 400)
 			}
 			for _, method := range []string{"COPY", "MOVE"} {
@@ -328,5 +340,100 @@ func TestWebDAVRejectsInvalidUTF8Paths(t *testing.T) {
 			}
 		}
 		dav("PROPFIND", "/webdav/source", "", 207)
+	})
+}
+
+func TestWebDAVC1Names(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		handler, admin := previewAPI(t, database)
+		issued := phase1Request(t, handler, admin, "POST", "/api/auth/app-passwords",
+			`{"label":"dav","password":"`+phase1Password+`"}`, 201, "")
+		var credential struct{ Password string }
+		if err := json.Unmarshal(issued.Body.Bytes(), &credential); err != nil || credential.Password == "" {
+			t.Fatalf("invalid application password response: %v", err)
+		}
+		dav := func(method, path, body string, headers map[string]string, status int) *httptest.ResponseRecorder {
+			t.Helper()
+			req := httptest.NewRequest(method, path, strings.NewReader(body))
+			req.SetBasicAuth("owner", credential.Password)
+			for name, value := range headers {
+				req.Header.Set(name, value)
+			}
+			out := httptest.NewRecorder()
+			handler.ServeHTTP(out, req)
+			if out.Code != status {
+				t.Fatalf("%s %s: got %d, want %d: %s", method, path, out.Code, status, out.Body)
+			}
+			return out
+		}
+		propfind := func(path, depth string, count int) map[string]string {
+			t.Helper()
+			out := dav("PROPFIND", path, "", map[string]string{"Depth": depth}, 207)
+			var listing struct {
+				XMLName   xml.Name `xml:"DAV: multistatus"`
+				Responses []struct {
+					Href string `xml:"DAV: href"`
+					Name string `xml:"propstat>prop>displayname"`
+				} `xml:"DAV: response"`
+			}
+			if err := xml.NewDecoder(out.Body).Decode(&listing); err != nil || len(listing.Responses) != count {
+				t.Fatalf("PROPFIND %q depth %s: got %+v (%v), want %d responses", path, depth, listing, err, count)
+			}
+			names := make(map[string]string, count)
+			for _, response := range listing.Responses {
+				names[response.Href] = response.Name
+			}
+			return names
+		}
+		checkDownload := func(method, path, name, encodedName, body string) {
+			t.Helper()
+			out := dav(method, path, "", nil, 200)
+			disposition := out.Header().Get("Content-Disposition")
+			want := "attachment; filename*=utf-8''" + encodedName
+			_, params, err := mime.ParseMediaType(disposition)
+			if err != nil || disposition != want || params["filename"] != name {
+				t.Fatalf("%s %s: Content-Disposition = %q (%v), want %q", method, path, disposition, err, want)
+			}
+			if out.Body.String() != body {
+				t.Fatalf("%s %s: body = %q, want %q", method, path, out.Body, body)
+			}
+		}
+
+		const folder = "/webdav/Archive%C2%84"
+		const payload = "C1 filename payload"
+		dav("MKCOL", folder, "", nil, 201)
+		files := []struct{ name, escaped string }{
+			{"Reklams\u008dz.pdf", "Reklams%C2%8Dz.pdf"},
+			{"Junqueiraâ\u0080\u0099s.epub", "Junqueira%C3%A2%C2%80%C2%99s.epub"},
+		}
+		for _, file := range files {
+			path := folder + "/" + file.escaped
+			dav("PUT", path, payload, nil, 201)
+			if got := propfind(path, "0", 1)[path]; got != file.name {
+				t.Fatalf("PROPFIND displayname = %q, want %q for href %s", got, file.name, path)
+			}
+			checkDownload("GET", path, file.name, file.escaped, payload)
+			checkDownload("HEAD", path, file.name, file.escaped, "")
+		}
+		listing := propfind(folder+"/", "1", len(files)+1)
+		if got := listing[folder+"/"]; got != "Archive\u0084" {
+			t.Fatalf("folder displayname = %q", got)
+		}
+		for _, file := range files {
+			path := folder + "/" + file.escaped
+			if got := listing[path]; got != file.name {
+				t.Fatalf("listing displayname = %q, want %q for href %s", got, file.name, path)
+			}
+			copied := folder + "/copy-" + file.escaped
+			moved := folder + "/moved-" + file.escaped
+			dav("COPY", path, "", map[string]string{"Destination": copied}, 201)
+			dav("MOVE", copied, "", map[string]string{"Destination": moved}, 201)
+			dav("GET", copied, "", nil, 404)
+			checkDownload("GET", moved, "moved-"+file.name, "moved-"+file.escaped, payload)
+			for _, target := range []string{path, moved} {
+				dav("DELETE", target, "", nil, 204)
+				dav("GET", target, "", nil, 404)
+			}
+		}
 	})
 }

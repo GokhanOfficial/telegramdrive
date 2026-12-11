@@ -158,7 +158,7 @@ func TestStorageFiles(t *testing.T) {
 		add := func(parent *int64, name, kind, mime string, size int64) int64 {
 			return storageNode(t, database, 1, parent, name, kind, mime, size, false, now)
 		}
-		root := add(nil, "Root", "dir", "", 0)
+		root := add(nil, "Library", "dir", "", 0)
 		deep := add(&root, "Deep", "dir", "", 0)
 		first := add(&deep, "first.JPG", "file", "video/mp4", 100)
 		second := add(nil, "second", "file", "image/png", 100)
@@ -180,7 +180,7 @@ func TestStorageFiles(t *testing.T) {
 		}
 		storageGet(t, h, owner, url+"?category=photos&limit=1&cursor="+*page.Next, &page)
 		if page.Total != 2 || page.Next != nil || len(page.Items) != 1 ||
-			nodeID(page.Items[0].node) != first || page.Items[0].ParentPath != "/Root/Deep" ||
+			nodeID(page.Items[0].node) != first || page.Items[0].ParentPath != "/Library/Deep" ||
 			page.Items[0].Status != "stored" || page.Items[0].UID == "" {
 			t.Fatalf("second page = %+v", page)
 		}

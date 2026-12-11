@@ -2,21 +2,34 @@ import { downloads } from "@/api/endpoints";
 import type { DriveNode, Id } from "@/api/types";
 
 /**
- * What the in-browser preview can show. The lists mirror what the server
- * serves with `Content-Disposition: inline` and what browsers can decode, so
- * RAW, HEIC, TIFF, SVG, AVI and friends keep the plain download behaviour.
+ * What the in-browser preview can show. The lists follow what browsers can
+ * decode (or what we can render safely as text), so RAW, HEIC, TIFF, SVG, AVI
+ * and friends keep the plain download behaviour.
  */
-export type MediaKind = "photo" | "video";
+export type MediaKind = "photo" | "video" | "audio" | "pdf" | "text";
 
 const PHOTO_EXT = new Set(["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp"]);
 const VIDEO_EXT = new Set(["mp4", "m4v", "webm", "mov", "ogv", "mkv"]);
+const AUDIO_EXT = new Set(["mp3", "m4a", "ogg", "oga", "wav", "flac", "opus", "aac"]);
+const PLAIN_EXT = new Set(["txt", "log", "srt", "vtt", "nfo"]);
+const TEXT_EXT = new Set([
+  ...PLAIN_EXT, "md", "markdown", "json", "yaml", "yml", "toml", "ini", "conf", "cfg", "csv", "tsv", "xml", "sql",
+  "sh", "bash", "zsh", "py", "go", "ts", "tsx", "js", "jsx", "mjs", "cjs", "css", "scss", "html", "htm", "rs", "c",
+  "h", "cpp", "hpp", "java", "kt", "rb", "php", "env", "gitignore",
+]);
+/** `.env`, `.env.local` and `.gitignore` have no extension to go by. */
+const TEXT_DOTFILE = /^\.(env|gitignore)(\.[\w-]+)?$/i;
 /** Extensions that stay downloads whatever MIME type was stored for them. */
 const NEVER_EXT = new Set([
   "heic", "heif", "tif", "tiff", "raw", "cr2", "cr3", "nef", "arw", "dng", "orf", "rw2", "svg", "psd",
-  "avi", "wmv", "flv", "ts", "m2ts", "mpg", "mpeg", "3gp",
+  "avi", "wmv", "flv", "m2ts", "mpg", "mpeg", "3gp",
 ]);
 const PHOTO_MIME = new Set(["image/jpeg", "image/png", "image/gif", "image/webp", "image/avif", "image/bmp"]);
 const VIDEO_MIME = new Set(["video/mp4", "video/webm", "video/quicktime", "video/ogg", "video/x-matroska", "video/x-m4v"]);
+const AUDIO_MIME = new Set([
+  "audio/mpeg", "audio/mp3", "audio/mp4", "audio/x-m4a", "audio/aac", "audio/ogg", "audio/opus", "audio/wav",
+  "audio/x-wav", "audio/flac", "audio/x-flac", "audio/webm",
+]);
 
 /** Neighbouring photos above this size are not preloaded (bot download quota). */
 export const PRELOAD_MAX_BYTES = 10 * 1024 * 1024;
@@ -32,16 +45,38 @@ function stem(name: string): string {
   return dot > 0 ? name.slice(0, dot) : name;
 }
 
+const baseMime = (mime: string | undefined) => (mime || "").split(";")[0]!.trim().toLowerCase();
+
 export function mediaKind(node: Pick<DriveNode, "kind" | "name" | "mime">): MediaKind | null {
   if (node.kind !== "file") return null;
   const ext = extension(node.name);
   if (PHOTO_EXT.has(ext)) return "photo";
   if (VIDEO_EXT.has(ext)) return "video";
+  if (AUDIO_EXT.has(ext)) return "audio";
+  if (ext === "pdf") return "pdf";
+  // `.ts` is TypeScript here; a transport stream is caught by the binary check.
+  if (TEXT_EXT.has(ext) || TEXT_DOTFILE.test(node.name)) return "text";
   if (NEVER_EXT.has(ext)) return null;
-  const mime = (node.mime || "").split(";")[0]!.trim().toLowerCase();
+  const mime = baseMime(node.mime);
   if (PHOTO_MIME.has(mime)) return "photo";
   if (VIDEO_MIME.has(mime)) return "video";
+  if (AUDIO_MIME.has(mime)) return "audio";
+  if (mime === "application/pdf") return "pdf";
+  if (mime === "application/json" || (mime.startsWith("text/") && mime !== "text/rtf")) return "text";
   return null;
+}
+
+/** How a text file is best read. */
+export type TextFlavor = "markdown" | "json" | "table" | "code" | "plain";
+
+export function textFlavor(node: Pick<DriveNode, "name" | "mime">): TextFlavor {
+  const ext = extension(node.name);
+  const mime = baseMime(node.mime);
+  if (ext === "md" || ext === "markdown" || mime === "text/markdown") return "markdown";
+  if (ext === "json" || (!ext && mime === "application/json")) return "json";
+  if (ext === "csv" || ext === "tsv" || (!ext && (mime === "text/csv" || mime === "text/tab-separated-values"))) return "table";
+  if (PLAIN_EXT.has(ext) || (!TEXT_EXT.has(ext) && !TEXT_DOTFILE.test(node.name))) return "plain";
+  return "code";
 }
 
 /** Same-origin, cookie-authenticated URL the browser renders in place. */

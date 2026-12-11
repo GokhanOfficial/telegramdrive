@@ -1,0 +1,781 @@
+/*
+ * Reading rooms inside the cinema stage: PDF, text and audio. Unlike photos and
+ * video, documents keep their chrome solid and never lay it over the content.
+ */
+
+/* ---- document frame ----------------------------------------------------- */
+
+.tgd-doc {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.tgd-doc .tgd-topbar {
+  position: static;
+  flex: none;
+  padding-bottom: 10px;
+  background: var(--shelf);
+  border-bottom: 1px solid var(--line);
+}
+
+.tgd-doc-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.tgd-docbar {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  padding: 4px max(10px, env(safe-area-inset-right)) 4px max(10px, env(safe-area-inset-left));
+  border-bottom: 1px solid var(--line);
+  background: var(--shelf);
+}
+
+.tgd-docbar .tgd-btn {
+  width: 38px;
+  height: 38px;
+}
+
+.tgd-docbar .tgd-btn svg {
+  width: 18px;
+  height: 18px;
+}
+
+.tgd-docbar-group {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.tgd-docbar-space {
+  flex: 1;
+}
+
+.tgd-ok {
+  color: var(--ok);
+}
+
+.tgd-segment {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.08);
+}
+
+.tgd-segment button {
+  min-height: 30px;
+  padding: 0 13px;
+  border-radius: 999px;
+  color: var(--ink-2);
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.tgd-segment button:hover {
+  color: var(--ink);
+}
+
+.tgd-segment button[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.tgd-banner {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 14px;
+  padding: 7px 14px;
+  background: var(--warn-soft);
+  color: #f1c27a;
+  font-size: 13px;
+  text-align: center;
+}
+
+.tgd-banner button,
+.tgd-chip-doc button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 13px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.13);
+  color: #fff;
+  font-weight: 600;
+}
+
+.tgd-banner svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* Quick page turns should not flash a spinner. */
+.tgd-loading-late {
+  animation: tgd-fade-in 0.2s ease-out 0.25s both;
+}
+
+/* ---- text reader -------------------------------------------------------- */
+
+.tgd-reader {
+  --r-paper: #111317;
+  --r-ink: #e3e6ea;
+  --r-ink-2: #8d95a0;
+  --r-line: #272b32;
+  --r-shade: #1a1d22;
+  --r-link: #8fb0f7;
+
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--r-paper);
+  color: var(--r-ink);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.tgd-reader[data-tone='light'] {
+  --r-paper: #fbfbf9;
+  --r-ink: #1f2328;
+  --r-ink-2: #6d747d;
+  --r-line: #e1e1dc;
+  --r-shade: #f1f1ed;
+  --r-link: #2d5bd7;
+  color-scheme: light;
+}
+
+/* Focused automatically so keys scroll: keep the ring quiet. */
+.tgd-reader:focus-visible,
+.tgd-pdf-stage:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+  outline: none;
+}
+
+.tgd-reader-empty,
+.tgd-reader-note {
+  margin: 0;
+  padding: 28px 20px;
+  color: var(--r-ink-2);
+  font-size: 13.5px;
+  text-align: center;
+}
+
+.tgd-code {
+  margin: 0;
+  padding: 14px 18px max(32px, env(safe-area-inset-bottom));
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.6;
+  tab-size: 4;
+  white-space: pre;
+}
+
+.tgd-code[data-wrap='true'] {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.tgd-code-numbered {
+  min-width: max-content;
+  padding-left: 0;
+}
+
+.tgd-code-numbered[data-wrap='true'] {
+  min-width: 0;
+}
+
+/* Long files: the browser skips layout for what is off screen. */
+.tgd-code-numbered[data-large='true'] .tgd-code-chunk {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 10400px;
+}
+
+.tgd-line {
+  display: flex;
+}
+
+/* Numbers are drawn, not written, so selecting text never picks them up. */
+.tgd-line::before {
+  content: attr(data-n);
+  position: sticky;
+  left: 0;
+  flex: none;
+  box-sizing: content-box;
+  width: var(--tgd-gutter);
+  margin-right: 14px;
+  padding: 0 10px 0 14px;
+  border-right: 1px solid var(--r-line);
+  background: var(--r-paper);
+  color: var(--r-ink-2);
+  text-align: right;
+  user-select: none;
+}
+
+.tgd-line > span {
+  flex: 1;
+  min-width: 0;
+  padding-right: 18px;
+}
+
+/* ---- tables ------------------------------------------------------------- */
+
+.tgd-table {
+  min-width: 100%;
+  border-spacing: 0;
+  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+}
+
+.tgd-table th,
+.tgd-table td {
+  max-width: 44ch;
+  padding: 7px 12px;
+  border-right: 1px solid var(--r-line);
+  border-bottom: 1px solid var(--r-line);
+  text-align: left;
+  vertical-align: top;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+.tgd-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--r-shade);
+  font-weight: 600;
+}
+
+.tgd-table th:first-child {
+  position: sticky;
+  left: 0;
+  width: 1%;
+  background: var(--r-shade);
+  color: var(--r-ink-2);
+  font-weight: 400;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.tgd-table thead th:first-child {
+  z-index: 2;
+}
+
+.tgd-table tbody tr:hover td {
+  background: var(--r-shade);
+}
+
+/* ---- markdown ----------------------------------------------------------- */
+
+.tgd-md {
+  max-width: 76ch;
+  margin: 0 auto;
+  padding: 28px 22px max(48px, env(safe-area-inset-bottom));
+  font-size: 15.5px;
+  line-height: 1.65;
+  overflow-wrap: break-word;
+}
+
+.tgd-md > :first-child {
+  margin-top: 0;
+}
+
+.tgd-md h1,
+.tgd-md h2,
+.tgd-md h3,
+.tgd-md h4,
+.tgd-md h5,
+.tgd-md h6 {
+  margin: 1.5em 0 0.55em;
+  font-weight: 600;
+  line-height: 1.3;
+  text-wrap: balance;
+}
+
+.tgd-md h1 {
+  font-size: 1.75em;
+}
+
+.tgd-md h2 {
+  font-size: 1.35em;
+}
+
+.tgd-md h3 {
+  font-size: 1.12em;
+}
+
+.tgd-md h1,
+.tgd-md h2 {
+  padding-bottom: 0.3em;
+  border-bottom: 1px solid var(--r-line);
+}
+
+.tgd-md p,
+.tgd-md ul,
+.tgd-md ol,
+.tgd-md pre,
+.tgd-md blockquote,
+.tgd-md .tgd-md-table {
+  margin: 0 0 1em;
+}
+
+.tgd-md ul {
+  list-style: disc;
+  padding-left: 1.5em;
+}
+
+.tgd-md ol {
+  list-style: decimal;
+  padding-left: 1.7em;
+}
+
+.tgd-md li {
+  margin: 0.2em 0;
+}
+
+.tgd-md li > ul,
+.tgd-md li > ol {
+  margin: 0.2em 0;
+}
+
+.tgd-md li[data-task] {
+  list-style: none;
+}
+
+.tgd-md li[data-task] > input {
+  margin: 0 8px 0 -1.35em;
+}
+
+.tgd-md a {
+  color: var(--r-link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.tgd-md strong {
+  font-weight: 600;
+}
+
+.tgd-md code {
+  padding: 0.12em 0.38em;
+  border-radius: 5px;
+  background: var(--r-shade);
+  font-family: var(--font-mono);
+  font-size: 0.87em;
+}
+
+.tgd-md pre {
+  overflow-x: auto;
+  padding: 13px 15px;
+  border: 1px solid var(--r-line);
+  border-radius: 10px;
+  background: var(--r-shade);
+  line-height: 1.55;
+}
+
+.tgd-md pre code {
+  padding: 0;
+  background: none;
+}
+
+.tgd-md blockquote {
+  padding-left: 1em;
+  border-left: 3px solid var(--r-line);
+  color: var(--r-ink-2);
+}
+
+.tgd-md hr {
+  margin: 1.8em 0;
+  border: 0;
+  border-top: 1px solid var(--r-line);
+}
+
+.tgd-md-table {
+  overflow-x: auto;
+}
+
+.tgd-md table {
+  border-collapse: collapse;
+  font-size: 0.93em;
+}
+
+.tgd-md th,
+.tgd-md td {
+  padding: 6px 12px;
+  border: 1px solid var(--r-line);
+  text-align: left;
+}
+
+.tgd-md th {
+  background: var(--r-shade);
+  font-weight: 600;
+}
+
+/* ---- pdf ---------------------------------------------------------------- */
+
+.tgd-pdfbar {
+  justify-content: center;
+}
+
+.tgd-pagebox {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.tgd-pagebox input,
+.tgd-password {
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--ink);
+}
+
+.tgd-pagebox input {
+  box-sizing: content-box;
+  height: 28px;
+  padding: 0 4px;
+  text-align: center;
+}
+
+.tgd-password {
+  width: 100%;
+  height: 42px;
+  margin-top: 16px;
+  padding: 0 12px;
+  font-size: 15px;
+}
+
+.tgd-zoom-readout {
+  min-width: 48px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  text-align: center;
+}
+
+.tgd-pdf-stage {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  overflow: auto;
+  overscroll-behavior: contain;
+  /* Keeps "fit width" from oscillating as the scrollbar comes and goes. */
+  scrollbar-gutter: stable;
+  background: #17191d;
+}
+
+.tgd-pdf-page {
+  flex: none;
+  /* Centres the page, and still lets a zoomed page scroll to its left edge. */
+  margin: auto;
+  padding: 8px;
+}
+
+.tgd-pdf-page canvas {
+  display: block;
+  background: #fff;
+  box-shadow: 0 10px 36px -10px rgb(0 0 0 / 0.7);
+}
+
+@media (min-width: 640px) {
+  .tgd-pdf-page {
+    padding: 24px;
+  }
+}
+
+.tgd-chip-doc {
+  bottom: max(16px, env(safe-area-inset-bottom));
+  left: 50%;
+  max-width: calc(100% - 24px);
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+
+@media (max-width: 767px) {
+  /* Page and zoom controls sit under the thumb. */
+  .tgd-pdf .tgd-pdfbar {
+    order: 3;
+    border-top: 1px solid var(--line);
+    border-bottom: 0;
+    padding-bottom: max(4px, env(safe-area-inset-bottom));
+  }
+
+  .tgd-pdfbar .tgd-toolbar-sep {
+    display: none;
+  }
+}
+
+/* ---- audio -------------------------------------------------------------- */
+
+.tgd-audio {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  overflow: auto;
+  padding: 76px 16px max(20px, env(safe-area-inset-bottom));
+  background: radial-gradient(90% 70% at 50% 28%, #1c2438 0%, #0d0f12 70%);
+}
+
+.tgd-audio-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: min(460px, 100%);
+  margin: auto;
+}
+
+.tgd-audio-art {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: clamp(120px, 30dvh, 232px);
+  aspect-ratio: 1;
+  border: 1px solid rgb(255 255 255 / 0.09);
+  border-radius: 24px;
+  background: linear-gradient(145deg, #2c3a5e, #161a23 72%);
+  box-shadow: 0 30px 70px -24px rgb(0 0 0 / 0.9);
+}
+
+.tgd-audio-art > svg {
+  width: 34%;
+  height: 34%;
+  color: #a9c1fa;
+}
+
+.tgd-audio-bars {
+  position: absolute;
+  bottom: 9%;
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  height: 18px;
+}
+
+.tgd-audio-bars i {
+  width: 4px;
+  height: 4px;
+  border-radius: 2px;
+  background: #7ea2f5;
+}
+
+.tgd-audio[data-playing='true'] .tgd-audio-bars i {
+  animation: tgd-bar 0.9s ease-in-out infinite alternate;
+}
+
+.tgd-audio-bars i:nth-child(2) {
+  animation-delay: -0.5s !important;
+}
+
+.tgd-audio-bars i:nth-child(3) {
+  animation-delay: -0.2s !important;
+}
+
+.tgd-audio-bars i:nth-child(4) {
+  animation-delay: -0.7s !important;
+}
+
+.tgd-audio-bars i:nth-child(5) {
+  animation-delay: -0.35s !important;
+}
+
+@keyframes tgd-bar {
+  to {
+    height: 18px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tgd-audio[data-playing='true'] .tgd-audio-bars i {
+    height: 11px;
+    animation: none;
+  }
+}
+
+.tgd-audio-title {
+  display: -webkit-box;
+  overflow: hidden;
+  margin: 22px 0 4px;
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-align: center;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.tgd-audio-meta {
+  margin: 0 0 18px;
+  color: var(--ink-3);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.tgd-range {
+  --tgd-fill: 0%;
+  width: 100%;
+  height: 24px;
+  background: transparent;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+.tgd-range::-webkit-slider-runnable-track {
+  height: 5px;
+  border-radius: 99px;
+  background: linear-gradient(to right, var(--accent) var(--tgd-fill), rgb(255 255 255 / 0.18) var(--tgd-fill));
+}
+
+.tgd-range::-webkit-slider-thumb {
+  width: 14px;
+  height: 14px;
+  margin-top: -4.5px;
+  border-radius: 50%;
+  background: #fff;
+  -webkit-appearance: none;
+}
+
+.tgd-range::-moz-range-track {
+  height: 5px;
+  border-radius: 99px;
+  background: rgb(255 255 255 / 0.18);
+}
+
+.tgd-range::-moz-range-progress {
+  height: 5px;
+  border-radius: 99px;
+  background: var(--accent);
+}
+
+.tgd-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border: 0;
+  border-radius: 50%;
+  background: #fff;
+}
+
+.tgd-range:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+
+.tgd-audio-times {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.tgd-audio-transport {
+  display: flex;
+  align-items: center;
+  gap: clamp(4px, 2.5vw, 16px);
+  margin-top: 10px;
+}
+
+.tgd-audio-play {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 68px;
+  height: 68px;
+  border-radius: 50%;
+  background: #7ea2f5;
+  color: #10172a;
+}
+
+.tgd-audio-play:hover {
+  filter: brightness(1.08);
+}
+
+.tgd-audio-play svg {
+  width: 28px;
+  height: 28px;
+}
+
+.tgd-audio-play .tgd-spinner {
+  width: 28px;
+  height: 28px;
+  border-color: rgb(16 23 42 / 0.2);
+  border-top-color: #10172a;
+}
+
+.tgd-audio-extras {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  width: 100%;
+  margin-top: 20px;
+}
+
+@media (max-width: 480px) {
+  .tgd-audio-extras {
+    justify-content: center;
+  }
+}
+
+.tgd-audio-volume {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 168px;
+}
+
+.tgd-audio-resumed {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 16px;
+  padding: 5px 6px 5px 16px;
+  border-radius: 999px;
+  background: rgb(24 27 32 / 0.94);
+  box-shadow: 0 0 0 1px rgb(255 255 255 / 0.09);
+  font-size: 13.5px;
+  animation: tgd-fade-in 0.18s ease-out;
+}
+
+.tgd-audio-resumed button {
+  min-height: 32px;
+  padding: 0 14px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 0.13);
+  font-weight: 600;
+}
+
+@media (max-width: 480px) {
+  .tgd-doc .tgd-topbar {
+    gap: 0;
+  }
+
+  .tgd-doc .tgd-topbar .tgd-btn {
+    width: 38px;
+  }
+
+  .tgd-doc .tgd-position {
+    display: none;
+  }
+}

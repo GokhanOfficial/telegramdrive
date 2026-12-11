@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronRight, Download, ImageOff, Info, Lock, RotateCw, VideoOff, WifiOff, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Download, FileX2, ImageOff, Info, Lock, RotateCw, VideoOff, VolumeX, WifiOff, X } from "lucide-react";
 import { useEffect, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { downloadNodes } from "@/features/explorer/actions";
@@ -40,6 +40,7 @@ export function PreviewTopbar({
   name,
   meta,
   position,
+  nav,
   infoOpen,
   onInfo,
   onDownload,
@@ -48,6 +49,8 @@ export function PreviewTopbar({
   name: string;
   meta: string[];
   position: string;
+  /** Previous / next file buttons, for viewers whose stage has no arrows. */
+  nav?: { onPrev?: () => void; onNext?: () => void };
   infoOpen: boolean;
   onInfo: () => void;
   onDownload: () => void;
@@ -69,9 +72,19 @@ export function PreviewTopbar({
           ))}
         </div>
       </div>
+      {nav && (
+        <CinemaButton label={t("preview.previousFile")} onClick={() => nav.onPrev?.()} disabled={!nav.onPrev}>
+          <ChevronLeft />
+        </CinemaButton>
+      )}
       <span className="tgd-position" aria-live="polite">
         {position}
       </span>
+      {nav && (
+        <CinemaButton label={t("preview.nextFile")} onClick={() => nav.onNext?.()} disabled={!nav.onNext}>
+          <ChevronRight />
+        </CinemaButton>
+      )}
       <CinemaButton label={t("actions.download")} onClick={onDownload}>
         <Download />
       </CinemaButton>
@@ -100,6 +113,15 @@ export function SideArrows({ onPrev, onNext }: { onPrev?: () => void; onNext?: (
   );
 }
 
+const FORMAT_ICONS = { photo: ImageOff, video: VideoOff, audio: VolumeX, pdf: FileX2, text: FileX2 };
+const FORMAT_TITLES = {
+  photo: "preview.photoFormatTitle",
+  video: "preview.videoFormatTitle",
+  audio: "preview.audioFormatTitle",
+  pdf: "preview.pdfFormatTitle",
+  text: "preview.textFormatTitle",
+} as const;
+
 export function PreviewFailure({
   media,
   problem,
@@ -112,11 +134,8 @@ export function PreviewFailure({
   onRetry?: () => void;
 }) {
   const { t } = useTranslation();
-  const Icon = problem === "locked" ? Lock : problem === "network" ? WifiOff : media === "video" ? VideoOff : ImageOff;
-  const title =
-    problem === "format"
-      ? t(media === "video" ? "preview.videoFormatTitle" : "preview.photoFormatTitle")
-      : t("preview.loadFailedTitle");
+  const Icon = problem === "locked" ? Lock : problem === "network" ? WifiOff : FORMAT_ICONS[media];
+  const title = problem === "format" ? t(FORMAT_TITLES[media]) : t("preview.loadFailedTitle");
   const body =
     problem === "format"
       ? t("preview.formatBody")

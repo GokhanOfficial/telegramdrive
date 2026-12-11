@@ -123,7 +123,7 @@ const file = (id: string, name: string, extra: Partial<DriveNode> = {}): DriveNo
 
 const photos = [
   file("1", "a.jpg"),
-  file("2", "notes.pdf"),
+  file("2", "notes.zip"),
   file("3", "b.png"),
   file("4", "huge.png", { size: 40 * MiB }),
 ];
@@ -259,8 +259,9 @@ describe("video preview", () => {
   const videos = [
     file("10", "one.mp4"),
     file("11", "two.mkv"),
-    file("12", "one.srt", { size: 100 }),
     file("13", "pic.jpg"),
+    // Subtitles are readable as text too, so they count as previewable.
+    file("12", "one.srt", { size: 100 }),
   ];
 
   async function openVideo(items = videos, name = "one.mp4") {
@@ -293,12 +294,12 @@ describe("video preview", () => {
     const { user, player } = await openVideo();
     await user.keyboard("{ArrowRight}{ArrowLeft}");
     expect(player.seeks).toEqual([5, -5]);
-    expect(screen.getByText("1 / 3")).toBeTruthy();
+    expect(screen.getByText("1 / 4")).toBeTruthy();
 
     act(() => player.controls["media-next"]!.click());
     await waitFor(() => expect(player.urls).toEqual(["/api/nodes/11/content?inline=1"]));
     expect(players).toHaveLength(1);
-    expect(screen.getByText("2 / 3")).toBeTruthy();
+    expect(screen.getByText("2 / 4")).toBeTruthy();
     // two.mkv has no sidecar file.
     await waitFor(() => expect(player.controls.subtitles).toBeUndefined());
 

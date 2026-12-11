@@ -383,6 +383,8 @@ func (s *server) openDownload(ctx context.Context, owner, id int64) (node, *down
 	return n, reader, nil
 }
 
+const plainTextDownloadType = "text/plain; charset=utf-8"
+
 // Distroless images do not have a system MIME database.
 var downloadMediaTypes = map[string]string{
 	".mp4":  "video/mp4",
@@ -401,14 +403,48 @@ var downloadMediaTypes = map[string]string{
 	".ico":  "image/x-icon",
 	".mp3":  "audio/mpeg",
 	".m4a":  "audio/mp4",
+	".aac":  "audio/aac",
 	".ogg":  "audio/ogg",
 	".oga":  "audio/ogg",
 	".wav":  "audio/wav",
 	".flac": "audio/flac",
 	".opus": "audio/opus",
 	".vtt":  "text/vtt; charset=utf-8",
-	".srt":  "text/plain; charset=utf-8",
+	".srt":  plainTextDownloadType,
 	".svg":  "image/svg+xml",
+
+	".pdf":      "application/pdf",
+	".md":       "text/markdown; charset=utf-8",
+	".markdown": "text/markdown; charset=utf-8",
+	".json":     "application/json; charset=utf-8",
+	".csv":      "text/csv; charset=utf-8",
+	".tsv":      "text/tab-separated-values; charset=utf-8",
+
+	".txt":  plainTextDownloadType,
+	".log":  plainTextDownloadType,
+	".ini":  plainTextDownloadType,
+	".toml": plainTextDownloadType,
+	".conf": plainTextDownloadType,
+	".cfg":  plainTextDownloadType,
+	".yaml": plainTextDownloadType,
+	".yml":  plainTextDownloadType,
+	".nfo":  plainTextDownloadType,
+	".sql":  plainTextDownloadType,
+	".sh":   plainTextDownloadType,
+	".bash": plainTextDownloadType,
+	".py":   plainTextDownloadType,
+	".go":   plainTextDownloadType,
+	".ts":   plainTextDownloadType,
+	".tsx":  plainTextDownloadType,
+	".js":   plainTextDownloadType,
+	".jsx":  plainTextDownloadType,
+	".css":  plainTextDownloadType,
+	".rs":   plainTextDownloadType,
+	".c":    plainTextDownloadType,
+	".h":    plainTextDownloadType,
+	".cpp":  plainTextDownloadType,
+	".java": plainTextDownloadType,
+	".kt":   plainTextDownloadType,
 }
 
 func downloadContentType(n node) string {
@@ -430,8 +466,9 @@ func inlineDownloadAllowed(contentType string) bool {
 	switch base {
 	case "image/jpeg", "image/png", "image/gif", "image/webp", "image/avif", "image/bmp",
 		"video/mp4", "video/webm", "video/quicktime", "video/ogg", "video/x-matroska",
-		"audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav", "audio/flac", "audio/opus",
-		"text/vtt":
+		"audio/mpeg", "audio/mp4", "audio/aac", "audio/ogg", "audio/wav", "audio/flac", "audio/opus",
+		"application/pdf", "application/json",
+		"text/plain", "text/markdown", "text/csv", "text/tab-separated-values", "text/vtt":
 		return true
 	default:
 		return false
@@ -467,7 +504,17 @@ func (s *server) content(w http.ResponseWriter, r *http.Request, u user, _ strin
 	contentType := downloadContentType(n)
 	disposition := "attachment"
 	if r.URL.Query().Get("inline") == "1" && inlineDownloadAllowed(contentType) {
-		disposition = "inline"
+		switch strings.ToLower(path.Ext(n.Name)) {
+		case ".html", ".htm", ".svg", ".js", ".xml":
+			// These formats remain attachments even if served as plain text.
+		case ".srt":
+			// Preserve the existing disposition for SubRip served as plain text.
+			if contentType != plainTextDownloadType && contentType != "text/plain" {
+				disposition = "inline"
+			}
+		default:
+			disposition = "inline"
+		}
 	}
 	h.Set("Content-Type", contentType)
 	h.Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": n.Name}))

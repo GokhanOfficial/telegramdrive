@@ -1,15 +1,41 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { DriveNode, Id } from "@/api/types";
 import { downloadNodes } from "@/features/explorer/actions";
 import { DetailsBody } from "@/features/explorer/DetailsPanel";
 import { formatBytes } from "@/lib/format";
 import { PRELOAD_MAX_BYTES, extension, findSubtitles, mediaKind, previewUrl } from "./media";
-import { PreviewTopbar } from "./parts";
+import AudioPreview from "./AudioPreview";
+import { PreviewFailure, PreviewTopbar } from "./parts";
 import PhotoPreview from "./PhotoPreview";
+import TextPreview from "./TextPreview";
 import VideoPreview, { type VideoHandle } from "./VideoPreview";
 import "./player.css";
+import "./documents.css";
+
+interface PdfProps {
+  node: DriveNode;
+  src: string;
+  topbar: ReactNode;
+  onDownload: () => void;
+}
+
+function PdfUnavailable({ topbar, onDownload }: PdfProps) {
+  return (
+    <div className="tgd-doc">
+      {topbar}
+      <div className="tgd-doc-body">
+        <PreviewFailure media="pdf" problem="network" onDownload={onDownload} />
+      </div>
+    </div>
+  );
+}
+
+// pdf.js is large: only people who open a PDF download it.
+const PdfPreview = lazy<ComponentType<PdfProps>>(() =>
+  import("./PdfPreview").catch(() => ({ default: PdfUnavailable })),
+);
 
 export interface MediaPreviewProps {
   /** Previewable files of the current listing, in listing order. */
@@ -61,17 +87,20 @@ export default function MediaPreviewModal({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if ((e.target as HTMLElement).closest?.("input,textarea,select")) return;
+      const target = e.target as HTMLElement;
+      if (target.closest?.("input:not([type=range]),textarea,select")) return;
       const key = e.key.toLowerCase();
-      if (key === "pageup" || (e.shiftKey && key === "p")) onPrev?.();
-      else if (key === "pagedown" || (e.shiftKey && key === "n")) onNext?.();
+      // In documents the Page keys turn pages (PDF) or scroll (text).
+      const paging = kind !== "pdf" && kind !== "text" && !target.closest?.("input");
+      if ((key === "pageup" && paging) || (e.shiftKey && key === "p")) onPrev?.();
+      else if ((key === "pagedown" && paging) || (e.shiftKey && key === "n")) onNext?.();
       else if (key === "i" && !e.shiftKey) toggleInfo();
       else return;
       e.preventDefault();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onPrev, onNext, toggleInfo]);
+  }, [kind, onPrev, onNext, toggleInfo]);
 
   const preload = [items[index + 1], items[index - 1]]
     .filter((n): n is DriveNode => !!n && n.size <= PRELOAD_MAX_BYTES && mediaKind(n) === "photo")
@@ -86,6 +115,7 @@ export default function MediaPreviewModal({
       name={node.name}
       meta={details.filter(Boolean)}
       position={`${index + 1} / ${items.length}${hasMore ? "+" : ""}`}
+      nav={kind === "pdf" || kind === "text" ? { onPrev, onNext } : undefined}
       infoOpen={info}
       onInfo={toggleInfo}
       onDownload={download}
@@ -132,6 +162,34 @@ export default function MediaPreviewModal({
                 onDownload={download}
                 handle={video}
               />
+            ) : kind === "audio" ? (
+              <AudioPreview
+                key={node.id}
+                node={node}
+                src={src}
+                topbar={topbar}
+                onPrev={onPrev}
+                onNext={onNext}
+                onDownload={download}
+              />
+            ) : kind === "pdf" ? (
+              <Suspense
+                fallback={
+                  <div className="tgd-doc">
+                    {topbar}
+                    <div className="tgd-doc-body">
+                      <div className="tgd-loading" role="status">
+                        <span className="tgd-spinner" aria-hidden />
+                        <span className="sr-only">{t("preview.loading")}</span>
+                      </div>
+                    </div>
+                  </div>
+                }
+              >
+                <PdfPreview key={node.id} node={node} src={src} topbar={topbar} onDownload={download} />
+              </Suspense>
+            ) : kind === "text" ? (
+              <TextPreview key={node.id} node={node} src={src} topbar={topbar} onDownload={download} />
             ) : (
               <PhotoPreview
                 node={node}

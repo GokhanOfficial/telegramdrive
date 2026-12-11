@@ -174,12 +174,16 @@ media types, ignoring MIME parameters when checking the allow-list.
 | --- | --- |
 | Raster image | `image/jpeg`, `image/png`, `image/gif`, `image/webp`, `image/avif`, `image/bmp` |
 | Video | `video/mp4`, `video/webm`, `video/quicktime`, `video/ogg`, `video/x-matroska` |
-| Audio | `audio/mpeg`, `audio/mp4`, `audio/ogg`, `audio/wav`, `audio/flac`, `audio/opus` |
+| Audio | `audio/mpeg`, `audio/mp4`, `audio/aac`, `audio/ogg`, `audio/wav`, `audio/flac`, `audio/opus` |
+| Document | `application/pdf` |
+| Text and data | `text/plain`, `text/markdown`, `text/csv`, `text/tab-separated-values`, `application/json` |
 | Text track | `text/vtt` |
 
-All other types, including HTML, JavaScript, XML, SVG, PDF, and generic binary
-data, are served as attachments. Responses carry `Content-Security-Policy: sandbox`
-and `X-Content-Type-Options: nosniff`.
+All other types, including HTML, XHTML, JavaScript, XML, SVG, and generic binary
+data, are served as attachments. The `.html`, `.htm`, `.svg`, `.js`, and `.xml`
+extensions also require attachment disposition regardless of the resolved media
+type. `.srt` files served as `text/plain` remain attachments. Responses carry
+`Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`.
 
 When the stored MIME type is missing or `application/octet-stream`, the server
 looks up the file extension case-insensitively in its built-in table.
@@ -188,7 +192,11 @@ looks up the file extension case-insensitively in its built-in table.
 | --- | --- |
 | Video | `.mp4`, `.m4v`, `.webm`, `.mov`, `.ogv`, `.mkv` |
 | Raster image | `.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.avif`, `.bmp`, `.ico` |
-| Audio | `.mp3`, `.m4a`, `.ogg`, `.oga`, `.wav`, `.flac`, `.opus` |
+| Audio | `.mp3`, `.m4a`, `.aac` as `audio/aac`, `.ogg`, `.oga`, `.wav`, `.flac`, `.opus` |
+| PDF | `.pdf` as `application/pdf` |
+| Plain text and code | `.txt`, `.log`, `.ini`, `.toml`, `.conf`, `.cfg`, `.yaml`, `.yml`, `.nfo`, `.sql`, `.sh`, `.bash`, `.py`, `.go`, `.ts`, `.tsx`, `.js`, `.jsx`, `.css`, `.rs`, `.c`, `.h`, `.cpp`, `.java`, `.kt` as `text/plain; charset=utf-8` |
+| Markdown | `.md`, `.markdown` as `text/markdown; charset=utf-8` |
+| Structured data | `.json` as `application/json; charset=utf-8`, `.csv` as `text/csv; charset=utf-8`, `.tsv` as `text/tab-separated-values; charset=utf-8` |
 | Text track | `.vtt` as `text/vtt; charset=utf-8`, `.srt` as `text/plain; charset=utf-8` |
 | SVG | `.svg` as `image/svg+xml` |
 
@@ -196,8 +204,11 @@ Unrecognized extensions fall back to `application/octet-stream`.
 
 Full downloads and eligible byte ranges use the configured download prefetch.
 Eligible ranges are open-ended or transfer more than one 1 MiB Telegram read
-window. Small bounded probes and `HEAD` skip prefetch. `HEAD` returns the
-download headers without reading file bytes. Satisfiable ranges return `206`.
+window. Small bounded probes and `HEAD` skip prefetch. `HEAD` returns
+`Accept-Ranges: bytes`, `Content-Length`, `Content-Type`, and `ETag` without
+reading file bytes. On files large enough to cover the requested bounds,
+`Range: bytes=0-262143` and `Range: bytes=0-2097151` return `206 Partial Content`
+with `Content-Range` and exactly 256 KiB and 2 MiB of file data, respectively.
 Unsatisfiable ranges return `416`.
 
 Content responses carry a strong `ETag`. Clients can revalidate using

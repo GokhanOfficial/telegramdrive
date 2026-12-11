@@ -61,12 +61,28 @@ func TestDownloadInlineMedia(t *testing.T) {
 			{"été.jpg", "application/octet-stream", "?inline=1", "inline", "image/jpeg"},
 			{"image.webp", "application/octet-stream; name=unknown", "?inline=1", "inline", "image/webp"},
 			{"audio.m4a", "", "?inline=1", "inline", "audio/mp4"},
+			{"audio.aac", "", "?inline=1", "inline", "audio/aac"},
+			{"manual.PDF", "application/octet-stream", "?inline=1", "inline", "application/pdf"},
+			{"default.pdf", "", "", "attachment", "application/pdf"},
+			{"notes.txt", "", "?inline=1", "inline", "text/plain; charset=utf-8"},
+			{"README.md", "", "?inline=1", "inline", "text/markdown; charset=utf-8"},
+			{"data.json", "", "?inline=1", "inline", "application/json; charset=utf-8"},
+			{"data.csv", "", "?inline=1", "inline", "text/csv; charset=utf-8"},
+			{"data.tsv", "", "?inline=1", "inline", "text/tab-separated-values; charset=utf-8"},
+			{"source.go", "", "?inline=1", "inline", "text/plain; charset=utf-8"},
 			{"track.vtt", "", "?inline=1", "inline", "text/vtt; charset=utf-8"},
 			{"track.srt", "", "?inline=1", "attachment", "text/plain; charset=utf-8"},
 			{"icon.ico", "", "?inline=1", "attachment", "image/x-icon"},
 			{"markup.html", "text/html; charset=utf-8", "?inline=1", "attachment", "text/html"},
+			{"markup.HTM", "text/plain", "?inline=1", "attachment", "text/plain"},
 			{"vector.svg", "", "?inline=1", "attachment", "image/svg+xml"},
+			{"mislabeled.SVG", "text/plain", "?inline=1", "attachment", "text/plain"},
 			{"script.js", "application/javascript", "?inline=1", "attachment", "application/javascript"},
+			{"fallback.JS", "", "?inline=1", "attachment", "text/plain; charset=utf-8"},
+			{"script.txt", "text/javascript", "?inline=1", "attachment", "text/javascript"},
+			{"markup.xml", "application/xml", "?inline=1", "attachment", "application/xml"},
+			{"mislabeled.xml", "text/plain", "?inline=1", "attachment", "text/plain"},
+			{"markup.xhtml", "application/xhtml+xml", "?inline=1", "attachment", "application/xhtml+xml"},
 			{"mislabeled.jpg", "text/xml", "?inline=1", "attachment", "text/xml"},
 			{"opaque.bin", "", "?inline=1", "attachment", "application/octet-stream"},
 			{"opt-out.webm", "", "?inline=true", "attachment", "video/webm"},
@@ -82,6 +98,8 @@ func TestDownloadInlineMedia(t *testing.T) {
 					"Content-Type":            tc.contentType,
 					"Content-Security-Policy": "sandbox",
 					"X-Content-Type-Options":  "nosniff",
+					"Cache-Control":           "private, no-cache",
+					"Vary":                    "Cookie",
 				} {
 					if got := out.Header().Get(header); got != want {
 						t.Errorf("%s = %q, want %q", header, got, want)
@@ -89,6 +107,90 @@ func TestDownloadInlineMedia(t *testing.T) {
 				}
 				if out.Body.String() != "preview payload" {
 					t.Errorf("unexpected payload: %q", out.Body)
+				}
+			})
+		}
+	})
+}
+
+type headPreviewStorage struct {
+	tg.Storage
+	t *testing.T
+}
+
+func (s headPreviewStorage) ReadRange(ctx context.Context, account tg.AccountID, ref tg.MessageRef, offset int64, limit int) ([]byte, error) {
+	s.t.Error("HEAD attempted to read Telegram file bytes")
+	return s.Storage.ReadRange(ctx, account, ref, offset, limit)
+}
+
+func TestDownloadPreviewHeadAndBoundedRange(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		s, storage := correctnessServer(t, database)
+		payload := make([]byte, (2<<20)+17)
+		for i := range payload {
+			payload[i] = byte(i % 251)
+		}
+		for _, tc := range []struct {
+			name, contentType string
+			length            int
+		}{
+			{"manual.pdf", "application/pdf", 256 << 10},
+			{"notes.txt", "text/plain; charset=utf-8", 2 << 20},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				u := correctnessUpload(t, s, tc.name, int64(len(payload)))
+				part := correctnessPart(t, s, u)
+				if err := s.storeChunk(t.Context(), u, &part, 1, "owner", 0, u.Size, bytes.NewReader(payload), func() {}); err != nil {
+					t.Fatal(err)
+				}
+				n, err := s.finishUpload(t.Context(), u)
+				if err != nil {
+					t.Fatal(err)
+				}
+				request := func(method, byteRange string) *httptest.ResponseRecorder {
+					req := httptest.NewRequestWithContext(t.Context(), method, "/api/nodes/"+n.ID+"/content?inline=1", nil)
+					req.SetPathValue("id", n.ID)
+					if byteRange != "" {
+						req.Header.Set("Range", byteRange)
+					}
+					out := httptest.NewRecorder()
+					s.content(out, req, user{ID: "1"}, "")
+					return out
+				}
+
+				s.storage = headPreviewStorage{Storage: storage, t: t}
+				head := request(http.MethodHead, "")
+				s.storage = storage
+				if head.Code != http.StatusOK || head.Body.Len() != 0 {
+					t.Errorf("HEAD returned %d and %d body bytes, want 200 and an empty body", head.Code, head.Body.Len())
+				}
+				etag := head.Header().Get("ETag")
+				if len(etag) < 3 || etag[0] != '"' || etag[len(etag)-1] != '"' {
+					t.Errorf("HEAD ETag = %q, want a strong ETag", etag)
+				}
+				for header, want := range map[string]string{
+					"Accept-Ranges":  "bytes",
+					"Content-Length": fmt.Sprint(len(payload)),
+					"Content-Type":   tc.contentType,
+				} {
+					if got := head.Header().Get(header); got != want {
+						t.Errorf("HEAD %s = %q, want %q", header, got, want)
+					}
+				}
+
+				out := request(http.MethodGet, fmt.Sprintf("bytes=0-%d", tc.length-1))
+				if out.Code != http.StatusPartialContent || !bytes.Equal(out.Body.Bytes(), payload[:tc.length]) {
+					t.Errorf("bounded GET returned %d and %d body bytes, want 206 and the first %d bytes", out.Code, out.Body.Len(), tc.length)
+				}
+				for header, want := range map[string]string{
+					"Content-Range":  fmt.Sprintf("bytes 0-%d/%d", tc.length-1, len(payload)),
+					"Content-Length": fmt.Sprint(tc.length),
+					"Content-Type":   tc.contentType,
+					"ETag":           etag,
+				} {
+					if got := out.Header().Get(header); got != want {
+						t.Errorf("GET %s = %q, want %q", header, got, want)
+					}
 				}
 			})
 		}

@@ -13,7 +13,8 @@ export async function copyText(text: string): Promise<boolean> {
   ta.setAttribute("readonly", "");
   ta.style.position = "fixed";
   ta.style.opacity = "0";
-  document.body.appendChild(ta);
+  // Inside a modal dialog the focus trap would pull focus off a textarea in <body>.
+  (document.activeElement?.closest("[role=dialog]") ?? document.body).appendChild(ta);
   ta.select();
   let ok = false;
   try {

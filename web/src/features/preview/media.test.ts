@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DriveNode } from "@/api/types";
-import { findSubtitles, mediaKind, previewUrl } from "./media";
+import { findSubtitles, mediaKind, previewUrl, textFlavor } from "./media";
 import { sanitizeVtt, subtitleEncoding } from "./playback";
 
 const file = (name: string, mime = "application/octet-stream", extra: Partial<DriveNode> = {}): DriveNode => ({
@@ -41,16 +41,44 @@ describe("mediaKind", () => {
       file("a.cr2", "image/jpeg"),
       file("a.svg", "image/svg+xml"),
       file("logo", "image/svg+xml"),
-      // TypeScript sources are often typed as MPEG transport streams.
-      file("main.ts", "video/mp2t"),
       file("a.avi", "video/x-msvideo"),
-      file("a.pdf", "application/pdf"),
+      file("a.rtf", "text/rtf"),
+      file("a.wma", "audio/x-ms-wma"),
+      file(".bashrc"),
       file("a.zip"),
       file(".jpg"),
       file("photos.jpg", "", { kind: "dir" }),
     ]) {
       expect(mediaKind(n), n.name).toBeNull();
     }
+  });
+
+  it.each(["a.mp3", "a.M4A", "a.ogg", "a.oga", "a.wav", "a.flac", "a.opus", "a.aac"])("%s is audio", (name) => {
+    expect(mediaKind(file(name))).toBe("audio");
+  });
+
+  it.each([
+    "a.txt", "a.md", "a.markdown", "a.json", "a.yaml", "a.yml", "a.toml", "a.ini", "a.conf", "a.cfg", "a.log",
+    "a.csv", "a.tsv", "a.srt", "a.vtt", "a.nfo", "a.xml", "a.sql", "a.sh", "a.bash", "a.zsh", "a.py", "a.go",
+    "a.ts", "a.tsx", "a.js", "a.jsx", "a.mjs", "a.cjs", "a.css", "a.scss", "a.html", "a.htm", "a.rs", "a.c",
+    "a.h", "a.cpp", "a.hpp", "a.java", "a.kt", "a.rb", "a.php", "prod.env", ".env", ".env.local", ".gitignore",
+  ])("%s is text", (name) => {
+    expect(mediaKind(file(name))).toBe("text");
+  });
+
+  it("recognises PDF, audio and text by MIME type too", () => {
+    expect(mediaKind(file("Book.PDF"))).toBe("pdf");
+    expect(mediaKind(file("scan", "application/pdf"))).toBe("pdf");
+    expect(mediaKind(file("voice", "audio/mpeg"))).toBe("audio");
+    expect(mediaKind(file("README", "text/plain; charset=utf-8"))).toBe("text");
+    expect(mediaKind(file("data", "application/json"))).toBe("text");
+    // TypeScript sources are often typed as MPEG transport streams.
+    expect(mediaKind(file("main.ts", "video/mp2t"))).toBe("text");
+  });
+
+  it("picks a reading view per file type", () => {
+    const flavors = ["a.md", "a.json", "a.csv", "a.tsv", "a.go", ".env", "a.log", "LICENSE"].map((n) => textFlavor(file(n)));
+    expect(flavors).toEqual(["markdown", "json", "table", "table", "code", "code", "plain", "plain"]);
   });
 
   it("builds the inline content URL", () => {

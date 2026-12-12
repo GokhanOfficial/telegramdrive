@@ -63,7 +63,7 @@ jobs:
       # statically (CGO_ENABLED=0), so linux/amd64 and linux/arm64 build without
       # QEMU emulation. If a future stage must run target-arch code, switch to a
       # native platform matrix and merge manifests with `docker buildx imagetools`.
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64

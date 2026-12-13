@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/GokhanOfficial/telegramdrive/internal/caption"
@@ -84,6 +83,15 @@ func (s *server) browse(mode string) sessionHandler {
 				return
 			}
 		}
+		if mode == "search" {
+			search, code := parseSearch(params)
+			if code != "" {
+				problem(w, http.StatusBadRequest, code, "Invalid search parameters")
+				return
+			}
+			s.serveSearchPage(w, r, owner, search, offset, limit)
+			return
+		}
 		base := " FROM nodes n WHERE n.user_id = ?"
 		args := []any{owner}
 		order := "n.modified_at DESC, n.id DESC"
@@ -92,15 +100,6 @@ func (s *server) browse(mode string) sessionHandler {
 			order = "n.trashed_at DESC, n.id DESC"
 		} else {
 			base += " AND n.trashed_at IS NULL"
-		}
-		if mode == "search" {
-			query := strings.TrimSpace(params.Get("q"))
-			if query == "" || len(query) > 413 {
-				problem(w, http.StatusBadRequest, "invalid_search", "Invalid search term")
-				return
-			}
-			base += " AND LOWER(n.name) LIKE LOWER(?) ESCAPE '!'"
-			args = append(args, "%"+strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(query)+"%")
 		}
 		ctx := r.Context()
 		var total int

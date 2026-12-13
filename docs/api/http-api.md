@@ -198,7 +198,7 @@ Devices settings.
 | GET, HEAD `/nodes/{id}/content` | Serves file content with HTTP Range support and optional `?inline=1` for preview. |
 | GET `/nodes/{id}/telegram` | Returns actual Telegram document names, captions, and message IDs for a file. |
 | GET `/zip?ids=…` | Downloads a streaming ZIP of comma-separated node IDs. |
-| GET `/search?q=…` | Finds nodes by name and returns their parent paths. |
+| GET `/search?q=…` | Finds nodes by name (ASCII case-insensitive) and optional filters (`kind=photo\|video\|audio\|document\|archive`, `ext`, `min_size`, `max_size`, `after`, `before`, `sort=modified_at\|name\|size`, `dir=asc\|desc`, `limit`, `cursor`). At least `q` or one filter is required. Date-only `after`/`before` (`YYYY-MM-DD`) are interpreted in UTC (`before` inclusive of the whole day); RFC 3339 timestamps are inclusive in UTC. Validation errors return `400` (`invalid_search`, `invalid_kind`, `invalid_ext`, `invalid_size`, `invalid_date`, `invalid_sort`, `invalid_dir`). |
 | GET `/recent` | Lists recently modified nodes and their parent paths. |
 | GET `/trash` | Lists trashed roots, original paths and scheduled purge times. |
 | POST `/trash/restore` | Restores `ids` to their original parent and returns `{nodes}`. |

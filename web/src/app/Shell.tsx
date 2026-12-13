@@ -209,13 +209,29 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
 
 // ---- Top bar -------------------------------------------------------------------------
 
+/** Builds a /search URL for `q`, keeping any active filters from `current`. */
+function searchUrl(q: string, current: URLSearchParams | null): string {
+  const next = new URLSearchParams(current ?? undefined);
+  if (q) next.set("q", q);
+  else next.delete("q");
+  const qs = next.toString();
+  return qs ? `/search?${qs}` : "/search";
+}
+
 function SearchBox({ autoFocus, onDone }: { autoFocus?: boolean; onDone?: () => void }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const onSearch = useMatch("/search");
-  const [value, setValue] = useState(onSearch ? (params.get("q") ?? "") : "");
+  const urlQ = onSearch ? (params.get("q") ?? "") : "";
+  const [value, setValue] = useState(urlQ);
+  const [lastUrlQ, setLastUrlQ] = useState(urlQ);
   const ref = useRef<HTMLInputElement>(null);
+
+  if (urlQ !== lastUrlQ) {
+    setLastUrlQ(urlQ);
+    setValue(urlQ);
+  }
 
   useEffect(() => {
     if (!onSearch) setValue("");
@@ -237,8 +253,10 @@ function SearchBox({ autoFocus, onDone }: { autoFocus?: boolean; onDone?: () => 
   // Live results once the user pauses typing.
   useEffect(() => {
     const q = value.trim();
-    if (!q || (onSearch && q === params.get("q"))) return;
-    const id = setTimeout(() => navigate(`/search?q=${encodeURIComponent(q)}`, { replace: !!onSearch }), 350);
+    const currentQ = (params.get("q") ?? "").trim();
+    if (!onSearch && !q) return;
+    if (onSearch && q === currentQ) return;
+    const id = setTimeout(() => navigate(searchUrl(q, onSearch ? params : null), { replace: !!onSearch }), 350);
     return () => clearTimeout(id);
   }, [value, navigate, onSearch, params]);
 
@@ -249,7 +267,7 @@ function SearchBox({ autoFocus, onDone }: { autoFocus?: boolean; onDone?: () => 
       onSubmit={(e) => {
         e.preventDefault();
         const q = value.trim();
-        if (q) navigate(`/search?q=${encodeURIComponent(q)}`);
+        if (q) navigate(searchUrl(q, onSearch ? params : null));
         onDone?.();
       }}
     >

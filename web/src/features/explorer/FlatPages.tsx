@@ -17,6 +17,8 @@ import { downloadNodes } from "./actions";
 import { useBrowserController } from "./controller";
 import { DetailsBody, type DetailsTarget } from "./DetailsPanel";
 import { ListSkeleton, NodeBrowser } from "./NodeBrowser";
+import { SearchFilterBar } from "./SearchFilterBar";
+import { clearFilterParams, hasActiveFilters, parseSearchParams, patchSearchParams, toApiSearchParams } from "./searchFilters";
 
 function FlatList({
   title,
@@ -24,12 +26,15 @@ function FlatList({
   fetchPage,
   empty,
   enabled = true,
+  toolbar,
 }: {
   title: ReactNode;
   queryKey: unknown[];
   fetchPage: (cursor: string | null, signal: AbortSignal) => Promise<Page<LocatedNode>>;
   empty: ReactNode;
   enabled?: boolean;
+  /** Rendered between the header and the list (e.g. search filters). */
+  toolbar?: ReactNode;
 }) {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
@@ -137,6 +142,7 @@ function FlatList({
           <PanelRight className="size-[18px]" />
         </IconButton>
       </div>
+      {toolbar}
       <div className="flex min-h-0 flex-1">
         <section className="flex min-w-0 flex-1 flex-col">{content}</section>
         {details && !mobile && (
@@ -158,23 +164,31 @@ function FlatList({
 
 export function SearchPage() {
   const { t } = useTranslation();
-  const [params] = useSearchParams();
-  const q = (params.get("q") ?? "").trim();
+  const [urlParams, setUrlParams] = useSearchParams();
+  const search = useMemo(() => parseSearchParams(urlParams), [urlParams]);
+  const q = search.q ?? "";
+  const filtered = hasActiveFilters(search);
+  const active = q.length > 0 || filtered;
   useEffect(() => {
     document.title = `${q || t("search.label")} · TelegramDrive`;
   }, [q, t]);
+  const change = useCallback(
+    (patch: Parameters<typeof patchSearchParams>[1]) => setUrlParams((p) => patchSearchParams(p, patch), { replace: true }),
+    [setUrlParams],
+  );
+  const clear = useCallback(() => setUrlParams((p) => clearFilterParams(p), { replace: true }), [setUrlParams]);
   return (
     <FlatList
-      key={q}
       title={q ? t("search.resultsFor", { q }) : t("search.label")}
-      queryKey={["search", q]}
-      fetchPage={(cursor, signal) => nodes.search(q, cursor, signal)}
-      enabled={q.length > 0}
+      queryKey={["search", search]}
+      fetchPage={(cursor, signal) => nodes.search(toApiSearchParams(search), cursor, signal)}
+      enabled={active}
+      toolbar={<SearchFilterBar value={search} onChange={change} onClear={clear} />}
       empty={
         <EmptyState
           icon={<SearchX className="size-10" strokeWidth={1.4} />}
-          title={q ? t("search.noneTitle") : t("search.promptTitle")}
-          body={q ? t("search.noneBody") : t("search.promptBody")}
+          title={active ? t("search.noneTitle") : t("search.promptTitle")}
+          body={active ? t("search.noneBody") : t("search.promptBody")}
         />
       }
     />

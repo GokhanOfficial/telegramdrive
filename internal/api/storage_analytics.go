@@ -205,9 +205,6 @@ func (s *server) storageSummary(w http.ResponseWriter, r *http.Request, auth use
 	respond(w, http.StatusOK, result)
 }
 
-const liveStorageFiles = ` FROM nodes n WHERE n.user_id = ? AND n.kind = 'file' AND n.trashed_at IS NULL`
-const storageFileOrder = " ORDER BY n.size DESC, n.id DESC"
-
 func (s *server) storageFiles(w http.ResponseWriter, r *http.Request, auth user, _ string) {
 	params := r.URL.Query()
 	category := params.Get("category")
@@ -231,51 +228,16 @@ func (s *server) storageFiles(w http.ResponseWriter, r *http.Request, auth user,
 			return
 		}
 	}
-	ctx := r.Context()
 	owner, _ := strconv.ParseInt(auth.ID, 10, 64)
-	base := liveStorageFiles
-	args := []any{owner}
-	var total int
-	if category == "" {
-		err = s.db.QueryRowContext(ctx, s.db.Rebind("SELECT COUNT(*)"+base), owner).Scan(&total)
-		base += storageFileOrder + " LIMIT ? OFFSET ?"
-		args = append(args, limit, offset)
-	} else {
-		var ids []any
-		ids, total, err = s.storageCategoryPage(ctx, owner, category, offset, limit)
-		if err != nil {
-			failed(w, r, err)
-			return
-		}
-		if len(ids) == 0 {
-			respond(w, http.StatusOK, map[string]any{"items": []browseItem{}, "total": total, "next_cursor": nil})
-			return
-		}
-		base += " AND n.id IN (?" + strings.Repeat(", ?", len(ids)-1) + ")" + storageFileOrder
-		args = append(args, ids...)
-	}
-	if err != nil {
-		failed(w, r, err)
-		return
-	}
-	items, err := s.storageLocatedFiles(ctx, owner, base, args, limit)
-	if err != nil {
-		failed(w, r, err)
-		return
-	}
-	var next *string
-	if total-offset > limit {
-		value := strconv.Itoa(offset + limit)
-		next = &value
-	}
-	respond(w, http.StatusOK, map[string]any{"items": items, "total": total, "next_cursor": next})
+	search := searchQuery{where: " AND n.kind = 'file'", order: "n.size DESC, n.id DESC", category: category}
+	s.serveSearchPage(w, r, owner, search, offset, limit)
 }
 
-func (s *server) storageCategoryPage(ctx context.Context, owner int64, category string, offset, limit int) ([]any, int, error) {
+func (s *server) storageCategoryPage(ctx context.Context, orderedQuery string, args []any, category string, offset, limit int) ([]any, int, error) {
 	// Classify a narrow result so only the selected page needs file-part
 	// counts and the other LocatedNode fields.
 	rows, err := s.db.QueryContext(ctx, s.db.Rebind("SELECT n.id, n.name, COALESCE(n.mime, '')"+
-		liveStorageFiles+storageFileOrder), owner)
+		orderedQuery), args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -296,32 +258,4 @@ func (s *server) storageCategoryPage(ctx context.Context, owner int64, category 
 		}
 	}
 	return ids, total, rows.Err()
-}
-
-func (s *server) storageLocatedFiles(ctx context.Context, owner int64, base string, args []any, limit int) ([]browseItem, error) {
-	rows, err := s.db.QueryContext(ctx, s.db.Rebind("SELECT "+nodeFields+base), args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := make([]browseItem, 0, limit)
-	for rows.Next() {
-		n, err := scanNode(rows)
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, browseItem{node: n})
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	for i := range items {
-		if err := s.locateBrowseItem(ctx, owner, &items[i]); err != nil {
-			return nil, err
-		}
-	}
-	return items, nil
 }

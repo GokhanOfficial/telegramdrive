@@ -60,7 +60,9 @@ describe("locales", () => {
     const codes = new Set<string>();
     const dir = join(__dirname, "../../../internal/api");
     for (const name of readdirSync(dir).filter((n) => n.endsWith(".go") && !n.endsWith("_test.go"))) {
-      for (const m of readFileSync(join(dir, name), "utf8").matchAll(/problem\(w, http\.Status\w+, "([a-z_]+)"/g)) codes.add(m[1]!);
+      const src = readFileSync(join(dir, name), "utf8");
+      for (const m of src.matchAll(/problem\(w, http\.Status\w+, "([a-z_]+)"/g)) codes.add(m[1]!);
+      for (const m of src.matchAll(/return result, "(invalid_[a-z_]+)"/g)) codes.add(m[1]!);
     }
     expect(codes.size).toBeGreaterThan(20);
     expect([...codes].filter((c) => !EN.has(`errors.${c}`))).toEqual([]);

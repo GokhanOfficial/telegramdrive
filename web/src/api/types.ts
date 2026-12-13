@@ -125,6 +125,24 @@ export interface NodeWithPath extends DriveNode {
   path: PathEntry[];
 }
 
+export type SearchKind = "photo" | "video" | "audio" | "document" | "archive";
+export type SearchSortKey = "modified_at" | "name" | "size";
+
+/** Query parameters accepted by `GET /api/search`. */
+export interface SearchParams {
+  q?: string;
+  kind?: SearchKind;
+  /** Extension without the leading dot. */
+  ext?: string;
+  min_size?: number;
+  max_size?: number;
+  /** `YYYY-MM-DD` or RFC 3339. */
+  after?: string;
+  before?: string;
+  sort?: SearchSortKey;
+  dir?: SortOrder;
+}
+
 /** Search and recent results. */
 export interface LocatedNode extends DriveNode {
   /** Slash-separated path of the parent folder, "/" for the root. */

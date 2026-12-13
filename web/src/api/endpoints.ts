@@ -29,6 +29,7 @@ import type {
   PhoneStep,
   QRView,
   Role,
+  SearchParams,
   SetupStatus,
   Setting,
   SettingValue,
@@ -97,8 +98,8 @@ export const nodes = {
   copy: (ids: Id[], target_id: Id) => post<{ nodes: DriveNode[] }>("/nodes/copy", { ids, target_id }),
   trash: (ids: Id[]) => post<void>("/nodes/trash", { ids }),
   telegram: (id: Id, signal?: AbortSignal) => get<TelegramInfo>(`/nodes/${id}/telegram`, undefined, signal),
-  search: (q: string, cursor?: string | null, signal?: AbortSignal) =>
-    get<Page<LocatedNode>>("/search", { q, cursor, limit: 200 }, signal),
+  search: (params: SearchParams, cursor?: string | null, signal?: AbortSignal) =>
+    get<Page<LocatedNode>>("/search", { ...params, cursor, limit: 200 }, signal),
   recent: (cursor?: string | null, signal?: AbortSignal) =>
     get<Page<LocatedNode>>("/recent", { cursor, limit: 100 }, signal),
 };

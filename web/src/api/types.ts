@@ -326,12 +326,32 @@ export interface TelegramInfo {
 
 // ---- uploads ---------------------------------------------------------------
 
+/** Resolution for a name that already exists in the target folder. */
+export type ConflictPolicy = "fail" | "replace" | "keep_both" | "skip";
+/** Uploads cannot skip server-side: the client simply omits the file. */
+export type UploadConflictPolicy = "fail" | "replace" | "keep_both";
+
+export interface ConflictMatch {
+  name: string;
+  id: Id;
+  kind: NodeKind;
+  size: number;
+  modified_at: string;
+}
+
+export interface MoveCopyResult {
+  nodes: DriveNode[];
+  skipped?: Id[];
+}
+
 export interface CreateUploadRequest {
   parent_id: Id;
   name: string;
   size: number;
   /** Unix seconds. */
   mtime: number;
+  /** What to do when `name` already exists in the folder (server default: fail). */
+  conflict?: UploadConflictPolicy;
   /** Hex BLAKE3 digests of consecutive 8 MiB segments. */
   segment_hashes?: string[];
 }

@@ -43,7 +43,7 @@ import { formatBytes } from "@/lib/format";
 import { setTheme, useTheme, type ThemePref } from "@/lib/theme";
 import { isActive } from "@/upload/manager";
 import { entriesFromInput } from "@/upload/collect";
-import { UploadProvider, useUploadManager, useUploads } from "@/upload/UploadProvider";
+import { UploadProvider, useEnqueueUploads, useUploads } from "@/upload/UploadProvider";
 import { commands, currentFolder, dockVisible } from "./commands";
 import { FolderTree } from "./FolderTree";
 import { meKey, setKeyLocked, useClientConfig, useKeyLocked, useMe, useUser } from "./session";
@@ -534,7 +534,7 @@ function SetupBanner() {
 
 /** Hidden pickers driven by the "New" menu. */
 function UploadPickers() {
-  const manager = useUploadManager();
+  const enqueue = useEnqueueUploads();
   const files = useRef<HTMLInputElement>(null);
   const dir = useRef<HTMLInputElement>(null);
   useEffect(
@@ -547,7 +547,7 @@ function UploadPickers() {
   );
   const onPick = (input: HTMLInputElement | null) => {
     if (!input?.files?.length) return;
-    manager.add(entriesFromInput(input.files, currentFolder.get()));
+    void enqueue(entriesFromInput(input.files, currentFolder.get()));
     input.value = "";
   };
   return (

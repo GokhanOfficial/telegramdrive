@@ -197,9 +197,9 @@ func (s *server) beginCopy(ctx context.Context, tx *sql.Tx, source int64, u *upl
 	u.Size, u.Header, u.MIME, u.Encrypted = meta.size, meta.header, meta.mime, meta.encrypted
 	u.ContentHash, u.CopySource, u.S3ETag = meta.hash, &source, meta.etag
 	err = tx.QueryRowContext(ctx, s.db.Rebind(`INSERT INTO upload_sessions
-		(uid,user_id,parent_id,name,size,mime,content_hash,encrypted,enc_header,mtime,state,created_at,updated_at,expires_at,copy_source_id,replace_node_id,s3_etag)
-		VALUES (?,?,?,?,?,?,?,?,?,?,'uploading',?,?,?,?,?,NULLIF(?, '')) RETURNING id`),
-		u.UID, u.Owner, u.Parent, u.Name, u.Size, u.MIME, u.ContentHash, u.Encrypted, u.Header, u.MTime, now, now, u.Expires, source, u.Replace, u.S3ETag).Scan(&u.ID)
+		(uid,user_id,parent_id,name,size,mime,content_hash,encrypted,enc_header,mtime,state,created_at,updated_at,expires_at,copy_source_id,replace_node_id,purge_replaced,s3_etag)
+		VALUES (?,?,?,?,?,?,?,?,?,?,'uploading',?,?,?,?,?,?,NULLIF(?, '')) RETURNING id`),
+		u.UID, u.Owner, u.Parent, u.Name, u.Size, u.MIME, u.ContentHash, u.Encrypted, u.Header, u.MTime, now, now, u.Expires, source, u.Replace, u.purgeReplaced, u.S3ETag).Scan(&u.ID)
 	if err != nil {
 		return false, err
 	}
@@ -553,10 +553,15 @@ func (s *server) copyInRequest(w http.ResponseWriter, r *http.Request, u upload)
 
 func (s *server) copyNodes(w http.ResponseWriter, r *http.Request, auth user, _ string) {
 	var body struct {
-		IDs    []string `json:"ids"`
-		Target string   `json:"target_id"`
+		IDs      []string `json:"ids"`
+		Target   string   `json:"target_id"`
+		Conflict string   `json:"conflict"`
 	}
 	if !decode(w, r, &body) {
+		return
+	}
+	if !validConflict(body.Conflict, true) {
+		problem(w, http.StatusBadRequest, "invalid_request", "Invalid conflict policy")
 		return
 	}
 	dest, err := strconv.ParseInt(body.Target, 10, 64)
@@ -582,7 +587,7 @@ func (s *server) copyNodes(w http.ResponseWriter, r *http.Request, auth user, _ 
 		if err := s.lockTree(ctx, tx, owner); err != nil {
 			return err
 		}
-		return s.prepareCopies(ctx, tx, owner, dest, ids, copyOptions{}, &result)
+		return s.prepareCopies(ctx, tx, owner, dest, ids, copyOptions{conflict: body.Conflict}, &result)
 	})
 	if errors.Is(err, errCopyUnavailable) {
 		problem(w, http.StatusConflict, "copy_unavailable", "No Telegram account can access both storage channels")
@@ -605,13 +610,14 @@ func (s *server) copyNodes(w http.ResponseWriter, r *http.Request, auth user, _ 
 			result.top = append(result.top, *n)
 		}
 	}
-	respond(w, http.StatusOK, map[string]any{"nodes": result.top})
+	respond(w, http.StatusOK, batchResult{Nodes: result.top, Skipped: result.skipped})
 }
 
 type copyOptions struct {
-	name    string
-	replace *int64 // existing file, replaced at commit
-	shallow bool
+	conflict string
+	name     string
+	replace  *int64 // existing file, replaced at commit
+	shallow  bool
 }
 
 type queuedCopy struct {
@@ -620,6 +626,7 @@ type queuedCopy struct {
 }
 
 type preparedCopies struct {
+	skipped []string
 	top     []node
 	pending []queuedCopy
 }
@@ -662,6 +669,17 @@ func (s *server) prepareCopies(ctx context.Context, tx *sql.Tx, owner, dest int6
 		}
 		if options.name != "" {
 			rootNode.Name = options.name
+		}
+		replace := options.replace
+		if options.conflict != "" && options.conflict != "fail" {
+			rootNode.Name, replace, err = s.resolveConflict(ctx, tx, owner, dest, rootNode, options.conflict)
+			if errors.Is(err, errSkipConflict) {
+				result.skipped = append(result.skipped, rootNode.ID)
+				continue
+			}
+			if err != nil {
+				return err
+			}
 		}
 		rows, err := tx.QueryContext(ctx, s.db.Rebind(subtree+`SELECT `+nodeFields+`
 			FROM nodes n JOIN subtree st ON st.id = n.id WHERE n.trashed_at IS NULL ORDER BY LENGTH(st.suffix), st.suffix`),
@@ -714,7 +732,8 @@ func (s *server) prepareCopies(ctx context.Context, tx *sql.Tx, owner, dest int6
 			u := upload{UID: hex.EncodeToString(uid[:]), Owner: owner, Parent: target, Name: entry.Name, Size: entry.Size,
 				MTime: entry.Modified, Expires: now.Add(uploadTTL), State: "uploading"}
 			if entry.id == root {
-				u.Replace = options.replace
+				u.Replace = replace
+				u.purgeReplaced = replace != nil && options.conflict == "replace"
 			}
 			if err := s.reserveUploadName(ctx, tx, u, parent); err != nil {
 				return err

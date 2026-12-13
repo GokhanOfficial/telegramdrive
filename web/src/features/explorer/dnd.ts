@@ -1,6 +1,6 @@
 import { useRef, useState, type DragEvent } from "react";
 import type { DriveNode, Id } from "@/api/types";
-import { useUploadManager } from "@/upload/UploadProvider";
+import { useEnqueueUploads } from "@/upload/UploadProvider";
 import { entriesFromDrop, hasFiles } from "@/upload/collect";
 import { useNodeActions } from "./actions";
 
@@ -43,7 +43,7 @@ export function useFolderDrop(folder: { id: Id; name: string } | null, opts: { f
   const [over, setOver] = useState(false);
   const depth = useRef(0);
   const actions = useNodeActions();
-  const uploads = useUploadManager();
+  const uploads = useEnqueueUploads();
   const acceptFiles = opts.files ?? true;
 
   const accepts = (e: DragEvent) => {
@@ -89,7 +89,7 @@ export function useFolderDrop(folder: { id: Id; name: string } | null, opts: { f
           return;
         }
         const entries = await entriesFromDrop(e.dataTransfer, folder.id);
-        if (entries.length) uploads.add(entries);
+        if (entries.length) await uploads(entries);
       },
     },
   };

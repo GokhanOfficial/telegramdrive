@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import type { Id } from "@/api/types";
+import type { Id, NodeKind } from "@/api/types";
 
 // Small app-wide stores shared by the shell and the explorer.
 
@@ -26,7 +26,7 @@ function store<T>(initial: T) {
 export const currentFolder = store<Id>("0");
 export const useCurrentFolder = () => useSyncExternalStore(currentFolder.subscribe, currentFolder.get);
 
-export type ClipboardState = { mode: "copy" | "cut"; ids: Id[]; names: string[]; from: Id } | null;
+export type ClipboardState = { mode: "copy" | "cut"; ids: Id[]; names: string[]; kinds?: NodeKind[]; from: Id } | null;
 export const clipboard = store<ClipboardState>(null);
 export const useClipboard = () => useSyncExternalStore(clipboard.subscribe, clipboard.get);
 

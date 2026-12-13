@@ -199,8 +199,9 @@ Devices settings.
 | POST `/nodes` | Creates a directory using `parent_id`, `name`, and optional `exist_ok`. |
 | PATCH `/nodes/{id}` | Updates any combination of `name`, `is_starred`, `is_archived`, and `is_hidden`. Returns the updated node. |
 | POST `/nodes/flags` | Sets one or more flags on `ids` atomically and returns `{nodes}` in request order. |
-| POST `/nodes/move` | Moves `ids` to the directory `target_id` and returns `{nodes}`. |
-| POST `/nodes/copy` | Copies `ids` to the directory `target_id` and returns `{nodes}`. Copied folders populate through background jobs. |
+| POST `/nodes/check-conflicts` | Checks `names` in `parent_id` and returns `{conflicts}`. |
+| POST `/nodes/move` | Moves `ids` to `target_id` with optional `conflict` and returns `{nodes, skipped?}`. |
+| POST `/nodes/copy` | Copies `ids` to `target_id` with optional `conflict` and returns `{nodes, skipped?}`. Copied folders populate through background jobs. |
 | POST `/nodes/trash` | Trashes `ids` and their descendants. |
 | GET, HEAD `/nodes/{id}/content` | Serves file content with HTTP Range support and optional `?inline=1` for preview. |
 | PUT `/nodes/{id}/content` | Replaces file content with 0–2 MiB of raw bytes and returns the new node. |
@@ -222,6 +223,35 @@ until it is null. During caption synchronization, file nodes report
 `status:"caption_pending"`. A copy uses a new logical file ID but retains
 the original Telegram document filename, as dictated by Telegram's copy
 operation.
+
+### Name conflicts
+
+Send `POST /api/nodes/check-conflicts` with a session, `X-TGD-CSRF: 1` and
+a JSON body such as `{"parent_id":"0","names":["report.pdf","notes.md"]}`.
+Use a nonnegative decimal ID string (`"0"` for root) and 1–500 valid names.
+Invalid IDs return `400 invalid_id`, invalid lists return `400 invalid_request`,
+and a missing or inactive directory returns `404 not_found`.
+
+A successful check returns HTTP 200 with one entry per matching active child.
+
+```json
+{"conflicts":[{"name":"report.pdf","id":"42","kind":"file","size":1234,"modified_at":"2026-12-01T00:00:00Z"}]}
+```
+
+No matches returns `{"conflicts":[]}`. The check is advisory. Upload, move
+and copy recheck exact names under the tree lock, including reservations
+held by unexpired uploads. The optional JSON field `conflict` applies to
+each top-level item.
+
+| Value | Behavior |
+| --- | --- |
+| Omitted, `""` or `"fail"` | Reject collisions with `409 name_conflict`. Moving an item to its current parent remains a no-op. |
+| `"keep_both"` | Try numbered names through 1000, e.g. `report (1).pdf`, `.env (1)` or `folder (1)`. Excessive paths return `400 path_too_long`. |
+| `"replace"` | Replace a different file with a file. Directories, self-replacement and active reservations return `409 name_conflict`. Publication queues permanent deletion of the old file. A pending upload or copy keeps the old file until publication. |
+| `"skip"` | Move and copy only. Omit conflicting items from `nodes` and return their source IDs in `skipped`, e.g. `{"nodes":[],"skipped":["42"]}`. Empty `skipped` is omitted. |
+
+Unsupported policies return `400 invalid_request` for move and copy or
+`400 invalid_upload` for uploads.
 
 ### Node flags and visibility
 
@@ -405,7 +435,8 @@ download continues without storing that window.
 ## Uploads
 
 1. Create an upload with `POST /uploads` and `parent_id`, `name`, `size`,
-   `mtime`, and optionally `segment_hashes`. Each hash is a hex BLAKE3
+   `mtime`, and optionally `segment_hashes` and [`conflict`](#name-conflicts)
+   (`"fail"`, `"replace"` or `"keep_both"`). Each hash is a hex BLAKE3
    digest for one consecutive 8 MiB plaintext segment. A verified
    deduplication hit or empty file returns `status:"completed"` and
    `node` when available immediately. A deduplicated copy queued for

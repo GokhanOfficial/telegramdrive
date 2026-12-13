@@ -29,6 +29,7 @@ const (
 )
 
 type upload struct {
+	purgeReplaced          bool
 	editModified           *time.Time // editor saves purge the previous version on publication
 	ChunkBytes             *int64
 	CopySource, Replace    *int64
@@ -97,9 +98,9 @@ func (p uploadPart) confirmed(u upload) int64 {
 func (s *server) uploadByID(ctx context.Context, owner, id int64) (upload, error) {
 	u := upload{ID: id, Owner: owner}
 	err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT uid, parent_id, name, size, COALESCE(mime, ''),
-		mtime, expires_at, state, encrypted, enc_header, expected_hashes, copy_source_id, content_hash, chunk_bytes, replace_node_id, COALESCE(s3_etag, '')
+		mtime, expires_at, state, encrypted, enc_header, expected_hashes, copy_source_id, content_hash, chunk_bytes, replace_node_id, purge_replaced, COALESCE(s3_etag, '')
 		FROM upload_sessions WHERE id = ? AND user_id = ?`), id, owner).
-		Scan(&u.UID, &u.Parent, &u.Name, &u.Size, &u.MIME, &u.MTime, &u.Expires, &u.State, &u.Encrypted, &u.Header, &u.Expected, &u.CopySource, &u.ContentHash, &u.ChunkBytes, &u.Replace, &u.S3ETag)
+		Scan(&u.UID, &u.Parent, &u.Name, &u.Size, &u.MIME, &u.MTime, &u.Expires, &u.State, &u.Encrypted, &u.Header, &u.Expected, &u.CopySource, &u.ContentHash, &u.ChunkBytes, &u.Replace, &u.purgeReplaced, &u.S3ETag)
 	return u, err
 }
 
@@ -126,6 +127,7 @@ func (s *server) uploadParts(ctx context.Context, id int64) ([]uploadPart, error
 func (s *server) createUpload(w http.ResponseWriter, r *http.Request, auth user, _ string) {
 	var body struct {
 		Parent   string   `json:"parent_id"`
+		Conflict string   `json:"conflict"`
 		Name     string   `json:"name"`
 		Size     int64    `json:"size"`
 		MTime    int64    `json:"mtime"`
@@ -135,9 +137,9 @@ func (s *server) createUpload(w http.ResponseWriter, r *http.Request, auth user,
 		return
 	}
 	parent, err := strconv.ParseInt(body.Parent, 10, 64)
-	if err != nil || parent < 0 || caption.ValidateName(body.Name) != nil || body.Size < 0 ||
+	if !validConflict(body.Conflict, false) || err != nil || parent < 0 || caption.ValidateName(body.Name) != nil || body.Size < 0 ||
 		body.Size > maxUploadSize || body.MTime < -62135596800 || body.MTime > 253402300799 {
-		problem(w, http.StatusBadRequest, "invalid_upload", "Invalid destination, size or modification time")
+		problem(w, http.StatusBadRequest, "invalid_upload", "Invalid destination, size, modification time or conflict policy")
 		return
 	}
 	if len(body.Segments) > 0 && int64(len(body.Segments)) != (body.Size+contenthash.SegmentSize-1)/contenthash.SegmentSize {
@@ -155,7 +157,7 @@ func (s *server) createUpload(w http.ResponseWriter, r *http.Request, auth user,
 	}
 	owner, _ := strconv.ParseInt(auth.ID, 10, 64)
 	u, parts, completed, err := s.beginUpload(r.Context(), owner, uploadRequest{
-		parent: parent, name: body.Name, size: body.Size, mtime: time.Unix(body.MTime, 0).UTC(), expected: expected,
+		conflict: body.Conflict, parent: parent, name: body.Name, size: body.Size, mtime: time.Unix(body.MTime, 0).UTC(), expected: expected,
 	})
 	if err != nil {
 		uploadProblem(w, r, err)
@@ -178,6 +180,7 @@ func (s *server) createUpload(w http.ResponseWriter, r *http.Request, auth user,
 }
 
 type uploadRequest struct {
+	conflict      string
 	edit          *node
 	parent        int64
 	name          string
@@ -261,6 +264,12 @@ func (s *server) beginUpload(ctx context.Context, owner int64, req uploadRequest
 			} else if !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
+		} else if req.conflict == "replace" || req.conflict == "keep_both" {
+			name, replace, err := s.resolveConflict(ctx, tx, owner, parent, node{Name: u.Name, Kind: "file"}, req.conflict)
+			if err != nil {
+				return err
+			}
+			u.Name, u.Replace, u.purgeReplaced = name, replace, replace != nil
 		}
 		if parent != 0 {
 			u.Parent = &parent
@@ -333,9 +342,9 @@ func (s *server) beginUpload(ctx context.Context, owner int64, req uploadRequest
 			return err
 		}
 		if err := tx.QueryRowContext(ctx, s.db.Rebind(`INSERT INTO upload_sessions
-			(uid, user_id, parent_id, name, size, mime, encrypted, enc_header, mtime, state, created_at, updated_at, expires_at, expected_hashes, chunk_bytes, replace_node_id, lease_owner, s3_etag)
-			VALUES (?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, '')) RETURNING id`),
-			u.UID, owner, u.Parent, u.Name, u.Size, u.MIME, u.Encrypted, u.Header, u.MTime, u.State, now, now, u.Expires, u.Expected, u.ChunkBytes, u.Replace, req.streamOwner, u.S3ETag).Scan(&u.ID); err != nil {
+			(uid, user_id, parent_id, name, size, mime, encrypted, enc_header, mtime, state, created_at, updated_at, expires_at, expected_hashes, chunk_bytes, replace_node_id, purge_replaced, lease_owner, s3_etag)
+			VALUES (?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, '')) RETURNING id`),
+			u.UID, owner, u.Parent, u.Name, u.Size, u.MIME, u.Encrypted, u.Header, u.MTime, u.State, now, now, u.Expires, u.Expected, u.ChunkBytes, u.Replace, u.purgeReplaced, req.streamOwner, u.S3ETag).Scan(&u.ID); err != nil {
 			return err
 		}
 		for _, part := range parts {
@@ -430,16 +439,8 @@ func (s *server) insertUploadedNode(ctx context.Context, tx *sql.Tx, u upload, h
 		if u.editModified != nil && !previous.Modified.Equal(*u.editModified) {
 			return node{}, errPrecondition
 		}
-		if err := s.trashTree(ctx, tx, u.Owner, *u.Replace, now); err != nil {
+		if err := s.retireReplacement(ctx, tx, u.Owner, *u.Replace, now, u.purgeReplaced || u.editModified != nil); err != nil {
 			return node{}, err
-		}
-		if u.editModified != nil {
-			if _, err := tx.ExecContext(ctx, s.db.Rebind("UPDATE nodes SET purging = TRUE WHERE user_id = ? AND id = ?"), u.Owner, *u.Replace); err != nil {
-				return node{}, err
-			}
-			if _, err := s.jobs.EnqueueTx(ctx, tx, trashPurgeJob, nil, jobs.Dedupe(trashPurgeJob)); err != nil {
-				return node{}, err
-			}
 		}
 	}
 	var id int64

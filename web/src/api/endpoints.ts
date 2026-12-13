@@ -13,7 +13,10 @@ import type {
   TelegramProxyConfig,
   TelegramProxyUpdate,
   ChannelCheckSummary,
+  ConflictMatch,
+  ConflictPolicy,
   CreateUploadRequest,
+  MoveCopyResult,
   CreateUploadResponse,
   DriveCredential,
   DriveNode,
@@ -98,8 +101,12 @@ export const nodes = {
     get<Page<DriveNode>>(`/nodes/${id}/children`, { ...q }, signal),
   mkdir: (body: { parent_id: Id; name: string; exist_ok?: boolean }) => post<DriveNode>("/nodes", body),
   rename: (id: Id, name: string) => patch<DriveNode>(`/nodes/${id}`, { name }),
-  move: (ids: Id[], target_id: Id) => post<{ nodes: DriveNode[] }>("/nodes/move", { ids, target_id }),
-  copy: (ids: Id[], target_id: Id) => post<{ nodes: DriveNode[] }>("/nodes/copy", { ids, target_id }),
+  move: (ids: Id[], target_id: Id, conflict?: ConflictPolicy) =>
+    post<MoveCopyResult>("/nodes/move", { ids, target_id, ...(conflict ? { conflict } : {}) }),
+  copy: (ids: Id[], target_id: Id, conflict?: ConflictPolicy) =>
+    post<MoveCopyResult>("/nodes/copy", { ids, target_id, ...(conflict ? { conflict } : {}) }),
+  checkConflicts: (parent_id: Id, names: string[]) =>
+    post<{ conflicts: ConflictMatch[] }>("/nodes/check-conflicts", { parent_id, names }),
   trash: (ids: Id[]) => post<void>("/nodes/trash", { ids }),
   setFlags: (ids: Id[], flags: NodeFlagsPatch) => post<{ nodes: DriveNode[] }>("/nodes/flags", { ids, ...flags }),
   /**

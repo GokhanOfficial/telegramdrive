@@ -4,8 +4,9 @@ import { useTranslation } from "react-i18next";
 import { isApiError } from "@/api/client";
 import { downloads, nodes, trash, uploads } from "@/api/endpoints";
 import { errorMessage } from "@/api/errors";
-import type { DriveNode, Id, NodeFlagsPatch } from "@/api/types";
+import type { ConflictPolicy, DriveNode, Id, NodeFlagsPatch } from "@/api/types";
 import { toast } from "@/components/ui/toast";
+import { resolveConflicts } from "./conflictPrompt";
 
 /** Query keys touched by tree mutations; listing caches are cheap to refetch. */
 const TREE_KEYS = [["starred"], ["archived"], ["hidden"], ["children"], ["tree"], ["node"], ["search"], ["recent"], ["trash"], ["me"], ["storage"]] as const;
@@ -55,32 +56,71 @@ export function useNodeActions() {
     [fail, invalidate, t],
   );
 
+  /**
+   * Runs move/copy for `items` into `target` after resolving name conflicts.
+   * Returns null when the user cancels, else the number of items processed and
+   * skipped. Each distinct policy becomes one request; non-conflicting items
+   * ride along with the first one.
+   */
+  const transfer = useCallback(
+    async (kind: "move" | "copy", items: Pick<DriveNode, "id" | "name" | "kind">[], target: Id) => {
+      const decisions = await resolveConflicts(
+        target,
+        items.map((i) => ({ name: i.name, kind: i.kind })),
+      );
+      if (decisions === null) return null;
+      const send = items.filter((i) => decisions.get(i.name) !== "skip");
+      const groups = new Map<ConflictPolicy | undefined, Id[]>();
+      const policies = new Set<ConflictPolicy>();
+      for (const i of send) {
+        const d = decisions.get(i.name);
+        if (d === "replace" || d === "keep_both") policies.add(d);
+      }
+      const free = policies.size ? [...policies][0] : undefined;
+      for (const i of send) {
+        const p = decisions.get(i.name) ?? free;
+        groups.set(p, [...(groups.get(p) ?? []), i.id]);
+      }
+      let skipped = items.length - send.length;
+      const done: Id[] = [];
+      for (const [policy, ids] of groups) {
+        const res = await (kind === "move" ? nodes.move(ids, target, policy) : nodes.copy(ids, target, policy));
+        const server = new Set(res.skipped ?? []);
+        skipped += server.size;
+        done.push(...ids.filter((id) => !server.has(id)));
+      }
+      return { done, skipped, replaced: policies.has("replace") };
+    },
+    [],
+  );
+
+  const skippedNote = useCallback((n: number) => (n > 0 ? ` · ${t("conflict.skippedSuffix", { count: n })}` : ""), [t]);
+
   const move = useCallback(
-    async (items: Pick<DriveNode, "id" | "name" | "parent_id">[], target: Id, targetName: string, undo = true) => {
+    async (items: Pick<DriveNode, "id" | "name" | "kind" | "parent_id">[], target: Id, targetName: string, undo = true) => {
       const moving = items.filter((i) => i.id !== target && i.parent_id !== target);
       if (moving.length === 0) return false;
       try {
-        await nodes.move(
-          moving.map((i) => i.id),
-          target,
-        );
-        const from = moving[0]!.parent_id ?? "0";
-        const sameSource = moving.every((i) => (i.parent_id ?? "0") === from);
+        const r = await transfer("move", moving, target);
+        if (!r) return false;
+        if (r.done.length === 0) {
+          toast.info(t("toast.allSkipped"));
+          return true;
+        }
+        const movedItems = moving.filter((i) => r.done.includes(i.id));
+        const from = movedItems[0]!.parent_id ?? "0";
+        const sameSource = movedItems.every((i) => (i.parent_id ?? "0") === from);
         toast.success(
-          moving.length === 1
-            ? t("toast.movedOne", { name: moving[0]!.name, target: targetName })
-            : t("toast.moved", { count: moving.length, target: targetName }),
-          undo && sameSource
+          (movedItems.length === 1
+            ? t("toast.movedOne", { name: movedItems[0]!.name, target: targetName })
+            : t("toast.moved", { count: movedItems.length, target: targetName })) + skippedNote(r.skipped),
+          // A replaced item cannot be brought back by moving, so no undo then.
+          undo && sameSource && !r.replaced
             ? {
                 action: {
                   label: t("common.undo"),
                   onClick: () => {
-                    void nodes
-                      .move(
-                        moving.map((i) => i.id),
-                        from,
-                      )
-                      .then(invalidate, fail);
+                    void nodes.move(r.done, from).then(invalidate, fail);
                   },
                 },
               }
@@ -94,20 +134,39 @@ export function useNodeActions() {
         invalidate();
       }
     },
-    [fail, invalidate, t],
+    [fail, invalidate, t, transfer, skippedNote],
   );
 
   const copy = useCallback(
-    async (items: Pick<DriveNode, "id" | "name">[], target: Id, targetName: string) => {
+    async (items: Pick<DriveNode, "id" | "name" | "kind" | "parent_id">[], target: Id, targetName: string) => {
       try {
-        await nodes.copy(
-          items.map((i) => i.id),
-          target,
-        );
+        // Pasting into the folder an item already lives in is a duplicate, not a conflict.
+        const external = items.filter((i) => i.parent_id !== target);
+        const inPlace = items.filter((i) => i.parent_id === target);
+        let skipped = 0;
+        let count = 0;
+        if (inPlace.length) {
+          await nodes.copy(
+            inPlace.map((i) => i.id),
+            target,
+            "keep_both",
+          );
+          count += inPlace.length;
+        }
+        if (external.length) {
+          const r = await transfer("copy", external, target);
+          if (!r) return false;
+          skipped = r.skipped;
+          count += r.done.length;
+        }
+        if (count === 0) {
+          toast.info(t("toast.allSkipped"));
+          return true;
+        }
         toast.success(
-          items.length === 1
+          (count === 1 && items.length === 1
             ? t("toast.copiedOne", { name: items[0]!.name, target: targetName })
-            : t("toast.copied", { count: items.length, target: targetName }),
+            : t("toast.copied", { count, target: targetName })) + skippedNote(skipped),
         );
         return true;
       } catch (e) {
@@ -122,7 +181,7 @@ export function useNodeActions() {
         invalidate();
       }
     },
-    [fail, invalidate, t],
+    [fail, invalidate, t, transfer, skippedNote],
   );
 
   const moveToTrash = useCallback(

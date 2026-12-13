@@ -151,6 +151,7 @@ func newAPI(database *db.DB, cfg *config.Config, logger *slog.Logger, runQR qrRu
 	mux.HandleFunc("POST /api/nodes", s.authenticated(s.mkdir))
 	mux.HandleFunc("PATCH /api/nodes/{id}", s.authenticated(s.patchNode))
 	mux.HandleFunc("POST /api/nodes/flags", s.authenticated(s.setNodeFlags))
+	mux.HandleFunc("POST /api/nodes/check-conflicts", s.authenticated(s.checkConflicts))
 	mux.HandleFunc("POST /api/nodes/move", s.authenticated(s.move))
 	mux.HandleFunc("POST /api/nodes/copy", s.authenticated(s.copyNodes))
 	mux.HandleFunc("POST /api/nodes/trash", s.authenticated(s.trashNodes))

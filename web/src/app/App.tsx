@@ -5,6 +5,7 @@ import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-route
 import { ApiError, onApiError } from "@/api/client";
 import { setup } from "@/api/endpoints";
 import { Spinner, TooltipProvider } from "@/components/ui/controls";
+import { ConflictHost } from "@/features/explorer/ConflictHost";
 import { Toaster } from "@/components/ui/toast";
 import { applyLocale, isLocale } from "@/i18n";
 import { LoginPage } from "@/features/auth/LoginPage";
@@ -149,6 +150,7 @@ export function App() {
           </Routes>
         </BrowserRouter>
         <Toaster />
+        <ConflictHost />
       </TooltipProvider>
     </QueryClientProvider>
   );

@@ -6,6 +6,7 @@ import type {
   CreateUploadResponse,
   DriveNode,
   Id,
+  UploadConflictPolicy,
   UploadStatus,
 } from "@/api/types";
 
@@ -118,6 +119,8 @@ export interface AddEntry {
   parentId: Id;
   /** Folder names below parentId to create first (folder upload), outermost first. */
   dirs?: string[];
+  /** Policy for an existing file of the same name; unset lets the server decide. */
+  conflict?: UploadConflictPolicy;
 }
 
 export interface ManagerOptions {
@@ -183,6 +186,7 @@ interface Item {
   mtime: number;
   parentId: Id;
   dirs: string[];
+  conflict: UploadConflictPolicy | undefined;
   relDir: string;
   state: UploadState;
   uploadId: Id | null;
@@ -279,7 +283,7 @@ export class UploadManager {
       // Dropping the file of an interrupted upload again resumes that upload.
       const waiting = this.findWaiting(e.file, mtime, e.parentId, dirs.join("/"));
       if (waiting) this.attach(waiting, e.file);
-      else this.newItem(e.file.name, e.file.size, mtime, e.parentId, dirs, e.file);
+      else this.newItem(e.file.name, e.file.size, mtime, e.parentId, dirs, e.file, undefined, e.conflict);
     }
     this.changed();
     this.pump();
@@ -497,6 +501,7 @@ export class UploadManager {
       size: it.size,
       mtime: it.mtime,
       segment_hashes: it.segments ?? undefined,
+      ...(it.conflict ? { conflict: it.conflict } : {}),
     });
     if (signal.aborted) {
       if (res.status !== "completed") void this.o.transport.cancel(res.upload_id).catch(() => undefined);
@@ -725,6 +730,7 @@ export class UploadManager {
     dirs: string[],
     file: FileLike | null,
     key = newKey(),
+    conflict?: UploadConflictPolicy,
   ): Item {
     const it: Item = {
       key,
@@ -734,6 +740,7 @@ export class UploadManager {
       mtime,
       parentId,
       dirs,
+      conflict,
       relDir: dirs.join("/"),
       state: "queued",
       uploadId: null,

@@ -247,6 +247,19 @@ describe("UploadManager", () => {
     ]);
   });
 
+  it("sends the chosen conflict policy with create and omits it otherwise", async () => {
+    const server = new FakeServer(10, 4);
+    const { m } = setup(server);
+    m.add([
+      { file: makeFile(5, "a.bin"), parentId: "0", conflict: "replace" },
+      { file: makeFile(5, "b.bin"), parentId: "0" },
+    ]);
+    await settle(m);
+    const byName = new Map([...server.sessions.values()].map((x) => [x.req.name, x.req]));
+    expect(byName.get("a.bin")?.conflict).toBe("replace");
+    expect(byName.get("b.bin")).not.toHaveProperty("conflict");
+  });
+
   it("only hashes files at or above the dedup threshold", async () => {
     const server = new FakeServer(4096, 4096);
     const { m, hashed } = setup(server, { dedupMinBytes: 1000 });

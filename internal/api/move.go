@@ -34,6 +34,10 @@ func (s *server) lockTree(ctx context.Context, tx *sql.Tx, owner int64) error {
 }
 
 func (s *server) relocate(ctx context.Context, tx *sql.Tx, owner, id, target int64, name string) (node, error) {
+	return s.relocateWithConflict(ctx, tx, owner, id, target, name, "")
+}
+
+func (s *server) relocateWithConflict(ctx context.Context, tx *sql.Tx, owner, id, target int64, name, policy string) (node, error) {
 	n, err := s.activeNode(ctx, tx, owner, id)
 	if err != nil {
 		return node{}, err
@@ -48,7 +52,7 @@ func (s *server) relocate(ctx context.Context, tx *sql.Tx, owner, id, target int
 	if name == "" {
 		name = n.Name
 	}
-	if target == parent && name == n.Name {
+	if target == parent && name == n.Name && (policy == "" || policy == "fail" || policy == "skip") {
 		return n, nil
 	}
 	path, prefix, err := s.ancestors(ctx, tx, owner, target)
@@ -59,6 +63,11 @@ func (s *server) relocate(ctx context.Context, tx *sql.Tx, owner, id, target int
 		if entry.ID == n.ID {
 			return node{}, errCycle
 		}
+	}
+	n.Name = name
+	name, replace, err := s.resolveConflict(ctx, tx, owner, target, n, policy)
+	if err != nil {
+		return node{}, err
 	}
 	rows, err := tx.QueryContext(ctx, s.db.Rebind(subtree+`SELECT suffix FROM subtree
 		UNION ALL SELECT st.suffix || '/' || u.name FROM subtree st
@@ -89,18 +98,10 @@ func (s *server) relocate(ctx context.Context, tx *sql.Tx, owner, id, target int
 	if target != 0 {
 		dest = &target
 	}
-	var conflict bool
-	if err := tx.QueryRowContext(ctx, s.db.Rebind(`SELECT EXISTS (SELECT 1 FROM nodes
-		WHERE id <> ? AND user_id = ? AND COALESCE(parent_id, 0) = ? AND name = ? AND trashed_at IS NULL)`),
-		id, owner, target, name).Scan(&conflict); err != nil {
-		return node{}, err
-	}
-	reserved, err := s.pendingName(ctx, tx, owner, target, name)
-	if err != nil {
-		return node{}, err
-	}
-	if conflict || reserved {
-		return node{}, errNameConflict
+	if replace != nil {
+		if err := s.retireReplacement(ctx, tx, owner, *replace, time.Now().UTC(), true); err != nil {
+			return node{}, err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, s.db.Rebind("UPDATE nodes SET parent_id = ?, name = ?, name_fold = ? WHERE id = ?"),
 		dest, name, textfold.FoldName(name), id); err != nil {
@@ -131,10 +132,15 @@ func relocationError(w http.ResponseWriter, r *http.Request, err error) {
 
 func (s *server) move(w http.ResponseWriter, r *http.Request, u user, _ string) {
 	var body struct {
-		IDs    []string `json:"ids"`
-		Target string   `json:"target_id"`
+		IDs      []string `json:"ids"`
+		Target   string   `json:"target_id"`
+		Conflict string   `json:"conflict"`
 	}
 	if !decode(w, r, &body) {
+		return
+	}
+	if !validConflict(body.Conflict, true) {
+		problem(w, http.StatusBadRequest, "invalid_request", "Invalid conflict policy")
 		return
 	}
 	target, err := strconv.ParseInt(body.Target, 10, 64)
@@ -155,17 +161,21 @@ func (s *server) move(w http.ResponseWriter, r *http.Request, u user, _ string) 
 	}
 	owner, _ := strconv.ParseInt(u.ID, 10, 64)
 	ctx := r.Context()
-	items := make([]node, 0, len(ids))
+	result := batchResult{Nodes: make([]node, 0, len(ids))}
 	err = s.db.InTx(ctx, func(tx *sql.Tx) error {
 		if err := s.lockTree(ctx, tx, owner); err != nil {
 			return err
 		}
 		for _, id := range ids {
-			n, err := s.relocate(ctx, tx, owner, id, target, "")
+			n, err := s.relocateWithConflict(ctx, tx, owner, id, target, "", body.Conflict)
+			if errors.Is(err, errSkipConflict) {
+				result.Skipped = append(result.Skipped, strconv.FormatInt(id, 10))
+				continue
+			}
 			if err != nil {
 				return err
 			}
-			items = append(items, n)
+			result.Nodes = append(result.Nodes, n)
 		}
 		return nil
 	})
@@ -173,5 +183,5 @@ func (s *server) move(w http.ResponseWriter, r *http.Request, u user, _ string) 
 		relocationError(w, r, err)
 		return
 	}
-	respond(w, http.StatusOK, map[string]any{"nodes": items})
+	respond(w, http.StatusOK, result)
 }

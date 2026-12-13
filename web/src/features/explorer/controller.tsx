@@ -63,7 +63,7 @@ export function useBrowserController<T extends DriveNode>({
   const setClipboard = useCallback(
     (mode: "copy" | "cut", targets: T[]) => {
       if (!targets.length) return;
-      clipboard.set({ mode, ids: targets.map((n) => n.id), names: targets.map((n) => n.name), from: targets[0]!.parent_id ?? "0" });
+      clipboard.set({ mode, ids: targets.map((n) => n.id), names: targets.map((n) => n.name), kinds: targets.map((n) => n.kind), from: targets[0]!.parent_id ?? "0" });
       toast.info(
         t(mode === "copy" ? "clipboard.copied" : "clipboard.cut", { count: targets.length }),
         { duration: 2500 },
@@ -76,7 +76,7 @@ export function useBrowserController<T extends DriveNode>({
     async (target: { id: Id; name: string }) => {
       const c = clipboard.get();
       if (!c) return;
-      const list = c.ids.map((id, i) => ({ id, name: c.names[i] ?? "", parent_id: c.from }));
+      const list = c.ids.map((id, i) => ({ id, name: c.names[i] ?? "", kind: c.kinds?.[i] ?? ("file" as const), parent_id: c.from }));
       if (c.mode === "cut") {
         if (await actions.move(list, target.id, target.name)) clipboard.set(null);
       } else {

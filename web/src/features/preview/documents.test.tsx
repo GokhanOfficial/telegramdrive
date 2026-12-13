@@ -333,7 +333,7 @@ describe("PDF preview", () => {
       disableAutoFetch: true,
       disableStream: true,
       rangeChunkSize: 262144,
-      isEvalSupported: false,
+      enableXfa: false,
     });
     for (const key of ["cMapUrl", "standardFontDataUrl", "wasmUrl", "iccUrl"]) {
       expect(pdf.options[0]![key], key).toMatch(/^\/assets\/pdfjs-[\d.]+\//);

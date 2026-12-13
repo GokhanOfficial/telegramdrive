@@ -71,6 +71,7 @@ export async function loadText(url: string, size: number, signal: AbortSignal): 
     // No byte satisfies a range on an empty file.
     if (res.status === 416) return { status: "ok", text: "", truncated: false, total: 0 };
     if (res.status === 423) return { status: "problem", problem: "locked" };
+    if (res.status === 422) return { status: "problem", problem: "format" };
     if (res.status === 401 || res.status === 403) return { status: "problem", problem: "session" };
     if (!res.ok) return { status: "problem", problem: "network" };
     const { bytes, overflow } = await readCapped(res, TEXT_LIMIT);

@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronRight, Download, FileX2, ImageOff, Info, Lock, RotateCw, VideoOff, VolumeX, WifiOff, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Download, FileArchive, FileX2, ImageOff, Info, Lock, RotateCw, VideoOff, VolumeX, WifiOff, X } from "lucide-react";
 import { useEffect, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { downloadNodes } from "@/features/explorer/actions";
@@ -113,13 +113,14 @@ export function SideArrows({ onPrev, onNext }: { onPrev?: () => void; onNext?: (
   );
 }
 
-const FORMAT_ICONS = { photo: ImageOff, video: VideoOff, audio: VolumeX, pdf: FileX2, text: FileX2 };
+const FORMAT_ICONS = { photo: ImageOff, video: VideoOff, audio: VolumeX, pdf: FileX2, text: FileX2, archive: FileArchive };
 const FORMAT_TITLES = {
   photo: "preview.photoFormatTitle",
   video: "preview.videoFormatTitle",
   audio: "preview.audioFormatTitle",
   pdf: "preview.pdfFormatTitle",
   text: "preview.textFormatTitle",
+  archive: "preview.archiveFormatTitle",
 } as const;
 
 export function PreviewFailure({

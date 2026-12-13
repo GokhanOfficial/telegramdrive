@@ -141,6 +141,8 @@ func newAPI(database *db.DB, cfg *config.Config, logger *slog.Logger, runQR qrRu
 	mux.HandleFunc("GET /api/nodes/{id}", s.authenticated(s.getNode))
 	mux.HandleFunc("GET /api/nodes/{id}/children", s.authenticated(s.children))
 	mux.HandleFunc("GET /api/nodes/{id}/content", s.authenticated(s.content))
+	mux.HandleFunc("GET /api/nodes/{id}/archive", s.authenticated(s.withArchive(listArchive)))
+	mux.HandleFunc("GET /api/nodes/{id}/archive/entry", s.authenticated(s.withArchive(serveArchiveEntry)))
 	mux.HandleFunc("PUT /api/nodes/{id}/content", s.authenticated(s.editContent))
 	mux.HandleFunc("GET /api/nodes/{id}/telegram", s.authenticated(s.nodeTelegram))
 	mux.HandleFunc("POST /api/nodes", s.authenticated(s.mkdir))

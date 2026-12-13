@@ -123,7 +123,7 @@ const file = (id: string, name: string, extra: Partial<DriveNode> = {}): DriveNo
 
 const photos = [
   file("1", "a.jpg"),
-  file("2", "notes.zip"),
+  file("2", "notes.rar"),
   file("3", "b.png"),
   file("4", "huge.png", { size: 40 * MiB }),
 ];

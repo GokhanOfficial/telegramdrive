@@ -87,6 +87,11 @@ bodies. HEAD, revalidation responses, metadata operations, and server-side
 copies add no bytes. The counters exclude HTTP transport overhead and may
 include bytes buffered by the server before a connection closes.
 
+Archive inspection and individual entry downloads are an exception. Both
+`/archive` endpoints count the stored bytes fetched from Telegram, including
+encryption overhead and any read windows needed to open the ZIP. Cache hits
+add no bytes. The JSON listing and decompressed output are not counted again.
+
 ### Storage analytics
 
 These read-only endpoints require a signed-in session and report the current
@@ -198,6 +203,8 @@ Devices settings.
 | POST `/nodes/trash` | Trashes `ids` and their descendants. |
 | GET, HEAD `/nodes/{id}/content` | Serves file content with HTTP Range support and optional `?inline=1` for preview. |
 | PUT `/nodes/{id}/content` | Replaces file content with 0–2 MiB of raw bytes and returns the new node. |
+| GET `/nodes/{id}/archive` | Lists ZIP or ZIP64 entries and size totals. |
+| GET `/nodes/{id}/archive/entry` | Streams one ZIP entry selected by `index` or `path`, with optional `inline=1`. |
 | GET `/nodes/{id}/telegram` | Returns actual Telegram document names, captions, and message IDs for a file. |
 | GET `/zip?ids=…` | Downloads a streaming ZIP of comma-separated node IDs. |
 | GET `/search?q=…` | Finds nodes by name (ASCII case-insensitive) and optional filters (`kind=photo\|video\|audio\|document\|archive`, `ext`, `min_size`, `max_size`, `after`, `before`, `starred`, `archived`, `include_hidden`, `sort=modified_at\|name\|size`, `dir=asc\|desc`, `limit`, `cursor`). At least `q` or one filter is required. Date-only `after`/`before` (`YYYY-MM-DD`) are interpreted in UTC (`before` inclusive of the whole day); RFC 3339 timestamps are inclusive in UTC. Validation errors return `400` (`invalid_search`, `invalid_kind`, `invalid_ext`, `invalid_size`, `invalid_date`, `invalid_sort`, `invalid_dir`, `invalid_query`). |
@@ -317,6 +324,56 @@ session and vault-lock checks run on every reuse, and `Vary: Cookie` scopes
 revalidation to the session cookie while `ETag` / `304 Not Modified` avoids
 re-reading Telegram storage.
 `X-Accel-Buffering: no` requests unbuffered delivery from proxies that honor it.
+
+## ZIP inspection and entry downloads
+
+Both endpoints require the owner's session and an active file. They read the
+ZIP end records and central directory through the same seekable reader as
+file downloads, including multipart and TGDE-encrypted files. Only the
+selected entry is decompressed. Telegram reads use aligned windows of up to
+1 MiB, so a small archive may fit in a single read.
+
+`GET /api/nodes/{id}/archive` returns the first 10,000 entries in directory
+order. Counts and byte totals include all entries, even when `truncated` is
+true. Paths use forward slashes with no leading or trailing slash. The
+`encrypted` flag describes ZIP entry encryption, independent of TGDE.
+Compression methods are `store`, `deflate`, or `method_<number>`.
+
+```json
+{
+  "format": "zip",
+  "total_entries": 1,
+  "truncated": false,
+  "total_uncompressed": 1234,
+  "total_compressed": 512,
+  "entries": [
+    {
+      "index": 0, "path": "docs/readme.md", "name": "readme.md", "dir": false,
+      "size": 1234, "compressed_size": 512, "modified_at": "2026-12-01T10:00:00Z",
+      "method": "deflate", "encrypted": false
+    }
+  ]
+}
+```
+
+`GET /api/nodes/{id}/archive/entry?index=0` streams a Store or Deflate entry.
+The zero-based index takes precedence over `?path=docs%2Freadme.md` and can
+select entries beyond the listing limit. A path selects the first exact
+match for the normalized path. The default is an attachment with a sanitized
+basename. `&inline=1` uses the file preview allow-list above with MIME type
+inferred from the entry extension. Responses use `Cache-Control: private, no-store`,
+`X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`.
+
+| Status | Error and cause |
+| --- | --- |
+| 400 | `invalid_id` for an invalid node ID, `invalid_query` for a missing selector or non-integer index, `invalid_request` for a directory node or entry. |
+| 404 | `not_found` for an inaccessible file, missing path or out-of-range index. |
+| 422 | `invalid_archive` for an empty file, unreadable ZIP or unsupported entry compression method. |
+| 422 | `encrypted_archive_entry` for a ZIP-encrypted entry. |
+| 423 | `key_locked` when the TGDE master key is locked. |
+| 503 | `storage_unavailable` when the required Telegram storage cannot be read. |
+
+Read or checksum failures after streaming begins abort the response.
 
 ## Download cache
 

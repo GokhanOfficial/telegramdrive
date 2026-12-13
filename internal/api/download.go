@@ -475,6 +475,24 @@ func inlineDownloadAllowed(contentType string) bool {
 	}
 }
 
+func downloadDisposition(name, contentType string, inline bool) string {
+	disposition := "attachment"
+	if inline && inlineDownloadAllowed(contentType) {
+		switch strings.ToLower(path.Ext(name)) {
+		case ".html", ".htm", ".svg", ".js", ".xml":
+			// These formats remain attachments even if served as plain text.
+		case ".srt":
+			// Preserve the existing disposition for SubRip served as plain text.
+			if contentType != plainTextDownloadType && contentType != "text/plain" {
+				disposition = "inline"
+			}
+		default:
+			disposition = "inline"
+		}
+	}
+	return mime.FormatMediaType(disposition, map[string]string{"filename": name})
+}
+
 func (s *server) content(w http.ResponseWriter, r *http.Request, u user, _ string) {
 	h := w.Header()
 	h.Set("Content-Security-Policy", "sandbox")
@@ -502,22 +520,8 @@ func (s *server) content(w http.ResponseWriter, r *http.Request, u user, _ strin
 		}
 	}
 	contentType := downloadContentType(n)
-	disposition := "attachment"
-	if r.URL.Query().Get("inline") == "1" && inlineDownloadAllowed(contentType) {
-		switch strings.ToLower(path.Ext(n.Name)) {
-		case ".html", ".htm", ".svg", ".js", ".xml":
-			// These formats remain attachments even if served as plain text.
-		case ".srt":
-			// Preserve the existing disposition for SubRip served as plain text.
-			if contentType != plainTextDownloadType && contentType != "text/plain" {
-				disposition = "inline"
-			}
-		default:
-			disposition = "inline"
-		}
-	}
 	h.Set("Content-Type", contentType)
-	h.Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": n.Name}))
+	h.Set("Content-Disposition", downloadDisposition(n.Name, contentType, r.URL.Query().Get("inline") == "1"))
 	h.Set("ETag", fmt.Sprintf("\"%s-%d-%d\"", n.UID, n.Size, n.Modified.UnixNano()))
 	h.Set("X-Accel-Buffering", "no")
 	if n.Encrypted {

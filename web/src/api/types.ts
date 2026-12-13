@@ -119,6 +119,33 @@ export interface DriveNode {
   is_hidden?: boolean;
 }
 
+/** One member of a ZIP archive, as listed by `GET /nodes/{id}/archive`. */
+export interface ArchiveEntry {
+  index: number;
+  /** Normalized forward-slash path, e.g. "docs/readme.md". */
+  path: string;
+  /** Basename, e.g. "readme.md". */
+  name: string;
+  dir: boolean;
+  /** Uncompressed bytes. */
+  size: number;
+  compressed_size: number;
+  modified_at: Timestamp;
+  /** "store", "deflate", ... */
+  method: string;
+  encrypted: boolean;
+}
+
+export interface ArchiveListing {
+  format: "zip";
+  total_entries: number;
+  /** The server stopped listing; `entries` holds only the first part. */
+  truncated: boolean;
+  total_uncompressed: number;
+  total_compressed: number;
+  entries: ArchiveEntry[];
+}
+
 export interface NodeFlagsPatch {
   is_starred?: boolean;
   is_archived?: boolean;

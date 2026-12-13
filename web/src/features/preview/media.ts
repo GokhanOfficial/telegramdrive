@@ -6,7 +6,7 @@ import type { DriveNode, Id } from "@/api/types";
  * decode (or what we can render safely as text), so RAW, HEIC, TIFF, SVG, AVI
  * and friends keep the plain download behaviour.
  */
-export type MediaKind = "photo" | "video" | "audio" | "pdf" | "text";
+export type MediaKind = "photo" | "video" | "audio" | "pdf" | "text" | "archive";
 
 const PHOTO_EXT = new Set(["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp"]);
 const VIDEO_EXT = new Set(["mp4", "m4v", "webm", "mov", "ogv", "mkv"]);
@@ -54,6 +54,8 @@ export function mediaKind(node: Pick<DriveNode, "kind" | "name" | "mime">): Medi
   if (VIDEO_EXT.has(ext)) return "video";
   if (AUDIO_EXT.has(ext)) return "audio";
   if (ext === "pdf") return "pdf";
+  // Only ZIP can be listed with Range requests; rar, 7z and tar stay downloads.
+  if (ext === "zip") return "archive";
   // `.ts` is TypeScript here; a transport stream is caught by the binary check.
   if (TEXT_EXT.has(ext) || TEXT_DOTFILE.test(node.name)) return "text";
   if (NEVER_EXT.has(ext)) return null;
@@ -62,6 +64,7 @@ export function mediaKind(node: Pick<DriveNode, "kind" | "name" | "mime">): Medi
   if (VIDEO_MIME.has(mime)) return "video";
   if (AUDIO_MIME.has(mime)) return "audio";
   if (mime === "application/pdf") return "pdf";
+  if (mime === "application/zip" || mime === "application/x-zip-compressed") return "archive";
   if (mime === "application/json" || (mime.startsWith("text/") && mime !== "text/rtf")) return "text";
   return null;
 }

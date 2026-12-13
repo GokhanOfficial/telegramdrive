@@ -7,6 +7,7 @@ import type {
   AdminAccount,
   ApiCredentials,
   AdminUser,
+  ArchiveListing,
   AuthProviders,
   Channel,
   ChannelCheckSummary,
@@ -108,6 +109,8 @@ export const nodes = {
       "Content-Type": `${opts.mime ?? "text/plain"}; charset=utf-8`,
       ...(opts.expectedModified ? { "X-TGD-Expected-Modified": opts.expectedModified } : {}),
     }),
+  /** Central directory of a ZIP file, read with Range requests (no full download). */
+  archive: (id: Id, signal?: AbortSignal) => get<ArchiveListing>(`/nodes/${id}/archive`, undefined, signal),
   telegram: (id: Id, signal?: AbortSignal) => get<TelegramInfo>(`/nodes/${id}/telegram`, undefined, signal),
   search: (params: SearchParams, cursor?: string | null, signal?: AbortSignal) =>
     get<Page<LocatedNode>>("/search", { ...params, cursor, limit: 200 }, signal),
@@ -132,6 +135,9 @@ export const storage = {
 
 export const downloads = {
   fileUrl: (id: Id) => `/api/nodes/${id}/content`,
+  /** One archive member; `inline` is the safe, size-capped variant for in-page previews. */
+  archiveEntryUrl: (id: Id, index: number, inline = false) =>
+    withQuery(`/api/nodes/${id}/archive/entry`, { index, inline: inline ? 1 : undefined }),
   zipUrl: (ids: Id[]) => withQuery("/api/zip", { ids: ids.join(",") }),
 };
 

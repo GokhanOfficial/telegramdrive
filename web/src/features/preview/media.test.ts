@@ -45,7 +45,10 @@ describe("mediaKind", () => {
       file("a.rtf", "text/rtf"),
       file("a.wma", "audio/x-ms-wma"),
       file(".bashrc"),
-      file("a.zip"),
+      file("a.rar", "application/vnd.rar"),
+      file("a.7z", "application/x-7z-compressed"),
+      file("a.tar.gz", "application/gzip"),
+      file("a.tar"),
       file(".jpg"),
       file("photos.jpg", "", { kind: "dir" }),
     ]) {
@@ -74,6 +77,14 @@ describe("mediaKind", () => {
     expect(mediaKind(file("data", "application/json"))).toBe("text");
     // TypeScript sources are often typed as MPEG transport streams.
     expect(mediaKind(file("main.ts", "video/mp2t"))).toBe("text");
+  });
+
+  it("lists ZIP archives by extension or MIME type", () => {
+    expect(mediaKind(file("a.zip"))).toBe("archive");
+    expect(mediaKind(file("B.ZIP", "application/x-zip-compressed"))).toBe("archive");
+    expect(mediaKind(file("bundle", "application/zip"))).toBe("archive");
+    expect(mediaKind(file("bundle", "application/x-zip-compressed; charset=binary"))).toBe("archive");
+    expect(mediaKind(file("folder.zip", "", { kind: "dir" }))).toBeNull();
   });
 
   it("picks a reading view per file type", () => {

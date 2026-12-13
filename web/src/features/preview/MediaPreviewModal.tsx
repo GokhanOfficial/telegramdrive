@@ -6,6 +6,7 @@ import { downloadNodes } from "@/features/explorer/actions";
 import { DetailsBody } from "@/features/explorer/DetailsPanel";
 import { formatBytes } from "@/lib/format";
 import { PRELOAD_MAX_BYTES, extension, findSubtitles, mediaKind, previewUrl } from "./media";
+import ArchivePreview from "./ArchivePreview";
 import AudioPreview from "./AudioPreview";
 import { PreviewFailure, PreviewTopbar } from "./parts";
 import PhotoPreview from "./PhotoPreview";
@@ -110,8 +111,8 @@ export default function MediaPreviewModal({
       const target = e.target as HTMLElement;
       if (target.closest?.("input:not([type=range]),textarea,select")) return;
       const key = e.key.toLowerCase();
-      // In documents the Page keys turn pages (PDF) or scroll (text).
-      const paging = kind !== "pdf" && kind !== "text" && !target.closest?.("input");
+      // In documents the Page keys turn pages (PDF) or scroll (text, archives).
+      const paging = kind !== "pdf" && kind !== "text" && kind !== "archive" && !target.closest?.("input");
       if ((key === "pageup" && paging) || (e.shiftKey && key === "p")) onPrev?.();
       else if ((key === "pagedown" && paging) || (e.shiftKey && key === "n")) onNext?.();
       else if (key === "i" && !e.shiftKey) toggleInfo();
@@ -135,7 +136,7 @@ export default function MediaPreviewModal({
       name={node.name}
       meta={details.filter(Boolean)}
       position={index >= 0 ? `${index + 1} / ${items.length}${hasMore ? "+" : ""}` : ""}
-      nav={kind === "pdf" || kind === "text" ? { onPrev, onNext } : undefined}
+      nav={kind === "pdf" || kind === "text" || kind === "archive" ? { onPrev, onNext } : undefined}
       infoOpen={info}
       onInfo={toggleInfo}
       onDownload={download}
@@ -219,6 +220,8 @@ export default function MediaPreviewModal({
                 onDirtyChange={onDirty}
                 onSaved={(saved) => (onSavedNode ? onSavedNode(saved) : saved.id !== node.id && onShow(saved.id))}
               />
+            ) : kind === "archive" ? (
+              <ArchivePreview key={node.id} node={node} topbar={topbar} onDownload={download} />
             ) : (
               <PhotoPreview
                 node={node}

@@ -108,9 +108,10 @@ func newRecoverCmd() *cobra.Command {
 					return err
 				}
 			}
-			remote := gotd.New(gotd.Config{AppID: cfg.Telegram.AppID, AppHash: cfg.Telegram.AppHash, Proxy: cfg.Telegram.Proxy},
+			remote := gotd.New(gotd.Config{AppID: cfg.Telegram.AppID, AppHash: cfg.Telegram.AppHash},
 				recoveryCredentials{creds}, newLogger(cfg.Log.Level))
 			defer remote.Close()
+			remote.SetProxy(cfg.Telegram.Proxy)
 			storage = remote
 		}
 		file, err := os.OpenFile(dbPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)

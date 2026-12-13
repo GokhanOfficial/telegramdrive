@@ -538,3 +538,29 @@ export interface Job {
   created_at: Timestamp;
   updated_at: Timestamp;
 }
+
+export type TelegramProxyType = "none" | "socks5" | "mtproxy";
+
+/** Outbound proxy used for Telegram traffic. Secrets are never returned. */
+export interface TelegramProxyConfig {
+  type: TelegramProxyType;
+  host: string;
+  port: number;
+  username: string;
+  has_password: boolean;
+  has_secret: boolean;
+  locked: boolean;
+  /** Where a locked value comes from (config file or environment). */
+  source: string | null;
+}
+
+export interface TelegramProxyUpdate {
+  type: TelegramProxyType;
+  host?: string;
+  port?: number;
+  username?: string;
+  password?: string;
+  clear_password?: boolean;
+  secret?: string;
+  clear_secret?: boolean;
+}

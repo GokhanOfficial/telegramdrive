@@ -53,6 +53,7 @@ the server throttles a request. A 204 response has an empty body.
 | POST `/admin/unlock` | Unlocks the in-memory master key with `passphrase` when restart locking is enabled. |
 | PATCH `/admin/vault` | Takes `current_passphrase` and `new_passphrase` to rewrap the same key. Channel vault messages update asynchronously. |
 | GET, PATCH `/admin/settings` | Reads runtime settings or changes a `values` map. YAML and environment overrides appear locked. |
+| GET, PUT `/admin/telegram/proxy` | Read or replace the Telegram proxy. See below for credential handling. |
 | GET `/admin/jobs` | Lists work with `state`, `cursor`, and status/error information. |
 
 `user.has_password` is false for an OIDC-only account. `encryption_enabled`
@@ -666,3 +667,29 @@ upload under the part cap and fits the configured aggregate spool budget.
   restart release staged parts. After restart, clients start a new multipart
   upload. An upload ID stops working after completion, abort, expiry, or
   restart. Route all requests for an upload to the same process.
+
+### Telegram proxy
+
+Administrators can use `GET /api/admin/telegram/proxy` and
+`PUT /api/admin/telegram/proxy`. PUT requires `X-TGD-CSRF: 1`. Both return
+the active configuration with credentials represented by presence flags.
+
+```json
+{"type":"none","host":"","port":0,"username":"","has_password":false,"has_secret":false,"locked":false,"source":null}
+```
+
+PUT requires a `type`. Use `none` to remove the proxy and its credentials.
+Both `socks5` and `mtproxy` require a bare `host` and a numeric `port` from 1
+through 65535. SOCKS5 accepts optional `username` and `password`. MTProxy
+requires a hex `secret` of 16 bytes, 16 bytes prefixed by `dd`, or 16 or
+more bytes prefixed by `ee`. Empty or omitted credentials retain the current
+password or secret. Set `clear_password` or `clear_secret` to discard it.
+Switching types drops unused credentials. Invalid combinations return
+400 `invalid_setting`.
+
+Any YAML `telegram.proxy` field or corresponding
+`TELEGRAMDRIVE_TELEGRAM_PROXY_*` environment variable locks the whole
+setting (source `file` or `env`, PUT returns 409 `locked_setting`).
+Runtime changes are stored as JSON including credentials in the database.
+Protect database backups accordingly. Changes retire pooled clients and
+can interrupt active transfers. Saving does not test connectivity.

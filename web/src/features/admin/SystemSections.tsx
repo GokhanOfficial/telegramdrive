@@ -18,6 +18,7 @@ import { parseChannelId } from "@/lib/channel";
 import { cn } from "@/lib/cn";
 import { formatBytes, formatDateTime, formatNumber, formatRelative } from "@/lib/format";
 import { BytesInput, QueryState, Rows, SectionHeader } from "./common";
+import { ProxySection } from "./ProxySection";
 
 /** Translates a dynamic key, falling back to the given text. */
 function tx(key: string, fallback: string, opts?: Record<string, unknown>): string {
@@ -211,6 +212,7 @@ export function SettingsSection() {
       <SectionHeader title={t("admin.settings")} lead={t("runtime.lead")} />
       <QueryState q={q}>
         <div className="flex flex-col gap-8 pb-20">
+          <ProxySection />
           {groups.map(([group, list]) => (
             <div key={group}>
               <h3 className="mb-2 text-sm font-semibold text-ink-2">{tx(`runtime.groups.${group}`, group)}</h3>

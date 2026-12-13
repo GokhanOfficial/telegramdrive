@@ -36,8 +36,14 @@ telegram:
   app-id: 0
   # Telegram API hash from my.telegram.org.
   app-hash: ""
-  # Proxy URL for Telegram connections; empty means direct.
-  proxy: ""
+  # Uncomment to lock the Telegram proxy. Use none for direct connections.
+  # proxy:
+  #   type: socks5 # none, socks5, or mtproxy
+  #   host: proxy.example.com
+  #   port: 1080
+  #   username: ""
+  #   password: ""
+  #   secret: "" # MTProxy hex secret
 
 log:
   # Minimum log level: debug, info, warn or error.

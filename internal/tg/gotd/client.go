@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"net/url"
+
 	"strings"
 	"sync"
 	"time"
@@ -18,8 +18,8 @@ import (
 	"github.com/gotd/td/telegram/dcs"
 	tdtg "github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
-	"golang.org/x/net/proxy"
 
+	"github.com/GokhanOfficial/telegramdrive/internal/config"
 	"github.com/GokhanOfficial/telegramdrive/internal/tg"
 )
 
@@ -94,8 +94,10 @@ type Storage struct {
 	log   *slog.Logger
 	peers peerCache
 
-	mu       sync.Mutex
-	accounts map[tg.AccountID]*account
+	mu          sync.Mutex
+	proxyConfig ProxyConfig
+	proxyErr    error
+	accounts    map[tg.AccountID]*account
 	// revoked holds accounts whose authorization is gone; they are not
 	// started again.
 	revoked  map[tg.AccountID]error
@@ -206,6 +208,7 @@ func New(cfg Config, creds CredentialSource, log *slog.Logger) *Storage {
 
 		refreshing: make(map[docKey]*docRefresh),
 	}
+	s.proxyConfig, s.proxyErr = config.ParseProxyURL(cfg.Proxy)
 	s.connect = s.connectGotd
 	s.janitor.Add(1)
 	go s.stopIdle()
@@ -580,39 +583,6 @@ func (h telegramLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 
 func (h telegramLogHandler) WithGroup(name string) slog.Handler {
 	return telegramLogHandler{h.Handler.WithGroup(name)}
-}
-
-// resolver dials Telegram directly or through the configured proxy.
-// Errors name the proxy by scheme and host:port only (proxyName): its user
-// info and query may hold credentials.
-func (s *Storage) resolver() (dcs.Resolver, error) {
-	if s.cfg.Proxy == "" {
-		return dcs.DefaultResolver(), nil
-	}
-	u, err := url.Parse(s.cfg.Proxy)
-	if err != nil {
-		// url.Error repeats the whole URL, password included.
-		return nil, errors.New("proxy: invalid URL")
-	}
-	if u.Scheme != "socks5" && u.Scheme != "socks5h" {
-		return nil, fmt.Errorf("proxy %s: unsupported scheme (want socks5)", proxyName(u))
-	}
-	d, err := proxy.FromURL(u, proxy.Direct)
-	if err != nil {
-		// x/net/proxy errors may quote parts of the URL.
-		return nil, fmt.Errorf("proxy %s: cannot make a SOCKS5 dialer", proxyName(u))
-	}
-	cd, ok := d.(proxy.ContextDialer)
-	if !ok {
-		return nil, errors.New("proxy: dialer does not support contexts")
-	}
-	return dcs.Plain(dcs.PlainOptions{Dial: cd.DialContext}), nil
-}
-
-// proxyName is the proxy URL as errors and logs may show it: scheme and
-// host:port, without user info, path, query or fragment.
-func proxyName(u *url.URL) string {
-	return u.Scheme + "://" + u.Host
 }
 
 // sessionStore is the gotd session storage of an account: it starts from

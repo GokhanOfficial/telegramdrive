@@ -121,6 +121,7 @@ export async function putText<T>(path: string, text: string, headers: Record<str
 export const get = <T>(path: string, query?: Query, signal?: AbortSignal) =>
   request<T>("GET", withQuery(path, query), undefined, signal);
 export const post = <T>(path: string, body?: unknown) => request<T>("POST", path, body ?? {});
+export const put = <T>(path: string, body: unknown) => request<T>("PUT", path, body);
 export const patch = <T>(path: string, body: unknown) => request<T>("PATCH", path, body);
 export const del = <T = void>(path: string) => request<T>("DELETE", path);
 

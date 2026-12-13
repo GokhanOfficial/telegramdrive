@@ -29,6 +29,8 @@ type server struct {
 	partLocks    [128]sync.Mutex
 	uploadSlots  sync.Mutex
 	accountMu    sync.Mutex
+	proxyMu      sync.Mutex
+	proxy        gotd.ProxyConfig
 	phoneMu      sync.Mutex
 	phoneLogins  map[string]*phoneLogin
 	qrMu         sync.Mutex
@@ -98,6 +100,7 @@ func newAPI(database *db.DB, cfg *config.Config, logger *slog.Logger, runQR qrRu
 	s.accounts = accounts.NewStore(database, nil)
 	s.router = accounts.NewRouter(s.accounts, nil)
 	s.initStorage(cfg, logger)
+	s.initProxy(logger)
 	if remote, ok := s.storage.(*gotd.Storage); ok && s.qrRun == nil {
 		s.qrRun = remote.RunQRLogin
 	}
@@ -164,6 +167,8 @@ func newAPI(database *db.DB, cfg *config.Config, logger *slog.Logger, runQR qrRu
 	mux.HandleFunc("POST /api/uploads", s.authenticated(s.createUpload))
 	mux.HandleFunc("GET /api/uploads/{id}", s.authenticated(s.uploadStatus))
 	mux.HandleFunc("DELETE /api/uploads/{id}", s.authenticated(s.cancelUpload))
+	mux.HandleFunc("GET /api/admin/telegram/proxy", s.authenticated(administrator(s.getProxy)))
+	mux.HandleFunc("PUT /api/admin/telegram/proxy", s.authenticated(administrator(s.putProxy)))
 	mux.HandleFunc("GET /api/admin/settings", s.authenticated(administrator(s.listSettings)))
 	mux.HandleFunc("PATCH /api/admin/settings", s.authenticated(administrator(s.updateSettings)))
 	mux.HandleFunc("GET /api/admin/jobs", s.authenticated(administrator(s.listJobs)))

@@ -63,10 +63,10 @@ type CryptoConfig struct {
 
 // TelegramConfig configures the Telegram storage backend.
 type TelegramConfig struct {
-	Backend string `koanf:"backend"` // "remote" or "fake"
-	AppID   int    `koanf:"app-id"`
-	AppHash string `koanf:"app-hash"`
-	Proxy   string `koanf:"proxy"`
+	Backend string              `koanf:"backend"` // "remote" or "fake"
+	AppID   int                 `koanf:"app-id"`
+	AppHash string              `koanf:"app-hash"`
+	Proxy   TelegramProxyConfig `koanf:"proxy" yaml:"proxy"`
 }
 
 // LogConfig configures logging.
@@ -146,7 +146,6 @@ func defaults() map[string]any {
 		"telegram.backend":             "remote",
 		"telegram.app-id":              0,
 		"telegram.app-hash":            "",
-		"telegram.proxy":               "",
 		"log.level":                    "info",
 		"spool.enabled":                false,
 		"spool.dir":                    "",
@@ -183,6 +182,7 @@ func defaults() map[string]any {
 // by the environment are recorded and reported by Locked.
 func Load(path string) (*Config, error) {
 	known := knownKeys()
+	known["telegram.proxy"] = reflect.String // legacy URL
 	locked := make(map[string]bool)
 
 	k := koanf.New(".")
@@ -211,12 +211,32 @@ func Load(path string) (*Config, error) {
 			cfg.sources[key] = "env"
 		}
 	}
+	for key, source := range cfg.sources {
+		if strings.HasPrefix(key, "telegram.proxy.") && cfg.sources["telegram.proxy"] != "env" {
+			cfg.sources["telegram.proxy"] = source
+		}
+	}
 	cfg.deriveDefaults()
 
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+func setValue(k *koanf.Koanf, key string, val any) error {
+	if key == "telegram.proxy" {
+		raw, ok := val.(string)
+		if !ok {
+			return errors.New("expected a proxy URL or mapping")
+		}
+		p, err := ParseProxyURL(raw)
+		if err != nil {
+			return errors.New("invalid Telegram proxy URL")
+		}
+		val = map[string]any{"type": p.Type, "host": p.Host, "port": p.Port, "username": p.Username, "password": p.Password, "secret": ""}
+	}
+	return k.Set(key, val)
 }
 
 // loadFile merges the known keys of a YAML file into k. Unknown keys are
@@ -238,7 +258,12 @@ func loadFile(k *koanf.Koanf, path string, known map[string]reflect.Kind, locked
 			errs = append(errs, fmt.Errorf("config: %s: unknown key %q", path, key))
 			continue
 		}
-		if err := k.Set(key, val); err != nil {
+		if key == "telegram.proxy" {
+			if raw, ok := val.(string); ok && raw == "" {
+				continue
+			}
+		}
+		if err := setValue(k, key, val); err != nil {
 			errs = append(errs, fmt.Errorf("config: %s: set %s: %w", path, key, err))
 			continue
 		}
@@ -276,12 +301,16 @@ func loadEnv(k *koanf.Koanf, environ []string, known map[string]reflect.Kind, lo
 			errs = append(errs, fmt.Errorf("config: environment variable %s does not match any configuration key", name))
 			continue
 		}
+		if raw == "" {
+			errs = append(errs, fmt.Errorf("config: environment variable %s must not be empty", name))
+			continue
+		}
 		val, err := parseEnvValue(known[key], raw)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("config: environment variable %s: invalid value %q for %s: %w", name, raw, key, err))
 			continue
 		}
-		if err := k.Set(key, val); err != nil {
+		if err := setValue(k, key, val); err != nil {
 			errs = append(errs, fmt.Errorf("config: environment variable %s: set %s: %w", name, key, err))
 			continue
 		}
@@ -366,6 +395,9 @@ func (c *Config) Validate() error {
 	}
 	if c.DataDir == "" {
 		bad("data-dir", "must not be empty")
+	}
+	if _, err := c.Telegram.Proxy.Normalize(); err != nil {
+		bad("telegram.proxy", "%s", err)
 	}
 	switch c.Telegram.Backend {
 	case "remote", "fake":

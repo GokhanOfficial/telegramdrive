@@ -1,4 +1,4 @@
-import { del, get, patch, post, putText, withQuery } from "./client";
+import { del, get, patch, post, put, putText, withQuery } from "./client";
 import type {
   AccountPatch,
   AccountStatus,
@@ -10,6 +10,8 @@ import type {
   ArchiveListing,
   AuthProviders,
   Channel,
+  TelegramProxyConfig,
+  TelegramProxyUpdate,
   ChannelCheckSummary,
   CreateUploadRequest,
   CreateUploadResponse,
@@ -219,6 +221,8 @@ export const admin = {
   settings: () => get<{ settings: Setting[] }>("/admin/settings"),
   updateSettings: (values: Record<string, SettingValue>) =>
     patch<{ settings: Setting[] }>("/admin/settings", { values }),
+  telegramProxy: (signal?: AbortSignal) => get<TelegramProxyConfig>("/admin/telegram/proxy", undefined, signal),
+  updateTelegramProxy: (body: TelegramProxyUpdate) => put<TelegramProxyConfig>("/admin/telegram/proxy", body),
   jobs: (state?: JobState, cursor?: string | null) => get<Page<Job>>("/admin/jobs", { state, cursor, limit: 100 }),
   unlock: (passphrase: string) => post<void>("/admin/unlock", { passphrase }),
   rewrapVault: (body: { current_passphrase: string; new_passphrase: string }) => patch<void>("/admin/vault", body),

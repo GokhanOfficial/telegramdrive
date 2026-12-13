@@ -228,7 +228,7 @@ func validateProtocolPath(path []string) error {
 		}
 		size += len(name) + 1
 	}
-	if size > caption.MaxPathLen() {
+	if size > caption.MaxStoredPathLen {
 		return caption.ErrPathTooLong
 	}
 	return nil

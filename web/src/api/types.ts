@@ -113,6 +113,16 @@ export interface DriveNode {
   /** Whether at least one non-trashed child directory exists. */
   has_subdirs: boolean;
   content_hash?: string | null;
+  /** Organisation flags; absent on older servers (treat as false). */
+  is_starred?: boolean;
+  is_archived?: boolean;
+  is_hidden?: boolean;
+}
+
+export interface NodeFlagsPatch {
+  is_starred?: boolean;
+  is_archived?: boolean;
+  is_hidden?: boolean;
 }
 
 export interface PathEntry {
@@ -141,6 +151,12 @@ export interface SearchParams {
   before?: string;
   sort?: SearchSortKey;
   dir?: SortOrder;
+  /** Only starred items. */
+  starred?: boolean;
+  /** Only archived items. */
+  archived?: boolean;
+  /** Include hidden items, which search omits by default. */
+  include_hidden?: boolean;
 }
 
 /** Search and recent results. */

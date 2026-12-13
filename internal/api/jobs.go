@@ -90,14 +90,15 @@ func (s *server) nextCaption(ctx context.Context) (captionTarget, error) {
 	var target captionTarget
 	err := s.db.QueryRowContext(ctx, `SELECT n.id, p.channel_id, c.telegram_id, p.message_id, p.account_id,
 		n.caption_rev, u.username, n.uid, p.part_no, (SELECT COUNT(*) FROM file_parts p2 WHERE p2.node_id = n.id),
-		p.plain_offset, n.size, n.modified_at, p.part_hash, COALESCE(n.content_hash, ''), n.encrypted
+		p.plain_offset, n.size, n.modified_at, p.part_hash, COALESCE(n.content_hash, ''), n.encrypted,
+		n.is_starred, n.is_archived, n.is_hidden
 		FROM file_parts p JOIN nodes n ON p.node_id = n.id JOIN users u ON u.id = n.user_id
 		JOIN channels c ON c.id = p.channel_id AND c.owner_user_id = n.user_id
 		WHERE p.caption_rev_applied < n.caption_rev AND n.trashed_at IS NULL ORDER BY n.id, p.part_no LIMIT 1`).
 		Scan(&target.node, &target.channel, &target.ref.Channel, &target.ref.MessageID, &target.account,
 			&target.revision, &target.meta.User, &target.meta.ID, &target.meta.Part, &target.meta.Parts,
 			&target.meta.Offset, &target.meta.Size, newTimeUnix(&target.meta.MTime), &target.meta.PartHash,
-			&target.meta.ContentHash, &target.meta.Encrypted)
+			&target.meta.ContentHash, &target.meta.Encrypted, &target.meta.Starred, &target.meta.Archived, &target.meta.Hidden)
 	return target, err
 }
 
@@ -143,6 +144,15 @@ func (s *server) syncCaptions(ctx context.Context, _ *jobs.Job) error {
 		target.meta.Path = path + "/" + name
 		encoded, err := s.encodeCaption(ctx, target.meta)
 		if err != nil {
+			if errors.Is(err, caption.ErrPathTooLong) || errors.Is(err, caption.ErrMetaInvalid) ||
+				errors.Is(err, caption.ErrPathInvalid) || errors.Is(err, caption.ErrNameInvalid) {
+				slog.Warn("caption sync: skipping unencodable part", "node_id", target.node, "part_no", target.meta.Part, "err", err)
+				if _, uerr := s.db.ExecContext(ctx, s.db.Rebind(`UPDATE file_parts SET caption_rev_applied = ?
+					WHERE node_id = ? AND part_no = ? AND caption_rev_applied < ?`), target.revision, target.node, target.meta.Part, target.revision); uerr != nil {
+					return uerr
+				}
+				continue
+			}
 			return err
 		}
 		if err := s.withChannelAccount(ctx, target.channel, target.account, false, func(account tg.AccountID) error {

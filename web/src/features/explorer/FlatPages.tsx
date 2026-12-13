@@ -1,5 +1,5 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { Clock3, PanelRight, SearchX } from "lucide-react";
+import { Archive, Clock3, EyeOff, PanelRight, SearchX, Star } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router";
@@ -206,6 +206,69 @@ export function RecentPage() {
       queryKey={["recent"]}
       fetchPage={(cursor, signal) => nodes.recent(cursor, signal)}
       empty={<EmptyState icon={<Clock3 className="size-10" strokeWidth={1.4} />} title={t("recent.emptyTitle")} body={t("recent.emptyBody")} />}
+    />
+  );
+}
+
+function CollectionPage({
+  navKey,
+  queryKey,
+  icon,
+  fetchPage,
+  emptyKey,
+}: {
+  navKey: "starred" | "archived" | "hidden";
+  queryKey: string;
+  icon: ReactNode;
+  fetchPage: (cursor: string | null, signal: AbortSignal) => Promise<Page<LocatedNode>>;
+  emptyKey: "starred" | "archived" | "hidden";
+}) {
+  const { t } = useTranslation();
+  useEffect(() => {
+    document.title = `${t(`nav.${navKey}`)} · TelegramDrive`;
+  }, [t, navKey]);
+  return (
+    <FlatList
+      title={t(`nav.${navKey}`)}
+      queryKey={[queryKey]}
+      fetchPage={fetchPage}
+      empty={<EmptyState icon={icon} title={t(`${emptyKey}.emptyTitle`)} body={t(`${emptyKey}.emptyBody`)} />}
+    />
+  );
+}
+
+export function StarredPage() {
+  return (
+    <CollectionPage
+      navKey="starred"
+      queryKey="starred"
+      emptyKey="starred"
+      icon={<Star className="size-10" strokeWidth={1.4} />}
+      fetchPage={(cursor, signal) => nodes.starred(cursor, signal)}
+    />
+  );
+}
+
+export function ArchivedPage() {
+  return (
+    <CollectionPage
+      navKey="archived"
+      queryKey="archived"
+      emptyKey="archived"
+      icon={<Archive className="size-10" strokeWidth={1.4} />}
+      fetchPage={(cursor, signal) => nodes.archived(cursor, signal)}
+    />
+  );
+}
+
+export function HiddenPage() {
+  return (
+    <CollectionPage
+      navKey="hidden"
+      queryKey="hidden"
+      emptyKey="hidden"
+      icon={<EyeOff className="size-10" strokeWidth={1.4} />}
+      fetchPage={(cursor, signal) => nodes.hidden(cursor, signal)}
     />
   );
 }

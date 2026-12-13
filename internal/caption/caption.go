@@ -94,9 +94,10 @@ type Meta struct {
 	// plaintext segment of the part (sealed blocks when encrypted, with the
 	// file header counted in part 1's first segment). See
 	// contenthash.PartHash; hex-encoded.
-	PartHash    string
-	ContentHash string // content hash of the whole file; optional
-	Encrypted   bool   // file contents are encrypted
+	PartHash                  string
+	ContentHash               string // content hash of the whole file; optional
+	Encrypted                 bool   // file contents are encrypted
+	Starred, Archived, Hidden bool
 }
 
 var (
@@ -134,7 +135,7 @@ func (e *PathTooLongError) Unwrap() error { return ErrPathTooLong }
 // machineFields are the machine-line values as tokens. Encode and the
 // worst-case computation share the formatter so they cannot drift apart.
 type machineFields struct {
-	user, id, part, off, size, mt, ph, ch, enc string
+	user, id, part, off, size, mt, ph, ch, enc, flags string
 }
 
 func (f machineFields) line() string {
@@ -151,20 +152,24 @@ func (f machineFields) line() string {
 		b.WriteString(" ch=" + f.ch)
 	}
 	b.WriteString(" enc=" + f.enc)
+	if f.flags != "" {
+		b.WriteString(" f=" + f.flags)
+	}
 	return b.String()
 }
 
 func worstCaseMachineLine() string {
 	return machineFields{
-		user: strings.Repeat("u", MaxUserLen),
-		id:   strings.Repeat("f", MaxIDLen),
-		part: strconv.Itoa(MaxParts) + "/" + strconv.Itoa(MaxParts),
-		off:  strings.Repeat("9", worstNumberDigits),
-		size: strings.Repeat("9", worstNumberDigits),
-		mt:   strings.Repeat("9", worstNumberDigits),
-		ph:   strings.Repeat("f", MaxHashLen),
-		ch:   strings.Repeat("f", MaxHashLen),
-		enc:  "1",
+		user:  strings.Repeat("u", MaxUserLen),
+		id:    strings.Repeat("f", MaxIDLen),
+		part:  strconv.Itoa(MaxParts) + "/" + strconv.Itoa(MaxParts),
+		off:   strings.Repeat("9", worstNumberDigits),
+		size:  strings.Repeat("9", worstNumberDigits),
+		mt:    strings.Repeat("9", worstNumberDigits),
+		ph:    strings.Repeat("f", MaxHashLen),
+		ch:    strings.Repeat("f", MaxHashLen),
+		enc:   "1",
+		flags: "sah",
 	}.line()
 }
 
@@ -190,6 +195,10 @@ func computeMaxPathLen() int {
 // MaxPathLen returns the longest path, in UTF-8 bytes, that fits a caption
 // in either mode.
 func MaxPathLen() int { return maxPathLen }
+
+// MaxStoredPathLen is the path limit before the optional flags field.
+// Keep existing paths accessible even when they exceed the new-write budget.
+const MaxStoredPathLen = 413
 
 // ValidateName checks one path component: non-empty, valid UTF-8, no '/',
 // ASCII controls, or line and paragraph separators, not "." or "..",
@@ -246,11 +255,20 @@ func validatePathShape(path string) error {
 // ValidatePath checks that path is absolute, normalized and at most
 // MaxPathLen UTF-8 bytes, so it fits a caption in either mode.
 func ValidatePath(path string) error {
+	return validatePath(path, maxPathLen)
+}
+
+// ValidateStoredPath permits paths already accepted by earlier versions.
+func ValidateStoredPath(path string) error {
+	return validatePath(path, MaxStoredPathLen)
+}
+
+func validatePath(path string, limit int) error {
 	if err := validatePathShape(path); err != nil {
 		return err
 	}
-	if len(path) > maxPathLen {
-		return &PathTooLongError{Len: len(path), Limit: maxPathLen}
+	if len(path) > limit {
+		return &PathTooLongError{Len: len(path), Limit: limit}
 	}
 	return nil
 }
@@ -303,11 +321,24 @@ func validateValues(m Meta) error {
 // In Plain mode the content hash of an encrypted file is omitted, because it
 // would identify the plaintext (spec §7.2); it is kept in Encrypted mode.
 func Encode(m Meta, mode Mode, mk *tgcrypto.MasterKey) (string, error) {
-	if mode != Plain && mode != Encrypted {
-		return "", fmt.Errorf("caption: unknown mode %v", mode)
-	}
 	if err := ValidatePath(m.Path); err != nil {
 		return "", err
+	}
+	return encode(m, mode, mk, maxPathLen)
+}
+
+// EncodeStored re-encodes previously accepted paths. Actual file sizes and
+// offsets use fewer digits than the int64 worst case used for new paths.
+func EncodeStored(m Meta, mode Mode, mk *tgcrypto.MasterKey) (string, error) {
+	if err := ValidateStoredPath(m.Path); err != nil {
+		return "", err
+	}
+	return encode(m, mode, mk, MaxStoredPathLen)
+}
+
+func encode(m Meta, mode Mode, mk *tgcrypto.MasterKey, pathLimit int) (string, error) {
+	if mode != Plain && mode != Encrypted {
+		return "", fmt.Errorf("caption: unknown mode %v", mode)
 	}
 	if err := validateValues(m); err != nil {
 		return "", err
@@ -323,6 +354,15 @@ func Encode(m Meta, mode Mode, mk *tgcrypto.MasterKey) (string, error) {
 		ch:   m.ContentHash,
 		enc:  "0",
 	}
+	if m.Starred {
+		f.flags += "s"
+	}
+	if m.Archived {
+		f.flags += "a"
+	}
+	if m.Hidden {
+		f.flags += "h"
+	}
 	if m.Encrypted {
 		f.enc = "1"
 		if mode == Plain {
@@ -335,6 +375,9 @@ func Encode(m Meta, mode Mode, mk *tgcrypto.MasterKey) (string, error) {
 	}
 	if mk == nil {
 		return "", ErrKeyRequired
+	}
+	if len(encryptedPrefix)+base64.RawURLEncoding.EncodedLen(sealedOverhead+len(plain)) > CaptionLimit {
+		return "", &PathTooLongError{Len: len(m.Path), Limit: pathLimit}
 	}
 	return seal(plain, mk)
 }
@@ -421,6 +464,23 @@ func parsePlain(caption string) (Meta, error) {
 	}
 
 	m := Meta{Path: path, User: kv["u"], ID: kv["id"], PartHash: kv["ph"], ContentHash: kv["ch"]}
+	if flags, ok := kv["f"]; ok {
+		if flags == "" {
+			return Meta{}, fmt.Errorf("%w: f is empty", ErrMetaInvalid)
+		}
+		for _, flag := range flags {
+			switch {
+			case flag == 's' && !m.Starred:
+				m.Starred = true
+			case flag == 'a' && !m.Archived:
+				m.Archived = true
+			case flag == 'h' && !m.Hidden:
+				m.Hidden = true
+			default:
+				return Meta{}, fmt.Errorf("%w: invalid or repeated flag %q", ErrMalformed, flag)
+			}
+		}
+	}
 	if _, ok := kv["ch"]; ok && m.ContentHash == "" {
 		return Meta{}, fmt.Errorf("%w: ch is empty", ErrMetaInvalid)
 	}

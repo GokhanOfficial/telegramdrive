@@ -171,7 +171,7 @@ func Run(ctx context.Context, database *db.DB, storage tg.Storage, acct tg.Accou
 			continue
 		}
 		var parts []*document
-		chosenPath := first
+		latest := first
 		var offset int64
 		valid := true
 		for no := 1; no <= first.meta.Parts; no++ {
@@ -201,15 +201,20 @@ func Run(ctx context.Context, database *db.DB, storage tg.Storage, acct tg.Accou
 			}
 			offset = next
 			parts = append(parts, p)
-			if captionTime(p).After(captionTime(chosenPath)) {
-				chosenPath = p
+			if captionTime(p).After(captionTime(latest)) {
+				latest = p
 			}
 		}
 		if !valid || offset != first.meta.Size {
 			result.Skipped++
 			continue
 		}
-		first.meta.Path = chosenPath.meta.Path
+		// A caption sync can stop between parts. Use the same revision
+		// for all mutable metadata, leaving part-specific fields intact.
+		first.meta.Path = latest.meta.Path
+		first.meta.Starred = latest.meta.Starred
+		first.meta.Archived = latest.meta.Archived
+		first.meta.Hidden = latest.meta.Hidden
 		if first.meta.Encrypted && master == nil {
 			return result, errors.New("encrypted content requires a passphrase and a matching vault message")
 		}
@@ -360,9 +365,10 @@ func insert(ctx context.Context, d *db.DB, tx *sql.Tx, parts []*document, tops m
 		target = &parent
 	}
 	err = tx.QueryRowContext(ctx, d.Rebind(`INSERT INTO nodes
-		(uid,user_id,parent_id,name,kind,size,encrypted,enc_header,content_hash,created_at,modified_at)
-		VALUES (?,?,?,?,'file',?,?,?,NULLIF(?,''),?,?) ON CONFLICT DO NOTHING RETURNING id`),
-		m.ID, owner, target, segments[len(segments)-1], m.Size, m.Encrypted, first.header, m.ContentHash, now, time.Unix(m.MTime, 0).UTC()).Scan(&id)
+		(uid,user_id,parent_id,name,kind,size,encrypted,enc_header,content_hash,created_at,modified_at,is_starred,is_archived,is_hidden)
+		VALUES (?,?,?,?,'file',?,?,?,NULLIF(?,''),?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id`),
+		m.ID, owner, target, segments[len(segments)-1], m.Size, m.Encrypted, first.header, m.ContentHash, now, time.Unix(m.MTime, 0).UTC(),
+		m.Starred, m.Archived, m.Hidden).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return errCollision
 	}

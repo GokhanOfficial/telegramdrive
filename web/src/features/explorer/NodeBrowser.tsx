@@ -1,5 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDown, ArrowUp, CloudCheck, CloudCog, Lock, MoreVertical } from "lucide-react";
+import { Archive, ArrowDown, ArrowUp, CloudCheck, CloudCog, EyeOff, Lock, MoreVertical, Star } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -197,6 +197,7 @@ function ListRow<T extends BrowserNode>({ n, ctx, mobile }: { n: T; ctx: RowCtx<
               <span className="truncate" title={n.name}>
                 {n.name}
               </span>
+              <FlagMarks node={n} />
               {n.encrypted && n.kind === "file" && !mobile && (
                 <Lock className="size-3 shrink-0 text-ink-3" aria-label={t("details.encrypted")} />
               )}
@@ -233,6 +234,19 @@ function ListRow<T extends BrowserNode>({ n, ctx, mobile }: { n: T; ctx: RowCtx<
         <RowMenuButton entries={props.menuFor(targets)} name={n.name} />
       </div>
     </ContextMenu>
+  );
+}
+
+/** Subtle star / archived / hidden markers shown next to a name. */
+function FlagMarks({ node }: { node: DriveNode }) {
+  const { t } = useTranslation();
+  if (!node.is_starred && !node.is_archived && !node.is_hidden) return null;
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1">
+      {node.is_starred && <Star className="size-3.5 fill-amber-400 text-amber-400" aria-label={t("flags.starred")} />}
+      {node.is_archived && <Archive className="size-3 text-ink-3" aria-label={t("flags.archived")} />}
+      {node.is_hidden && <EyeOff className="size-3 text-ink-3" aria-label={t("flags.hidden")} />}
+    </span>
   );
 }
 
@@ -277,6 +291,7 @@ function FolderChip<T extends BrowserNode>({ n, ctx }: { n: T; ctx: RowCtx<T> })
         <span className="min-w-0 flex-1 truncate" title={n.name}>
           {n.name}
         </span>
+        <FlagMarks node={n} />
         <RowMenuButton entries={props.menuFor(targets)} name={n.name} />
       </div>
     </ContextMenu>
@@ -312,6 +327,7 @@ function FileCard<T extends BrowserNode>({ n, ctx }: { n: T; ctx: RowCtx<T> }) {
               {n.name}
             </div>
             <div className="mt-0.5 flex items-center gap-1.5 text-2xs text-ink-2 tabular">
+              <FlagMarks node={n} />
               <StatusIcon node={n} />
               {formatBytes(n.size, i18n.language)}
             </div>

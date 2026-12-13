@@ -1,9 +1,11 @@
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Archive,
   ArrowUpDown,
   ChevronRight,
   Clock3,
+  EyeOff,
   FolderPlus,
   FolderUp,
   HardDrive,
@@ -17,6 +19,7 @@ import {
   Search,
   Settings,
   Shield,
+  Star,
   Sun,
   Trash2,
   Upload,
@@ -193,6 +196,7 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
         <NavItem to="/files" end icon={<HardDrive />} label={t("nav.myFiles")} onNavigate={onNavigate} dropTarget />
         <FolderTree activeId={activeId} onNavigate={onNavigate} />
         <NavItem to="/recent" icon={<Clock3 />} label={t("nav.recent")} onNavigate={onNavigate} />
+        <NavItem to="/starred" icon={<Star />} label={t("nav.starred")} onNavigate={onNavigate} />
         <NavItem
           to="/transfers"
           icon={<ArrowUpDown />}
@@ -204,6 +208,8 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
             ) : null
           }
         />
+        <NavItem to="/archived" icon={<Archive />} label={t("nav.archived")} onNavigate={onNavigate} />
+        <NavItem to="/hidden" icon={<EyeOff />} label={t("nav.hidden")} onNavigate={onNavigate} />
         <NavItem to="/trash" icon={<Trash2 />} label={t("nav.trash")} onNavigate={onNavigate} />
         {user.role === "admin" && (
           <>

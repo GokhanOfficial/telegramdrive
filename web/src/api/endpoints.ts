@@ -22,6 +22,7 @@ import type {
   LocatedNode,
   LoginRequest,
   MeResponse,
+  NodeFlagsPatch,
   NodeKind,
   NodeWithPath,
   OIDCPendingSetup,
@@ -97,6 +98,7 @@ export const nodes = {
   move: (ids: Id[], target_id: Id) => post<{ nodes: DriveNode[] }>("/nodes/move", { ids, target_id }),
   copy: (ids: Id[], target_id: Id) => post<{ nodes: DriveNode[] }>("/nodes/copy", { ids, target_id }),
   trash: (ids: Id[]) => post<void>("/nodes/trash", { ids }),
+  setFlags: (ids: Id[], flags: NodeFlagsPatch) => post<{ nodes: DriveNode[] }>("/nodes/flags", { ids, ...flags }),
   /**
    * Overwrites a text file (up to 2 MiB). `expectedModified` makes the server
    * refuse with `edit_conflict` when the file changed since it was read.
@@ -111,6 +113,12 @@ export const nodes = {
     get<Page<LocatedNode>>("/search", { ...params, cursor, limit: 200 }, signal),
   recent: (cursor?: string | null, signal?: AbortSignal) =>
     get<Page<LocatedNode>>("/recent", { cursor, limit: 100 }, signal),
+  starred: (cursor?: string | null, signal?: AbortSignal) =>
+    get<Page<LocatedNode>>("/starred", { cursor, limit: 100 }, signal),
+  archived: (cursor?: string | null, signal?: AbortSignal) =>
+    get<Page<LocatedNode>>("/archived", { cursor, limit: 100 }, signal),
+  hidden: (cursor?: string | null, signal?: AbortSignal) =>
+    get<Page<LocatedNode>>("/hidden", { cursor, limit: 100 }, signal),
 };
 
 export const storage = {

@@ -13,7 +13,7 @@ import { SetupWizard } from "@/features/setup/SetupWizard";
 import { Shell } from "./Shell";
 import { meKey, setKeyLocked, useKeyLockSync, useMe } from "./session";
 import { ExplorerPage } from "@/features/explorer/ExplorerPage";
-import { RecentPage, SearchPage } from "@/features/explorer/FlatPages";
+import { ArchivedPage, HiddenPage, RecentPage, SearchPage, StarredPage } from "@/features/explorer/FlatPages";
 import { TrashPage } from "@/features/trash/TrashPage";
 import { TransfersPage } from "@/features/transfers/TransfersPage";
 import { BrandMark } from "@/components/Brand";
@@ -114,6 +114,9 @@ export function App() {
               <Route path="files" element={<ExplorerPage />} />
               <Route path="files/:id" element={<ExplorerPage />} />
               <Route path="recent" element={<RecentPage />} />
+              <Route path="starred" element={<StarredPage />} />
+              <Route path="archived" element={<ArchivedPage />} />
+              <Route path="hidden" element={<HiddenPage />} />
               <Route path="search" element={<SearchPage />} />
               <Route path="trash" element={<TrashPage />} />
               <Route path="transfers" element={<TransfersPage />} />

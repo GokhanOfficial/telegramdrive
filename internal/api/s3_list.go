@@ -65,7 +65,7 @@ func s3PageSize(q url.Values, name string, limit int) (int, error) {
 }
 
 func s3ListKeyValid(key string) bool {
-	if len(key) > caption.MaxPathLen() || !utf8.ValidString(key) {
+	if len(key) > caption.MaxStoredPathLen || !utf8.ValidString(key) {
 		return false
 	}
 	for _, r := range key {
@@ -109,7 +109,7 @@ func (d protocolDrive) s3ListObjects(w http.ResponseWriter, r *http.Request, q u
 		after = result.StartAfter
 		if q.Has("continuation-token") {
 			token := q.Get("continuation-token")
-			if len(token) > 8*caption.MaxPathLen() {
+			if len(token) > 8*caption.MaxStoredPathLen {
 				return s3Invalid
 			}
 			raw, err := base64.RawURLEncoding.DecodeString(token)

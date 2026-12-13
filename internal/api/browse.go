@@ -49,7 +49,7 @@ func (s *server) pathIncludingTrash(ctx context.Context, owner, parent int64) (s
 			return "", err
 		}
 		path = "/" + name + path
-		if err := caption.ValidatePath(path); err != nil {
+		if err := caption.ValidateStoredPath(path); err != nil {
 			return "", err
 		}
 		parent = 0
@@ -95,11 +95,20 @@ func (s *server) browse(mode string) sessionHandler {
 		base := " FROM nodes n WHERE n.user_id = ?"
 		args := []any{owner}
 		order := "n.modified_at DESC, n.id DESC"
-		if mode == "trash" {
+		switch mode {
+		case "trash":
 			base += " AND " + trashBrowseEntry
 			order = "n.trashed_at DESC, n.id DESC"
-		} else {
-			base += " AND n.trashed_at IS NULL"
+		case "hidden":
+			base += " AND n.trashed_at IS NULL AND n.is_hidden = TRUE"
+		default:
+			base += " AND n.trashed_at IS NULL AND n.is_hidden = FALSE"
+			switch mode {
+			case "starred":
+				base += " AND n.is_starred = TRUE"
+			case "archived":
+				base += " AND n.is_archived = TRUE"
+			}
 		}
 		ctx := r.Context()
 		var total int

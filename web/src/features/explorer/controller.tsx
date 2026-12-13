@@ -1,8 +1,11 @@
 import {
+  Archive,
+  ArchiveRestore,
   ClipboardPaste,
   Copy,
   Download,
   Eye,
+  EyeOff,
   FolderInput,
   FolderOpen,
   FolderPlus,
@@ -12,6 +15,8 @@ import {
   Pencil,
   Scissors,
   SquareCheck,
+  Star,
+  StarOff,
   Trash2,
   Upload,
 } from "lucide-react";
@@ -116,7 +121,29 @@ export function useBrowserController<T extends DriveNode>({
           onSelect: () => void paste({ id: one.id, name: one.name }),
         });
       }
+      const allStarred = targets.every((n) => n.is_starred);
+      const allArchived = targets.every((n) => n.is_archived);
+      const allHidden = targets.every((n) => n.is_hidden);
       entries.push(
+        "separator",
+        {
+          key: "star",
+          label: allStarred ? t("actions.unstar") : t("actions.star"),
+          icon: allStarred ? <StarOff className="size-4" /> : <Star className="size-4" />,
+          onSelect: () => void actions.setFlags(targets, { is_starred: !allStarred }),
+        },
+        {
+          key: "archive",
+          label: allArchived ? t("actions.unarchive") : t("actions.archive"),
+          icon: allArchived ? <ArchiveRestore className="size-4" /> : <Archive className="size-4" />,
+          onSelect: () => void actions.setFlags(targets, { is_archived: !allArchived }),
+        },
+        {
+          key: "hide",
+          label: allHidden ? t("actions.unhide") : t("actions.hide"),
+          icon: allHidden ? <Eye className="size-4" /> : <EyeOff className="size-4" />,
+          onSelect: () => void actions.setFlags(targets, { is_hidden: !allHidden }),
+        },
         "separator",
         { key: "details", label: t("actions.details"), icon: <Info className="size-4" />, shortcut: "I", onSelect: onToggleDetails },
         {

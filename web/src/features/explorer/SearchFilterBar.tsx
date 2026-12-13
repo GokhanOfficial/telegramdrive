@@ -6,7 +6,7 @@ import { Button, IconButton, Input, Select } from "@/components/ui/controls";
 import { cn } from "@/lib/cn";
 import { SEARCH_KINDS, SEARCH_SORTS, bytesToMib, defaultDir, hasActiveFilters, mibToBytes } from "./searchFilters";
 
-type Patch = Partial<Record<keyof SearchParams, string | number | undefined>>;
+type Patch = Partial<Record<keyof SearchParams, string | number | boolean | undefined>>;
 
 export function SearchFilterBar({
   value,
@@ -18,7 +18,7 @@ export function SearchFilterBar({
   onClear: () => void;
 }) {
   const { t } = useTranslation();
-  const hasMore = value.ext !== undefined || value.min_size !== undefined || value.max_size !== undefined || value.after !== undefined || value.before !== undefined;
+  const hasMore = value.ext !== undefined || value.min_size !== undefined || value.max_size !== undefined || value.after !== undefined || value.before !== undefined || value.starred === true || value.archived === true || value.include_hidden === true;
   const [moreOpen, setMoreOpen] = useState(hasMore);
   const [lastHasMore, setLastHasMore] = useState(hasMore);
   if (hasMore !== lastHasMore) {
@@ -108,9 +108,34 @@ export function SearchFilterBar({
           <LabeledInput label={t("search.filters.before")}>
             <Input type="date" value={value.before ?? ""} min={value.after} onChange={(e) => onChange({ before: e.target.value || undefined })} />
           </LabeledInput>
+          <div role="group" aria-label={t("search.filters.flags")} className="col-span-full flex flex-wrap gap-1.5">
+            <FlagChip label={t("search.filters.starred")} on={value.starred === true} onToggle={(v) => onChange({ starred: v || undefined })} />
+            <FlagChip label={t("search.filters.archived")} on={value.archived === true} onToggle={(v) => onChange({ archived: v || undefined })} />
+            <FlagChip
+              label={t("search.filters.includeHidden")}
+              on={value.include_hidden === true}
+              onToggle={(v) => onChange({ include_hidden: v || undefined })}
+            />
+          </div>
         </div>
       )}
     </div>
+  );
+}
+
+function FlagChip({ label, on, onToggle }: { label: string; on: boolean; onToggle: (v: boolean) => void }) {
+  return (
+    <button
+      type="button"
+      aria-pressed={on}
+      onClick={() => onToggle(!on)}
+      className={cn(
+        "h-7 rounded-full border px-3 text-xs font-medium transition-colors duration-100",
+        on ? "border-accent bg-accent-soft text-accent" : "border-line-strong text-ink-2 hover:bg-hover hover:text-ink",
+      )}
+    >
+      {label}
+    </button>
   );
 }
 

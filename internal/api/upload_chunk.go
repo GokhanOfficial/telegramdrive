@@ -523,7 +523,7 @@ func (s *server) publishPart(ctx context.Context, u upload, p *uploadPart, parts
 		return err
 	}
 	ph := fmt.Sprintf("%x", blake3.Sum256(p.StoredDigests))
-	c, err := s.encodeCaption(ctx, caption.Meta{Path: prefix + "/" + u.Name, User: username, ID: u.UID, Part: p.No, Parts: parts,
+	c, err := s.encodeUploadCaption(ctx, u, caption.Meta{Path: prefix + "/" + u.Name, User: username, ID: u.UID, Part: p.No, Parts: parts,
 		Offset: p.Offset, Size: u.Size, MTime: u.MTime.Unix(), PartHash: ph, Encrypted: u.Encrypted})
 	if err != nil {
 		return err

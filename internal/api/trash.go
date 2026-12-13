@@ -29,6 +29,10 @@ func selectionIDs(w http.ResponseWriter, r *http.Request) ([]int64, bool) {
 	if !decode(w, r, &body) {
 		return nil, false
 	}
+	return body.parseIDs(w)
+}
+
+func (body selection) parseIDs(w http.ResponseWriter) ([]int64, bool) {
 	ids := make([]int64, 0, len(body.IDs))
 	seen := make(map[int64]bool)
 	if len(body.IDs) == 0 || len(body.IDs) > 500 {

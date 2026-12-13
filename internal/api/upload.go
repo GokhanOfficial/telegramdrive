@@ -365,7 +365,11 @@ func (s *server) reserveUploadName(ctx context.Context, tx *sql.Tx, u upload, pa
 	if err != nil {
 		return err
 	}
-	if err := caption.ValidatePath(prefix + "/" + u.Name); err != nil {
+	validate := caption.ValidatePath
+	if u.Replace != nil {
+		validate = caption.ValidateStoredPath
+	}
+	if err := validate(prefix + "/" + u.Name); err != nil {
 		return err
 	}
 	n, err := s.childNode(ctx, tx, u.Owner, parent, u.Name)
@@ -389,13 +393,33 @@ func (s *server) reserveUploadName(ctx context.Context, tx *sql.Tx, u upload, pa
 	return err
 }
 
+// Include the destination flags in the initial post, even when a replacement
+// is published by a resumed copy. The final transaction reads them again so
+// concurrent flag changes are picked up by the normal caption sync.
+func (s *server) encodeUploadCaption(ctx context.Context, u upload, m caption.Meta) (string, error) {
+	if u.Replace != nil {
+		err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT is_starred, is_archived, is_hidden FROM nodes
+			WHERE user_id = ? AND id = ? AND trashed_at IS NULL`), u.Owner, *u.Replace).
+			Scan(&m.Starred, &m.Archived, &m.Hidden)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", errPrecondition
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return s.encodeCaption(ctx, m)
+}
+
 func (s *server) insertUploadedNode(ctx context.Context, tx *sql.Tx, u upload, hash string, now time.Time) (node, error) {
+	var previous node
 	if u.Replace != nil {
 		parent := int64(0)
 		if u.Parent != nil {
 			parent = *u.Parent
 		}
-		previous, err := s.childNode(ctx, tx, u.Owner, parent, u.Name)
+		var err error
+		previous, err = s.childNode(ctx, tx, u.Owner, parent, u.Name)
 		if errors.Is(err, sql.ErrNoRows) || (err == nil && nodeID(previous) != *u.Replace) {
 			return node{}, errPrecondition
 		}
@@ -419,9 +443,11 @@ func (s *server) insertUploadedNode(ctx context.Context, tx *sql.Tx, u upload, h
 	}
 	var id int64
 	err := tx.QueryRowContext(ctx, s.db.Rebind(`INSERT INTO nodes
-		(uid, user_id, parent_id, name, kind, size, mime, encrypted, enc_header, content_hash, created_at, modified_at, caption_rev, s3_etag)
-		VALUES (?, ?, ?, ?, 'file', ?, ?, ?, ?, ?, ?, ?, 1, NULLIF(?, '')) ON CONFLICT DO NOTHING RETURNING id`),
-		u.UID, u.Owner, u.Parent, u.Name, u.Size, u.MIME, u.Encrypted, u.Header, hash, now, u.MTime, u.S3ETag).Scan(&id)
+		(uid, user_id, parent_id, name, kind, size, mime, encrypted, enc_header, content_hash, created_at, modified_at, caption_rev, s3_etag,
+		is_starred, is_archived, is_hidden)
+		VALUES (?, ?, ?, ?, 'file', ?, ?, ?, ?, ?, ?, ?, 1, NULLIF(?, ''), ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id`),
+		u.UID, u.Owner, u.Parent, u.Name, u.Size, u.MIME, u.Encrypted, u.Header, hash, now, u.MTime, u.S3ETag,
+		previous.IsStarred, previous.IsArchived, previous.IsHidden).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return node{}, errNameConflict
 	}

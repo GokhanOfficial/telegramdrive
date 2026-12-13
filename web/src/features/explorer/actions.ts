@@ -4,11 +4,11 @@ import { useTranslation } from "react-i18next";
 import { isApiError } from "@/api/client";
 import { downloads, nodes, trash, uploads } from "@/api/endpoints";
 import { errorMessage } from "@/api/errors";
-import type { DriveNode, Id } from "@/api/types";
+import type { DriveNode, Id, NodeFlagsPatch } from "@/api/types";
 import { toast } from "@/components/ui/toast";
 
 /** Query keys touched by tree mutations; listing caches are cheap to refetch. */
-const TREE_KEYS = [["children"], ["tree"], ["node"], ["search"], ["recent"], ["trash"], ["me"], ["storage"]] as const;
+const TREE_KEYS = [["starred"], ["archived"], ["hidden"], ["children"], ["tree"], ["node"], ["search"], ["recent"], ["trash"], ["me"], ["storage"]] as const;
 
 export function useInvalidateTree() {
   const qc = useQueryClient();
@@ -189,9 +189,41 @@ export function useNodeActions() {
     [fail, invalidate],
   );
 
+  const setFlags = useCallback(
+    async (items: Pick<DriveNode, "id">[], flags: NodeFlagsPatch) => {
+      if (items.length === 0) return false;
+      const key =
+        flags.is_starred !== undefined
+          ? flags.is_starred
+            ? "starred"
+            : "unstarred"
+          : flags.is_archived !== undefined
+            ? flags.is_archived
+              ? "archived"
+              : "unarchived"
+            : flags.is_hidden
+              ? "hidden"
+              : "unhidden";
+      try {
+        await nodes.setFlags(
+          items.map((i) => i.id),
+          flags,
+        );
+        toast.success(t(`toast.flag.${key}`, { count: items.length }));
+        return true;
+      } catch (e) {
+        fail(e);
+        return false;
+      } finally {
+        invalidate();
+      }
+    },
+    [fail, invalidate, t],
+  );
+
   return useMemo(
-    () => ({ move, copy, moveToTrash, rename, mkdir, createFile, restore, invalidate }),
-    [move, copy, moveToTrash, rename, mkdir, createFile, restore, invalidate],
+    () => ({ setFlags, move, copy, moveToTrash, rename, mkdir, createFile, restore, invalidate }),
+    [setFlags, move, copy, moveToTrash, rename, mkdir, createFile, restore, invalidate],
   );
 }
 

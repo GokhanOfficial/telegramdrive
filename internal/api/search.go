@@ -98,8 +98,35 @@ func parseSearch(params url.Values) (searchQuery, string) {
 		}
 		result.args = append(result.args, before)
 	}
+	includeHidden := false
+	for _, key := range []string{"starred", "archived", "include_hidden"} {
+		if !params.Has(key) {
+			continue
+		}
+		if len(params[key]) != 1 {
+			return result, "invalid_query"
+		}
+		switch params.Get(key) {
+		case "false", "0":
+			continue
+		case "true", "1":
+			switch key {
+			case "starred":
+				result.where += " AND n.is_starred = TRUE"
+			case "archived":
+				result.where += " AND n.is_archived = TRUE"
+			case "include_hidden":
+				includeHidden = true
+			}
+		default:
+			return result, "invalid_query"
+		}
+	}
 	if result.where == "" {
 		return result, "invalid_search"
+	}
+	if !includeHidden {
+		result.where += " AND n.is_hidden = FALSE"
 	}
 	column, direction := "n.modified_at", " DESC"
 	if params.Has("sort") {

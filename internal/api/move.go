@@ -72,7 +72,7 @@ func (s *server) relocate(ctx context.Context, tx *sql.Tx, owner, id, target int
 			rows.Close()
 			return node{}, err
 		}
-		if err := caption.ValidatePath(prefix + "/" + name + suffix); err != nil {
+		if err := caption.ValidateStoredPath(prefix + "/" + name + suffix); err != nil {
 			rows.Close()
 			return node{}, err
 		}
@@ -126,36 +126,6 @@ func relocationError(w http.ResponseWriter, r *http.Request, err error) {
 	default:
 		failed(w, r, err)
 	}
-}
-
-func (s *server) rename(w http.ResponseWriter, r *http.Request, u user, _ string) {
-	var body struct {
-		Name string `json:"name"`
-	}
-	if !decode(w, r, &body) {
-		return
-	}
-	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil || id <= 0 || caption.ValidateName(body.Name) != nil {
-		problem(w, http.StatusBadRequest, "invalid_path", "Invalid node or name")
-		return
-	}
-	owner, _ := strconv.ParseInt(u.ID, 10, 64)
-	ctx := r.Context()
-	var n node
-	err = s.db.InTx(ctx, func(tx *sql.Tx) error {
-		if err := s.lockTree(ctx, tx, owner); err != nil {
-			return err
-		}
-		var err error
-		n, err = s.relocate(ctx, tx, owner, id, -1, body.Name)
-		return err
-	})
-	if err != nil {
-		relocationError(w, r, err)
-		return
-	}
-	respond(w, http.StatusOK, n)
 }
 
 func (s *server) move(w http.ResponseWriter, r *http.Request, u user, _ string) {

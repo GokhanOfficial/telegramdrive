@@ -22,6 +22,9 @@ type node struct {
 	Size       int64     `json:"size"`
 	MIME       string    `json:"mime"`
 	Encrypted  bool      `json:"encrypted"`
+	IsStarred  bool      `json:"is_starred"`
+	IsArchived bool      `json:"is_archived"`
+	IsHidden   bool      `json:"is_hidden"`
 	Status     string    `json:"status"`
 	PartCount  int       `json:"part_count"`
 	Created    time.Time `json:"created_at"`
@@ -41,10 +44,10 @@ type queryer interface {
 }
 
 const nodeFields = `n.id, n.uid, n.parent_id, n.name, n.kind, n.size, COALESCE(n.mime, ''),
-	n.encrypted, n.created_at, n.modified_at, n.content_hash, COALESCE(n.s3_etag, ''),
+	n.encrypted, n.is_starred, n.is_archived, n.is_hidden, n.created_at, n.modified_at, n.content_hash, COALESCE(n.s3_etag, ''),
 	(SELECT COUNT(*) FROM file_parts p WHERE p.node_id = n.id),
 	EXISTS (SELECT 1 FROM file_parts p WHERE p.node_id = n.id AND p.caption_rev_applied < n.caption_rev),
-	EXISTS (SELECT 1 FROM nodes c WHERE c.parent_id = n.id AND c.kind = 'dir' AND c.trashed_at IS NULL)`
+	EXISTS (SELECT 1 FROM nodes c WHERE c.parent_id = n.id AND c.kind = 'dir' AND c.trashed_at IS NULL AND c.is_hidden = FALSE)`
 
 func scanNode(row interface{ Scan(...any) error }) (node, error) {
 	var n node
@@ -52,7 +55,7 @@ func scanNode(row interface{ Scan(...any) error }) (node, error) {
 	var parent *int64
 	var pending bool
 	err := row.Scan(&id, &n.UID, &parent, &n.Name, &n.Kind, &n.Size, &n.MIME,
-		&n.Encrypted, &n.Created, &n.Modified, &n.Hash, &n.S3ETag, &n.PartCount, &pending, &n.HasSubdirs)
+		&n.Encrypted, &n.IsStarred, &n.IsArchived, &n.IsHidden, &n.Created, &n.Modified, &n.Hash, &n.S3ETag, &n.PartCount, &pending, &n.HasSubdirs)
 	n.ID = strconv.FormatInt(id, 10)
 	parentID := "0"
 	if parent != nil {
@@ -85,7 +88,7 @@ func (s *server) ancestors(ctx context.Context, q queryer, owner, parent int64) 
 			return nil, "", err
 		}
 		path = "/" + ancestor.Name + path
-		if err := caption.ValidatePath(path); err != nil {
+		if err := caption.ValidateStoredPath(path); err != nil {
 			return nil, "", err
 		}
 		reversed = append(reversed, ancestor)
@@ -112,7 +115,7 @@ func (s *server) getNode(w http.ResponseWriter, r *http.Request, u user, _ strin
 	ctx := r.Context()
 	if id == 0 {
 		err = s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT created_at,
-			EXISTS (SELECT 1 FROM nodes WHERE user_id = users.id AND parent_id IS NULL AND kind = 'dir' AND trashed_at IS NULL)
+			EXISTS (SELECT 1 FROM nodes WHERE user_id = users.id AND parent_id IS NULL AND kind = 'dir' AND trashed_at IS NULL AND is_hidden = FALSE)
 			FROM users WHERE id = ?`), owner).Scan(&n.Created, &n.HasSubdirs)
 		n.Modified = n.Created
 	} else {
@@ -261,7 +264,7 @@ func (s *server) children(w http.ResponseWriter, r *http.Request, u user, _ stri
 		failed(w, r, err)
 		return
 	}
-	where := " FROM nodes n WHERE n.user_id = ? AND n.trashed_at IS NULL"
+	where := " FROM nodes n WHERE n.user_id = ? AND n.trashed_at IS NULL AND n.is_hidden = FALSE"
 	args := []any{owner}
 	if parent == 0 {
 		where += " AND n.parent_id IS NULL"

@@ -200,11 +200,11 @@ func (s *server) encodeCaption(ctx context.Context, m caption.Meta) (string, err
 		return "", err
 	}
 	if settingValue(defs, "caption-mode", "plain") == "plain" {
-		return caption.Encode(m, caption.Plain, nil)
+		return caption.EncodeStored(m, caption.Plain, nil)
 	}
 	key, err := s.masterKey()
 	if err != nil {
 		return "", err
 	}
-	return caption.Encode(m, caption.Encrypted, &key)
+	return caption.EncodeStored(m, caption.Encrypted, &key)
 }

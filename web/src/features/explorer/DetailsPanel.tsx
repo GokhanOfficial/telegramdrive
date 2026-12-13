@@ -1,16 +1,17 @@
 import { useQuery } from "@tanstack/react-query";
-import { Check, CloudCheck, CloudCog, Copy, ExternalLink, FileText, Lock, LockOpen, X } from "lucide-react";
+import { Archive, ArchiveRestore, Check, CloudCheck, CloudCog, Copy, Eye, EyeOff, ExternalLink, FileText, Lock, LockOpen, Star, StarOff, X } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { nodes } from "@/api/endpoints";
 import { errorMessage } from "@/api/errors";
 import type { DriveNode, TelegramPart } from "@/api/types";
 import { FileIcon } from "@/components/FileIcon";
-import { Badge, IconButton, Notice, Spinner } from "@/components/ui/controls";
+import { Badge, Button, IconButton, Notice, Spinner } from "@/components/ui/controls";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/overlays";
 import { cn } from "@/lib/cn";
 import { formatBytes, formatDateTime, formatNumber } from "@/lib/format";
 import { fileKind } from "@/lib/fileKind";
+import { useNodeActions } from "./actions";
 
 function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -102,6 +103,46 @@ function DetailsTab({ node, location, childCount }: { node: DriveNode; location:
         </>
       )}
     </dl>
+  );
+}
+
+/** Quick star / archive / hide toggles for one live node. */
+function FlagActions({ node }: { node: DriveNode }) {
+  const { t } = useTranslation();
+  const actions = useNodeActions();
+  const starred = Boolean(node.is_starred);
+  const archived = Boolean(node.is_archived);
+  const hidden = Boolean(node.is_hidden);
+  return (
+    <div className="flex flex-wrap gap-1.5 px-4 pb-3">
+      <Button
+        size="sm"
+        variant="quiet"
+        aria-pressed={starred}
+        icon={starred ? <StarOff className="size-3.5" /> : <Star className="size-3.5" />}
+        onClick={() => void actions.setFlags([node], { is_starred: !starred })}
+      >
+        {starred ? t("actions.unstar") : t("actions.star")}
+      </Button>
+      <Button
+        size="sm"
+        variant="quiet"
+        aria-pressed={archived}
+        icon={archived ? <ArchiveRestore className="size-3.5" /> : <Archive className="size-3.5" />}
+        onClick={() => void actions.setFlags([node], { is_archived: !archived })}
+      >
+        {archived ? t("actions.unarchive") : t("actions.archive")}
+      </Button>
+      <Button
+        size="sm"
+        variant="quiet"
+        aria-pressed={hidden}
+        icon={hidden ? <Eye className="size-3.5" /> : <EyeOff className="size-3.5" />}
+        onClick={() => void actions.setFlags([node], { is_hidden: !hidden })}
+      >
+        {hidden ? t("actions.unhide") : t("actions.hide")}
+      </Button>
+    </div>
   );
 }
 
@@ -226,6 +267,7 @@ export function DetailsBody({ target, onClose }: { target: DetailsTarget; onClos
           </IconButton>
         )}
       </div>
+      {target.selectionCount <= 1 && node && node.id !== "0" && <FlagActions node={node} />}
       {target.selectionCount <= 1 && node && (
         <Tabs value={node.kind === "file" ? tab : "details"} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col">
           <TabsList className="px-4">

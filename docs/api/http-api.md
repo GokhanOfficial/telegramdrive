@@ -189,9 +189,10 @@ Devices settings.
 | Method and path | Input and result |
 | --- | --- |
 | GET `/nodes/{id}` | Returns the node and its ancestor `path`. |
-| GET `/nodes/{id}/children` | Lists children with `sort=name\|modified\|size`, `order=asc\|desc`, optional `kind`, `limit`, and `cursor`. |
+| GET `/nodes/{id}/children` | Lists visible children with `sort=name\|modified\|size`, `order=asc\|desc`, optional `kind`, `limit`, and `cursor`. |
 | POST `/nodes` | Creates a directory using `parent_id`, `name`, and optional `exist_ok`. |
-| PATCH `/nodes/{id}` | Renames a node using `name`. |
+| PATCH `/nodes/{id}` | Updates any combination of `name`, `is_starred`, `is_archived`, and `is_hidden`. Returns the updated node. |
+| POST `/nodes/flags` | Sets one or more flags on `ids` atomically and returns `{nodes}` in request order. |
 | POST `/nodes/move` | Moves `ids` to the directory `target_id` and returns `{nodes}`. |
 | POST `/nodes/copy` | Copies `ids` to the directory `target_id` and returns `{nodes}`. Copied folders populate through background jobs. |
 | POST `/nodes/trash` | Trashes `ids` and their descendants. |
@@ -199,8 +200,11 @@ Devices settings.
 | PUT `/nodes/{id}/content` | Replaces file content with 0–2 MiB of raw bytes and returns the new node. |
 | GET `/nodes/{id}/telegram` | Returns actual Telegram document names, captions, and message IDs for a file. |
 | GET `/zip?ids=…` | Downloads a streaming ZIP of comma-separated node IDs. |
-| GET `/search?q=…` | Finds nodes by name (ASCII case-insensitive) and optional filters (`kind=photo\|video\|audio\|document\|archive`, `ext`, `min_size`, `max_size`, `after`, `before`, `sort=modified_at\|name\|size`, `dir=asc\|desc`, `limit`, `cursor`). At least `q` or one filter is required. Date-only `after`/`before` (`YYYY-MM-DD`) are interpreted in UTC (`before` inclusive of the whole day); RFC 3339 timestamps are inclusive in UTC. Validation errors return `400` (`invalid_search`, `invalid_kind`, `invalid_ext`, `invalid_size`, `invalid_date`, `invalid_sort`, `invalid_dir`). |
-| GET `/recent` | Lists recently modified nodes and their parent paths. |
+| GET `/search?q=…` | Finds nodes by name (ASCII case-insensitive) and optional filters (`kind=photo\|video\|audio\|document\|archive`, `ext`, `min_size`, `max_size`, `after`, `before`, `starred`, `archived`, `include_hidden`, `sort=modified_at\|name\|size`, `dir=asc\|desc`, `limit`, `cursor`). At least `q` or one filter is required. Date-only `after`/`before` (`YYYY-MM-DD`) are interpreted in UTC (`before` inclusive of the whole day); RFC 3339 timestamps are inclusive in UTC. Validation errors return `400` (`invalid_search`, `invalid_kind`, `invalid_ext`, `invalid_size`, `invalid_date`, `invalid_sort`, `invalid_dir`, `invalid_query`). |
+| GET `/recent` | Lists recently modified visible nodes and their parent paths. |
+| GET `/starred` | Lists visible starred nodes and their parent paths. |
+| GET `/archived` | Lists visible archived nodes and their parent paths. |
+| GET `/hidden` | Lists hidden nodes and their parent paths. |
 | GET `/trash` | Lists trashed roots, original paths and scheduled purge times. |
 | POST `/trash/restore` | Restores `ids` to their original parent and returns `{nodes}`. |
 | POST `/trash/delete`, `/trash/empty` | Queues permanent Telegram message deletion. Delete takes `ids`. |
@@ -210,6 +214,35 @@ until it is null. During caption synchronization, file nodes report
 `status:"caption_pending"`. A copy uses a new logical file ID but retains
 the original Telegram document filename, as dictated by Telegram's copy
 operation.
+
+### Node flags and visibility
+
+Each node has three independent booleans, `is_starred`, `is_archived` and
+`is_hidden`, all initially false. Both mutation endpoints require
+`X-TGD-CSRF: 1`. Omitted fields keep their values. For example,
+`PATCH /api/nodes/42` accepts `{"name":"notes.md","is_starred":true}`.
+To unhide multiple items, send `{"ids":["42","43"],"is_hidden":false}`
+to `POST /api/nodes/flags`. An empty patch or a batch without flags returns
+`400 invalid_request`. A batch requires 1–500 distinct positive node IDs
+(`400 invalid_selection` for the count, `400 invalid_id` for a bad or repeated
+ID). A missing, trashed or other user's node returns `404 not_found` and
+rolls back the entire change.
+
+`GET /api/starred`, `GET /api/archived` and `GET /api/hidden` accept
+`limit` and `cursor` and sort by modification time, then ID, newest first.
+All three exclude trash. Archiving leaves items in their original folders.
+Hiding removes the flagged node from folder listings, `has_subdirs`,
+recent, starred, archived and default search results. Flags apply to each
+node individually. Hiding does not change access permissions and affects
+web/API listings only; WebDAV, S3 and ZIP always expose the full tree. The owner
+can still use `GET /api/nodes/{id}` and access content directly. Copies start
+unflagged; moves, trash/restore and editor saves preserve existing flags.
+
+`GET /api/search` accepts `starred`, `archived` and `include_hidden` as
+`true`, `false`, `1` or `0`. Invalid values return `400 invalid_query`.
+A true `starred` or `archived` filter can replace `q`. Both together require
+both flags. False leaves that filter off. `include_hidden=true` expands
+another search to include hidden matches and cannot be used alone.
 
 ## Saving editor changes
 
@@ -222,9 +255,9 @@ stale edits, send the original `modified_at` as `X-TGD-Expected-Modified`
 trashed or other users' nodes return `404 not_found`.
 
 A successful save returns `200 OK` with the node object directly. Use its
-**new ID** and `modified_at` for subsequent requests. The parent, name and
-MIME type stay the same. Publication atomically replaces the old node and
-queues permanent deletion of its Telegram messages. Both versions count
+**new ID** and `modified_at` for subsequent requests. The parent, name,
+MIME type and all three flags stay the same. Publication atomically replaces
+the old node and queues permanent deletion of its Telegram messages. Both versions count
 toward quota until cleanup. The body is buffered in memory and uses the
 normal upload encryption and hash pipeline. Bodies over 2 MiB return
 `413 payload_too_large`, insufficient quota returns `413 quota_exceeded`,

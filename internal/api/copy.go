@@ -419,7 +419,7 @@ func (s *server) copyUpload(ctx context.Context, u upload) (*node, error) {
 		if u.ContentHash != nil {
 			meta.ContentHash = *u.ContentHash
 		}
-		text, err := s.encodeCaption(ctx, meta)
+		text, err := s.encodeUploadCaption(ctx, u, meta)
 		if err != nil {
 			return nil, err
 		}
@@ -700,7 +700,7 @@ func (s *server) prepareCopies(ctx context.Context, tx *sql.Tx, owner, dest int6
 				continue
 			}
 			suffix := suffixes[entry.oldParent] + "/" + entry.Name
-			if err := caption.ValidatePath(prefix + suffix); err != nil {
+			if err := caption.ValidateStoredPath(prefix + suffix); err != nil {
 				return err
 			}
 			suffixes[entry.id] = suffix

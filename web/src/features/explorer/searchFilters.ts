@@ -6,6 +6,12 @@ export const MIB = 1024 * 1024;
 
 /** Keys owned by the filter bar (everything in the URL except `q`). */
 const FILTER_KEYS = ["kind", "ext", "min_size", "max_size", "after", "before"] as const;
+/** Boolean URL flags; `include_hidden` only widens results, so it is not an "active filter". */
+const FLAG_KEYS = ["starred", "archived", "include_hidden"] as const;
+
+function flag(v: string | null): true | undefined {
+  return v === "true" || v === "1" ? true : undefined;
+}
 const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 
@@ -63,6 +69,9 @@ export function parseSearchParams(p: URLSearchParams): SearchParams {
   if (after) out.after = after;
   const before = date(p.get("before"));
   if (before) out.before = before;
+  if (flag(p.get("starred"))) out.starred = true;
+  if (flag(p.get("archived"))) out.archived = true;
+  if (flag(p.get("include_hidden"))) out.include_hidden = true;
   const sort = p.get("sort");
   if (sort && (SEARCH_SORTS as readonly string[]).includes(sort)) out.sort = sort as SearchSortKey;
   const dir = p.get("dir");
@@ -72,7 +81,7 @@ export function parseSearchParams(p: URLSearchParams): SearchParams {
 
 /** True when any filter (not q, sort or dir) narrows the results. */
 export function hasActiveFilters(s: SearchParams): boolean {
-  return FILTER_KEYS.some((k) => s[k] !== undefined);
+  return FILTER_KEYS.some((k) => s[k] !== undefined) || s.starred === true || s.archived === true;
 }
 
 /** Direction the server applies when `dir` is omitted. */
@@ -86,11 +95,12 @@ export function defaultDir(sort: SearchSortKey | undefined): SortOrder {
  */
 export function patchSearchParams(
   current: URLSearchParams,
-  patch: Partial<Record<keyof SearchParams, string | number | undefined>>,
+  patch: Partial<Record<keyof SearchParams, string | number | boolean | undefined>>,
 ): URLSearchParams {
   const next = new URLSearchParams(current);
   for (const [k, v] of Object.entries(patch)) {
-    if (v === undefined || v === "") next.delete(k);
+    if (v === undefined || v === "" || v === false) next.delete(k);
+    else if (v === true) next.set(k, "true");
     else next.set(k, String(v));
   }
   const parsed = parseSearchParams(next);
@@ -103,6 +113,7 @@ export function patchSearchParams(
 export function clearFilterParams(current: URLSearchParams): URLSearchParams {
   const next = new URLSearchParams(current);
   for (const k of FILTER_KEYS) next.delete(k);
+  for (const k of FLAG_KEYS) next.delete(k);
   return next;
 }
 

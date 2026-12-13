@@ -86,3 +86,30 @@ describe("size conversion", () => {
     expect(bytesToMib(undefined)).toBe("");
   });
 });
+
+describe("organisation flags", () => {
+  it("parses true/1 and drops everything else", () => {
+    expect(parseSearchParams(p("starred=true&archived=1&include_hidden=true"))).toEqual({
+      starred: true,
+      archived: true,
+      include_hidden: true,
+    });
+    expect(parseSearchParams(p("starred=false&archived=yes&include_hidden="))).toEqual({});
+  });
+
+  it("starred and archived are active filters, include_hidden alone is not", () => {
+    expect(hasActiveFilters({ starred: true })).toBe(true);
+    expect(hasActiveFilters({ archived: true })).toBe(true);
+    expect(hasActiveFilters({ include_hidden: true })).toBe(false);
+  });
+
+  it("patches booleans in and out of the URL and clears them", () => {
+    const on = patchSearchParams(p("q=a"), { starred: true, include_hidden: true });
+    expect(on.get("starred")).toBe("true");
+    expect(on.get("include_hidden")).toBe("true");
+    const off = patchSearchParams(on, { starred: undefined });
+    expect(off.has("starred")).toBe(false);
+    const cleared = clearFilterParams(on);
+    expect(cleared.toString()).toBe("q=a");
+  });
+});

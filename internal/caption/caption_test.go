@@ -53,6 +53,7 @@ func worstMeta(path string) Meta {
 		PartHash:    strings.Repeat("e", 64),
 		ContentHash: strings.Repeat("d", 64),
 		Encrypted:   true,
+		Starred:     true, Archived: true, Hidden: true,
 	}
 }
 
@@ -539,5 +540,62 @@ func TestEncodeRejectsInvalidMeta(t *testing.T) {
 	}
 	if _, err := Encode(sampleMeta(), Mode(7), mk); err == nil {
 		t.Error("unknown mode accepted")
+	}
+}
+
+func TestCaptionFlags(t *testing.T) {
+	mk := testKey(t)
+	for _, flags := range []string{"", "s", "ah", "sah"} {
+		m := sampleMeta()
+		m.Starred = strings.Contains(flags, "s")
+		m.Archived = strings.Contains(flags, "a")
+		m.Hidden = strings.Contains(flags, "h")
+		for _, mode := range []Mode{Plain, Encrypted} {
+			c, err := Encode(m, mode, mk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == Plain && flags != "" {
+				if !strings.HasSuffix(c, " f="+flags) {
+					t.Fatalf("noncanonical flags: %q", c)
+				}
+			} else if strings.Contains(c, " f=") {
+				t.Fatalf("unexpected plaintext flags: %q", c)
+			}
+			if got, err := Parse(c, mk); err != nil || got != m {
+				t.Fatalf("mode %v, flags %q: got %+v, %v", mode, flags, got, err)
+			}
+		}
+	}
+	legacy, err := Encode(sampleMeta(), Plain, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, err := Parse(legacy+" f=has", nil); err != nil || !m.Starred || !m.Archived || !m.Hidden {
+		t.Fatalf("unordered flags: %+v, %v", m, err)
+	}
+	for _, flags := range []string{"", "ss", "aha", "hh", "sx", "S", "s f=a"} {
+		if _, err := Parse(legacy+" f="+flags, nil); !errors.Is(err, ErrMalformed) && !errors.Is(err, ErrMetaInvalid) {
+			t.Errorf("invalid flags %q: %v", flags, err)
+		}
+	}
+}
+
+func TestStoredPathBeforeFlags(t *testing.T) {
+	m := sampleMeta()
+	m.Path = asciiPath(413)
+	m.Starred, m.Archived, m.Hidden = true, true, true
+	mk := testKey(t)
+	for _, mode := range []Mode{Plain, Encrypted} {
+		c, err := EncodeStored(m, mode, mk)
+		if err != nil || u16(c) > CaptionLimit {
+			t.Fatalf("legacy path in %v: %d units, %v", mode, u16(c), err)
+		}
+		if got, err := Parse(c, mk); err != nil || got != m {
+			t.Fatalf("legacy path in %v: %+v, %v", mode, got, err)
+		}
+	}
+	if _, err := EncodeStored(worstMeta(m.Path), Encrypted, mk); !errors.Is(err, ErrPathTooLong) {
+		t.Fatalf("oversized encrypted caption: %v", err)
 	}
 }

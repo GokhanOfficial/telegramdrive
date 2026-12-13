@@ -89,12 +89,13 @@ Core tables:
 ```
 - Line 1: full virtual path. Line 2: versioned machine line (`#tgd1`).
 - In plain-caption mode, `ch` is omitted for encrypted files so plaintext identity is not leaked in captions.
+- Optional `f=` lists file flags in the order `s` (starred), `a` (archived), `h` (hidden). No flags means no field. Recovery takes flags and path from the latest part caption. Directory flags only exist in the database.
 - Encrypted caption mode seals line 1 + line 2 with the master key as `#tgd1e <base64>`.
-- Path byte limits enforce the stricter encrypted-caption budget in both modes so switching modes never strands existing paths.
+- New paths allow 407 UTF-8 bytes, reserving room for all three flags in encrypted mode. Legacy paths up to 413 bytes remain readable. Sync checks the actual encrypted length before publishing.
 - Zero-byte files and empty folders have no Telegram message; they live in the database (requiring DB backups to preserve).
 
 ### 6.3 Caption sync
-Rename and move operations bump `caption_rev` atomically in SQL. A coalescing background worker edits Telegram captions where `caption_rev_applied < nodes.caption_rev`, keeping renames restart-safe.
+Renames, moves and file flag changes bump `caption_rev` atomically in SQL. A coalescing background worker edits Telegram captions where `caption_rev_applied < nodes.caption_rev`, keeping renames restart-safe.
 
 ### 6.4 Content hash, part hash & routing
 - **Content hash (`ch`):** BLAKE3 over the concatenated BLAKE3 digests of consecutive 8 MiB plaintext segments (computable in parallel in the browser WASM worker and on the server).

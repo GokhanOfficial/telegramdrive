@@ -13,6 +13,7 @@ import {
   List,
   MoreHorizontal,
   PanelRight,
+  Send,
   Trash2,
   Upload,
   UploadCloud,
@@ -240,6 +241,11 @@ export function ExplorerPage() {
             {!needsStorage && (
               <Button icon={<FilePlus className="size-4" />} onClick={ctl.openNewNote}>
                 {t("nav.newNote")}
+              </Button>
+            )}
+            {!needsStorage && (
+              <Button icon={<Send className="size-4" />} onClick={() => commands.emit("telegram-import")}>
+                {t("nav.telegramImport")}
               </Button>
             )}
           </>

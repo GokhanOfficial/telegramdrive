@@ -21,6 +21,11 @@ import type {
   DriveCredential,
   DriveNode,
   Id,
+  ImportChatFile,
+  ImportDialog,
+  ImportItem,
+  ImportSession,
+  ImportSources,
   Invite,
   Job,
   JobState,
@@ -39,6 +44,8 @@ import type {
   SearchParams,
   SetupStatus,
   Setting,
+  StartAccountImportRequest,
+  StartBotImportRequest,
   SettingValue,
   SortKey,
   SortOrder,
@@ -162,6 +169,30 @@ export const uploads = {
   create: (body: CreateUploadRequest) => post<CreateUploadResponse>("/uploads", body),
   status: (id: Id) => get<UploadStatus>(`/uploads/${id}`),
   cancel: (id: Id) => del(`/uploads/${id}`),
+};
+
+/** Importing files into the drive from Telegram (bot forward window or a chat of a user account). */
+export const imports = {
+  sources: (signal?: AbortSignal) => get<ImportSources>("/imports/sources", undefined, signal),
+  dialogs: (accountId: Id, limit = 50, signal?: AbortSignal) =>
+    get<{ dialogs: ImportDialog[] }>(`/imports/accounts/${encodeURIComponent(accountId)}/dialogs`, { limit }, signal),
+  chatFiles: (
+    accountId: Id,
+    chatId: string,
+    q: { access_hash: string; offset_id?: string | number; limit?: number },
+    signal?: AbortSignal,
+  ) =>
+    get<{ files: ImportChatFile[] }>(
+      `/imports/accounts/${encodeURIComponent(accountId)}/chats/${encodeURIComponent(chatId)}/files`,
+      { access_hash: q.access_hash, offset_id: q.offset_id ?? 0, limit: q.limit ?? 50 },
+      signal,
+    ),
+  startBot: (body: StartBotImportRequest) => post<ImportSession>("/imports/bot", body),
+  startAccount: (body: StartAccountImportRequest) => post<ImportSession>("/imports/account", body),
+  list: (signal?: AbortSignal) => get<{ sessions: ImportSession[] }>("/imports", undefined, signal),
+  get: (id: Id, signal?: AbortSignal) =>
+    get<{ session: ImportSession; items: ImportItem[] }>(`/imports/${encodeURIComponent(id)}`, undefined, signal),
+  cancel: (id: Id) => post<ImportSession>(`/imports/${encodeURIComponent(id)}/cancel`),
 };
 
 export const accounts = {

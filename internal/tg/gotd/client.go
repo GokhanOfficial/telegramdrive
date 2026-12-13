@@ -89,10 +89,11 @@ const (
 // client per account, started on first use and stopped when idle. It is safe
 // for concurrent use.
 type Storage struct {
-	cfg   Config
-	creds CredentialSource
-	log   *slog.Logger
-	peers peerCache
+	inboxes map[tg.AccountID]*botInbox // guarded by mu
+	cfg     Config
+	creds   CredentialSource
+	log     *slog.Logger
+	peers   peerCache
 
 	mu          sync.Mutex
 	proxyConfig ProxyConfig
@@ -353,6 +354,7 @@ func (s *Storage) Forget(id tg.AccountID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.revoked, id)
+	delete(s.inboxes, id)
 	if a := s.accounts[id]; a != nil {
 		s.retireLocked(a)
 	} else {
@@ -399,6 +401,11 @@ func (s *Storage) stopIdle() {
 			return
 		case now := <-t.C:
 			s.mu.Lock()
+			for id, box := range s.inboxes {
+				if now.Unix() > max(box.until+60, box.retain) {
+					delete(s.inboxes, id)
+				}
+			}
 			for _, a := range s.accounts {
 				select {
 				case <-a.ready:

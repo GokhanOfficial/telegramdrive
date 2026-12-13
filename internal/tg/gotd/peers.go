@@ -79,6 +79,7 @@ func (c *peerCache) learnUpdates(acct tg.AccountID, u tdtg.UpdatesClass) {
 // handleUpdates is the update handler of bot clients.
 func (s *Storage) handleUpdates(acct tg.AccountID, u tdtg.UpdatesClass) {
 	s.peers.learnUpdates(acct, u)
+	s.captureInbox(acct, u)
 }
 
 // inputChannel returns the channel as the account may address it.

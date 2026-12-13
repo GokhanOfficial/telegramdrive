@@ -432,6 +432,70 @@ writes, accounts for existing files, and trims them to the configured limits. Mi
 fall back to Telegram. If a write cannot stay within the limits, the
 download continues without storing that window.
 
+## Telegram imports
+
+All routes require a session. Send `X-TGD-CSRF: 1` on POST. Only enabled
+accounts owned by the caller can be selected. Keep Telegram chat IDs and
+access hashes as signed decimal strings and use them with the same account.
+Both listing endpoints default to 50 entries and accept limits from 1 to 100.
+
+| Method and path | Input and result |
+| --- | --- |
+| GET `/api/imports/sources` | Returns `{"encryption_enabled":true,"vault_locked":false,"bots":[{"id":"1","label":"Drive","username":"drive_bot"}],"accounts":[{"id":"2","label":"Personal","username":"alice"}]}`. |
+| GET `/api/imports/accounts/{id}/dialogs?limit=50` | User account only. Returns `{"dialogs":[{"chat_id":"123","access_hash":"456","kind":"saved","title":"Saved Messages","username":"alice"}]}`. The other kinds are `user`, `group` and `channel`. |
+| GET `/api/imports/accounts/{id}/chats/{chatId}/files?access_hash=456&offset_id=0&limit=50` | User account only. Returns `{"files":[{"message_id":"101","chat_id":"123","access_hash":"456","filename":"doc.pdf","mime":"application/pdf","size":1024,"date":"2026-12-13T10:00:00Z"}]}`. For older files, pass the last message ID as the exclusive offset. |
+| POST `/api/imports/bot` | Send `{"account_id":"1","target_parent_id":"0","encrypt":true}`. Returns HTTP 201 and a listening session. Forward files in a private message to the selected bot within five minutes. |
+| POST `/api/imports/account` | Send `{"account_id":"2","chat_id":"123","access_hash":"456","chat_title":"Docs","target_parent_id":"0","encrypt":true,"files":[{"message_id":"101","filename":"doc.pdf","mime":"application/pdf","size":1024}]}`. Select 1–200 files from one chat. Returns HTTP 201 and a queued session. |
+| GET `/api/imports` | Returns `{"sessions":[ImportSession]}` with the caller's 50 newest sessions first. |
+| GET `/api/imports/{id}` | Refreshes a listening bot immediately and returns `{"session":ImportSession,"items":[ImportItem]}` in queue order. The server also polls every 15 seconds. |
+| POST `/api/imports/{id}/cancel` | No body required. Returns the updated session. Only listening or queued sessions can be cancelled (otherwise HTTP 409). Queued items become skipped. An in-flight transfer can finish. |
+
+Creation and cancellation return an `ImportSession` directly.
+
+```json
+{
+  "id": "7", "mode": "account", "account_id": "2", "bot_username": "",
+  "target_parent_id": "0", "target_path": "/", "encrypt": true,
+  "source_chat_title": "Docs", "state": "queued", "expires_at": null,
+  "last_error": "", "created_at": "2026-12-13T10:01:00Z",
+  "updated_at": "2026-12-13T10:01:00Z",
+  "counts": {"total": 1, "queued": 1, "running": 0, "completed": 0, "failed": 0}
+}
+```
+
+Each `ImportItem` has the following fields. A completed item's `node_id` is a
+decimal string while the file exists.
+
+```json
+{
+  "id": "8", "session_id": "7", "source_message_id": "101",
+  "filename": "doc.pdf", "mime": "application/pdf", "size": 1024,
+  "state": "queued", "node_id": null, "error": ""
+}
+```
+
+A bot session has an RFC 3339 `expires_at` and stays `listening` while the
+window is open. The window accepts forwards from **any private sender**
+to that bot. Use a dedicated bot. Incoming updates and bot file references are
+buffered in memory (account-mode queued items survive restarts). Repeated polls deduplicate
+by session, chat and message. An empty window becomes `expired`. Pending work
+continues as `queued` or `running`. A session ends as `completed` if any file
+succeeded, `failed` if all failed, or `cancelled` on cancellation. Skipped
+items count toward `total` only. Unavailable destinations have an empty
+`target_path`. Imports fail if the chosen directory disappears.
+
+Omitting `encrypt` uses the drive setting. Requesting encryption without
+a configured vault returns HTTP 409. A locked key delays encrypted work.
+The worker imports sequentially, applies quota checks and keeps both files
+on name collisions. Encrypted files use the standard streaming TGDE upload
+and BLAKE3 segment hashes. For plaintext, a single document can be copied
+inside Telegram when the source is an eligible destination channel admin.
+The copy retains Telegram's original filename. Its caption uses
+`ph=unhashed` and omits the content hash because no file bytes are read.
+Recovery computes the initial digest when reading this document. Other
+files, including photos, use the normal streaming upload. The configured
+caption policy applies in both modes.
+
 ## Uploads
 
 1. Create an upload with `POST /uploads` and `parent_id`, `name`, `size`,

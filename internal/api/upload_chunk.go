@@ -86,7 +86,7 @@ func (s *server) uploadStatus(w http.ResponseWriter, r *http.Request, auth user,
 		failed(w, r, err)
 		return
 	}
-	ready := u.State == "uploading" && len(parts) > 0
+	ready := u.importItem == 0 && u.State == "uploading" && len(parts) > 0
 	for _, p := range parts {
 		ready = ready && p.Message != nil
 	}
@@ -389,7 +389,9 @@ func (s *server) sendPieces(ctx context.Context, u upload, p *uploadPart, data [
 		return failed
 	}
 	query := s.db.Rebind("UPDATE upload_parts SET pieces_confirmed = ? WHERE upload_id = ? AND part_no = ?")
-	if p.ConfirmedPieces < p.Pieces {
+	// Imports have their own durable job. Only it can publish the node and
+	// attach it to the running item in the same transaction after a restart.
+	if p.ConfirmedPieces < p.Pieces || u.importItem != 0 {
 		_, err := s.db.ExecContext(writeCtx, query, p.ConfirmedPieces, u.ID, p.No)
 		if err != nil {
 			return err
@@ -447,6 +449,9 @@ func (s *server) streamPieces(ctx context.Context, u upload, p *uploadPart, star
 		segment := plain[:min(int64(len(plain)), end-at)]
 		readDeadline()
 		if _, err := io.ReadFull(body, segment); err != nil {
+			if u.importItem != 0 {
+				return err
+			}
 			return errChunkBody
 		}
 		stored := segment
@@ -603,7 +608,9 @@ func (s *server) finishUpload(ctx context.Context, u upload) (*node, error) {
 		_, _ = h.Write(part.PlainDigests)
 	}
 	hash := fmt.Sprintf("%x", h.Sum(nil))
-	if u.CopySource != nil && u.ContentHash != nil {
+	if len(parts) == 1 && parts[0].Hash != nil && *parts[0].Hash == caption.UnhashedPart {
+		hash = ""
+	} else if u.CopySource != nil && u.ContentHash != nil {
 		hash = *u.ContentHash
 	}
 	var result node
@@ -706,6 +713,10 @@ func (s *server) putChunk(w http.ResponseWriter, r *http.Request, auth user, _ s
 	}
 	if u.State != "completed" && (u.State != "uploading" || !u.Expires.After(time.Now())) {
 		problem(w, http.StatusNotFound, "upload_expired", "Upload expired or was cancelled")
+		return
+	}
+	if u.importItem != 0 {
+		problem(w, http.StatusConflict, "import_upload", "An import owns this upload")
 		return
 	}
 	if u.CopySource != nil && u.State != "completed" {

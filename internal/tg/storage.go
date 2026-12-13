@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"time"
 )
 
@@ -232,4 +233,33 @@ type Storage interface {
 	// AddAdmin makes the user with the given username an admin of peer who
 	// may post, edit, delete and pin messages.
 	AddAdmin(ctx context.Context, acct AccountID, peer Peer, username string) error
+}
+
+// ChannelRef is a destination storage channel, using its bare Telegram ID.
+type ChannelRef = Peer
+
+// ImportDialog uses signed chat IDs to distinguish users, groups and channels.
+type ImportDialog struct {
+	ChatID, AccessHash    int64
+	Kind, Title, Username string
+}
+
+type ImportFile struct {
+	ChatID, AccessHash, MessageID int64
+	Filename, MIME                string
+	Size, Date                    int64
+}
+
+// ErrUnsupported means a copy is unavailable and no message was sent.
+var ErrUnsupported = errors.New("tg: unsupported operation")
+
+// ImportStorage is an optional extension for user-selected source messages.
+// Reads and copies must check the actual document size against the selection.
+// PollBotInbox may return the same messages until the listening window closes.
+type ImportStorage interface {
+	ListDialogs(context.Context, AccountID, int) ([]ImportDialog, error)
+	ListChatFiles(ctx context.Context, account AccountID, chatID, accessHash, offsetMsgID int64, limit int) ([]ImportFile, error)
+	PollBotInbox(ctx context.Context, account AccountID, sinceUnix int64) ([]ImportFile, error)
+	ReadImportFile(ctx context.Context, account AccountID, file ImportFile, dst io.Writer) error
+	CopyImportFile(ctx context.Context, account AccountID, file ImportFile, target ChannelRef, caption string) (MessageRef, error)
 }

@@ -14,6 +14,7 @@ import {
   Info,
   Pencil,
   Scissors,
+  Send,
   SquareCheck,
   Star,
   StarOff,
@@ -166,6 +167,7 @@ export function useBrowserController<T extends DriveNode>({
         { key: "newNote", label: t("nav.newNote"), icon: <FilePlus className="size-4" />, onSelect: () => setNewNote(true) },
         { key: "upFiles", label: t("nav.uploadFiles"), icon: <Upload className="size-4" />, onSelect: () => commands.emit("upload-files") },
         { key: "upDir", label: t("nav.uploadFolder"), icon: <FolderUp className="size-4" />, onSelect: () => commands.emit("upload-folder") },
+        { key: "tgImport", label: t("nav.telegramImport"), icon: <Send className="size-4" />, onSelect: () => commands.emit("telegram-import") },
         "separator",
         {
           key: "paste",

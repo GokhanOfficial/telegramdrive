@@ -516,3 +516,7 @@ func parsePlain(caption string) (Meta, error) {
 	}
 	return m, nil
 }
+
+// UnhashedPart marks a single plaintext document copied within Telegram.
+// Telegram does not supply BLAKE3 hashes for existing documents.
+const UnhashedPart = "unhashed"

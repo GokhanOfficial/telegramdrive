@@ -77,6 +77,7 @@ type Stats struct {
 
 // failableOps are the method names FailNext accepts.
 var failableOps = map[string]bool{
+	"ListDialogs": true, "ListChatFiles": true, "PollBotInbox": true, "ReadImportFile": true, "CopyImportFile": true,
 	"SavePiece": true, "SendDocument": true, "EditCaption": true, "CopyDocument": true,
 	"DeleteMessages": true, "ReadRange": true, "GetMessages": true,
 	"SendText": true, "EditText": true, "Pin": true, "Self": true,
@@ -88,6 +89,8 @@ var failableOps = map[string]bool{
 // Lock order: an upload's io lock, then its idx lock, then mu; file I/O
 // never runs under mu.
 type Storage struct {
+	dialogs map[tg.AccountID][]tg.ImportDialog
+	imports map[importKey]importSource
 	opts    Options
 	initErr error // directory mode setup failure, returned by every call
 
@@ -172,6 +175,7 @@ type record struct {
 // index makes every call fail with the setup error.
 func New(opts Options) *Storage {
 	s := &Storage{
+		dialogs: make(map[tg.AccountID][]tg.ImportDialog), imports: make(map[importKey]importSource),
 		opts:    opts,
 		uploads: map[uploadKey]*upload{},
 		expired: map[uploadKey]bool{},

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/zeebo/blake3"
@@ -29,6 +30,7 @@ const (
 )
 
 type upload struct {
+	importItem             int64
 	purgeReplaced          bool
 	editModified           *time.Time // editor saves purge the previous version on publication
 	ChunkBytes             *int64
@@ -97,10 +99,14 @@ func (p uploadPart) confirmed(u upload) int64 {
 
 func (s *server) uploadByID(ctx context.Context, owner, id int64) (upload, error) {
 	u := upload{ID: id, Owner: owner}
+	var lease string
 	err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT uid, parent_id, name, size, COALESCE(mime, ''),
-		mtime, expires_at, state, encrypted, enc_header, expected_hashes, copy_source_id, content_hash, chunk_bytes, replace_node_id, purge_replaced, COALESCE(s3_etag, '')
+		mtime, expires_at, state, encrypted, enc_header, expected_hashes, copy_source_id, content_hash, chunk_bytes, replace_node_id, purge_replaced, COALESCE(s3_etag, ''), COALESCE(lease_owner, '')
 		FROM upload_sessions WHERE id = ? AND user_id = ?`), id, owner).
-		Scan(&u.UID, &u.Parent, &u.Name, &u.Size, &u.MIME, &u.MTime, &u.Expires, &u.State, &u.Encrypted, &u.Header, &u.Expected, &u.CopySource, &u.ContentHash, &u.ChunkBytes, &u.Replace, &u.purgeReplaced, &u.S3ETag)
+		Scan(&u.UID, &u.Parent, &u.Name, &u.Size, &u.MIME, &u.MTime, &u.Expires, &u.State, &u.Encrypted, &u.Header, &u.Expected, &u.CopySource, &u.ContentHash, &u.ChunkBytes, &u.Replace, &u.purgeReplaced, &u.S3ETag, &lease)
+	if value, ok := strings.CutPrefix(lease, "import:"); err == nil && ok {
+		u.importItem, err = strconv.ParseInt(value, 10, 64)
+	}
 	return u, err
 }
 
@@ -180,19 +186,20 @@ func (s *server) createUpload(w http.ResponseWriter, r *http.Request, auth user,
 }
 
 type uploadRequest struct {
-	conflict      string
-	edit          *node
-	parent        int64
-	name          string
-	size          int64
-	mtime         time.Time
-	expected      []byte
-	mime          string
-	path          []string // nil selects the HTTP API's numeric parent and name
-	overwrite     bool
-	createParents bool
-	s3ETag        string
-	streamOwner   string
+	telegramImport *importTask
+	conflict       string
+	edit           *node
+	parent         int64
+	name           string
+	size           int64
+	mtime          time.Time
+	expected       []byte
+	mime           string
+	path           []string // nil selects the HTTP API's numeric parent and name
+	overwrite      bool
+	createParents  bool
+	s3ETag         string
+	streamOwner    string
 }
 
 func (s *server) beginUpload(ctx context.Context, owner int64, req uploadRequest) (upload, []plan.Part, node, error) {
@@ -215,6 +222,12 @@ func (s *server) beginUpload(ctx context.Context, owner int64, req uploadRequest
 		return upload{}, nil, node{}, err
 	}
 	encrypted := encryption != "null"
+	if task := req.telegramImport; task != nil {
+		if task.encrypt && !encrypted {
+			return upload{}, nil, node{}, errSetupRequired
+		}
+		encrypted = task.encrypt
+	}
 	var header []byte
 	if encrypted && (req.size != 0 || req.edit != nil) {
 		key, err := s.masterKey()
@@ -230,6 +243,9 @@ func (s *server) beginUpload(ctx context.Context, owner int64, req uploadRequest
 	u := upload{UID: hex.EncodeToString(uid[:]), Owner: owner, MIME: req.mime, Name: req.name,
 		Size: req.size, MTime: req.mtime, Expires: now.Add(uploadTTL),
 		State: "uploading", S3ETag: req.s3ETag, Encrypted: encrypted, Header: header, Expected: req.expected, ChunkBytes: &chunkBytes}
+	if task := req.telegramImport; task != nil {
+		u.importItem = task.id
+	}
 	var parts []plan.Part
 	var completed node
 	err = s.db.InTx(ctx, func(tx *sql.Tx) error {
@@ -274,7 +290,7 @@ func (s *server) beginUpload(ctx context.Context, owner int64, req uploadRequest
 		if parent != 0 {
 			u.Parent = &parent
 		}
-		if req.streamOwner != "" {
+		if req.streamOwner != "" && req.telegramImport == nil {
 			// A whole-body client retries from byte zero after a process
 			// restart. Leave phase 1 sessions and current streams alone.
 			query := `UPDATE upload_sessions SET state = 'cancelled', updated_at = ?
@@ -447,7 +463,7 @@ func (s *server) insertUploadedNode(ctx context.Context, tx *sql.Tx, u upload, h
 	err := tx.QueryRowContext(ctx, s.db.Rebind(`INSERT INTO nodes
 		(uid, user_id, parent_id, name, name_fold, kind, size, mime, encrypted, enc_header, content_hash, created_at, modified_at, caption_rev, s3_etag,
 		is_starred, is_archived, is_hidden)
-		VALUES (?, ?, ?, ?, ?, 'file', ?, ?, ?, ?, ?, ?, ?, 1, NULLIF(?, ''), ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id`),
+		VALUES (?, ?, ?, ?, ?, 'file', ?, ?, ?, ?, NULLIF(?, ''), ?, ?, 1, NULLIF(?, ''), ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id`),
 		u.UID, u.Owner, u.Parent, u.Name, textfold.FoldName(u.Name), u.Size, u.MIME, u.Encrypted, u.Header, hash, now, u.MTime, u.S3ETag,
 		previous.IsStarred, previous.IsArchived, previous.IsHidden).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -455,6 +471,14 @@ func (s *server) insertUploadedNode(ctx context.Context, tx *sql.Tx, u upload, h
 	}
 	if err != nil {
 		return node{}, err
+	}
+	if u.importItem != 0 {
+		// Publish the node and its import receipt atomically on job redelivery.
+		var item int64
+		if err := tx.QueryRowContext(ctx, s.db.Rebind(`UPDATE import_items SET state='completed',node_id=?,updated_at=?
+ WHERE id=? AND user_id=? AND state='running' RETURNING id`), id, now, u.importItem, u.Owner).Scan(&item); err != nil {
+			return node{}, err
+		}
 	}
 	return s.activeNode(ctx, tx, u.Owner, id)
 }

@@ -584,3 +584,95 @@ export interface TelegramProxyUpdate {
   secret?: string;
   clear_secret?: boolean;
 }
+
+// ---- Telegram imports ---------------------------------------------------------
+
+export interface ImportAccount {
+  id: Id;
+  label: string;
+  username: string;
+}
+
+export interface ImportSources {
+  encryption_enabled: boolean;
+  vault_locked: boolean;
+  bots: ImportAccount[];
+  accounts: ImportAccount[];
+}
+
+export type ImportDialogKind = "saved" | "user" | "group" | "channel";
+
+export interface ImportDialog {
+  chat_id: string;
+  access_hash: string;
+  kind: ImportDialogKind;
+  title: string;
+  username: string;
+}
+
+export interface ImportChatFile {
+  message_id: string;
+  chat_id: string;
+  access_hash: string;
+  filename: string;
+  mime: string;
+  size: number;
+  date: Timestamp;
+}
+
+export interface ImportCounts {
+  total: number;
+  queued: number;
+  running: number;
+  completed: number;
+  failed: number;
+}
+
+export type ImportSessionState = "listening" | "queued" | "running" | "completed" | "expired" | "cancelled" | "failed";
+
+export interface ImportSession {
+  id: Id;
+  mode: "bot" | "account";
+  account_id: Id;
+  bot_username: string;
+  target_parent_id: Id;
+  target_path: string;
+  encrypt: boolean;
+  source_chat_title: string;
+  state: ImportSessionState;
+  expires_at: Timestamp | null;
+  last_error: string;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+  counts: ImportCounts;
+}
+
+export type ImportItemState = "queued" | "running" | "completed" | "failed" | "skipped";
+
+export interface ImportItem {
+  id: Id;
+  session_id: Id;
+  source_message_id: string;
+  filename: string;
+  mime: string;
+  size: number;
+  state: ImportItemState;
+  node_id: Id | null;
+  error: string;
+}
+
+export interface StartBotImportRequest {
+  account_id: Id;
+  target_parent_id: Id;
+  encrypt: boolean;
+}
+
+export interface StartAccountImportRequest {
+  account_id: Id;
+  chat_id: string;
+  access_hash: string;
+  chat_title: string;
+  target_parent_id: Id;
+  encrypt: boolean;
+  files: { message_id: string; filename: string; mime: string; size: number }[];
+}

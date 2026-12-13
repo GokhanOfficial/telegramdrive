@@ -320,6 +320,12 @@ func verify(ctx context.Context, storage tg.Storage, acct tg.AccountID, doc *doc
 		}
 	}
 	sum, err := hasher.Sum()
+	// A server-side import has no prior digest to compare. Establish one
+	// only after reading the entire size-checked plaintext document.
+	if err == nil && !doc.meta.Encrypted && doc.meta.Parts == 1 && doc.meta.PartHash == caption.UnhashedPart && doc.meta.ContentHash == "" {
+		doc.meta.PartHash = contenthash.Hex(sum)
+		doc.meta.ContentHash = doc.meta.PartHash
+	}
 	return err == nil && contenthash.Hex(sum) == doc.meta.PartHash, nil
 }
 

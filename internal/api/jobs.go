@@ -31,6 +31,11 @@ func (s *server) startJobs(logger *slog.Logger) func() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	var running sync.WaitGroup
+	// One import at a time, independently of maintenance and vault publication.
+	running.Go(func() {
+		jobs.Run(ctx, s.jobs, map[string]jobs.Handler{importJob: s.runImport}, jobs.WorkerOpts{Logger: logger})
+	})
+	running.Go(func() { s.pollImports(ctx, logger) })
 	running.Add(2)
 	go func() {
 		defer running.Done()

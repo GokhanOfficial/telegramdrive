@@ -24,6 +24,9 @@ func (d protocolDrive) put(ctx context.Context, req uploadRequest, body io.Reade
 // buffering a bounded editor request. Empty files complete in beginUpload.
 func (d protocolDrive) uploadWhole(ctx context.Context, req uploadRequest, body io.Reader, readDeadline func()) (*node, bool, error) {
 	req.streamOwner = d.s.streamOwner
+	if task := req.telegramImport; task != nil {
+		req.streamOwner = task.lease()
+	}
 	u, _, completed, err := d.s.beginUpload(ctx, d.owner, req)
 	if err != nil || u.ID == 0 {
 		return &completed, u.Replace != nil, err
@@ -54,6 +57,22 @@ func (d protocolDrive) uploadWhole(ctx context.Context, req uploadRequest, body 
 	if err != nil {
 		return nil, false, err
 	}
+	if task := req.telegramImport; task != nil {
+		var copied bool
+		if !u.Encrypted && len(parts) == 1 {
+			copied, err = d.copyImport(ctx, u, &parts[0], task)
+			if err != nil {
+				return nil, false, err
+			}
+		}
+		if copied {
+			parts = nil // Already posted. Finalize using the durable part record.
+		} else {
+			reader, stop := task.stream(ctx)
+			defer stop()
+			body = reader
+		}
+	}
 	for i := range parts {
 		p := &parts[i]
 		for start := int64(0); start < p.Size; {
@@ -62,6 +81,17 @@ func (d protocolDrive) uploadWhole(ctx context.Context, req uploadRequest, body 
 				return nil, false, err
 			}
 			start = end
+		}
+	}
+	if req.telegramImport != nil && body != nil {
+		// A successful stream must end at the advertised size. Propagate
+		// downloader errors delivered with the final bytes before publication.
+		var extra [1]byte
+		if n, err := body.Read(extra[:]); n != 0 || err != io.EOF {
+			if err == nil || err == io.EOF {
+				err = errChunkBody
+			}
+			return nil, false, err
 		}
 	}
 	n, err := d.s.finishUpload(ctx, u)

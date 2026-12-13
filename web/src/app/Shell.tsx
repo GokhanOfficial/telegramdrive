@@ -17,6 +17,7 @@ import {
   Moon,
   Plus,
   Search,
+  Send,
   Settings,
   Shield,
   Star,
@@ -35,6 +36,7 @@ import { Button, IconButton, Notice, PasswordInput, ProgressBar } from "@/compon
 import { Dialog, DropdownMenu } from "@/components/ui/overlays";
 import { toast } from "@/components/ui/toast";
 import { useFolderDrop } from "@/features/explorer/dnd";
+import { TelegramImportHost } from "@/features/imports/TelegramImportHost";
 import { StorageSetupBanner } from "@/features/telegram/StorageSetup";
 import { TransfersDock } from "@/features/transfers/TransfersDock";
 import { applyLocale } from "@/i18n";
@@ -92,6 +94,8 @@ function NewMenu({ compact }: { compact?: boolean }) {
         "separator",
         { key: "files", label: t("nav.uploadFiles"), icon: <Upload className="size-4" />, onSelect: () => commands.emit("upload-files") },
         { key: "dir", label: t("nav.uploadFolder"), icon: <FolderUp className="size-4" />, onSelect: () => commands.emit("upload-folder") },
+        "separator",
+        { key: "tgimport", label: t("nav.telegramImport"), icon: <Send className="size-4" />, onSelect: () => commands.emit("telegram-import") },
       ]}
     />
   );
@@ -647,6 +651,7 @@ export function Shell() {
 
       <MobileNewButton />
       <UploadPickers />
+      <TelegramImportHost />
       <TransfersDock />
     </UploadProvider>
   );

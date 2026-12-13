@@ -17,6 +17,7 @@ Self-hosted cloud drive backed by Telegram channels (Go single binary + embedded
 - **Security & config:** JSON mutations require `X-TGD-CSRF: 1`. Unknown or empty `TELEGRAMDRIVE_*` env vars fail fast on boot (compose uses `TD_*` vars). Container `/data` must be owned by `65532:65532` (distroless nonroot, `read_only: true`, `cap_drop: ALL`).
 - **Secrets:** Never commit, log, or paste Telegram API credentials, bot tokens, session strings, OIDC secrets, or master keys into code, commits, issues, or PRs.
 - **Tests:** Write tests only to verify real behavior and regression modes — never filler tests just to turn green.
+- **Test & benchmark memory safety:** Never generate multi-hundred-MiB or GiB-scale synthetic fixtures (e.g., ZIP/archive stress or DoS payloads) in RAM (`bytes.Buffer`) or under `/tmp` (which may be `tmpfs` backed by RAM/swap). Bound Go test/bench/ad-hoc runs with `GOMEMLIMIT` (e.g. `GOMEMLIMIT=2GiB`) or cgroup `MemoryMax` + `MemorySwapMax=0`, and test large-scale/DoS bounds with small synthetic headers/mocks instead of materializing gigabytes in memory.
 
 ## Reference docs
 - Architecture & storage format: `docs/architecture.md`

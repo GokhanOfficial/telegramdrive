@@ -48,5 +48,5 @@ func migrate(ctx context.Context, d *DB) error {
 	if _, err := p.Up(ctx); err != nil {
 		return fmt.Errorf("db: migrate %v: %w", d.Dialect, err)
 	}
-	return nil
+	return d.backfillNameFold(ctx)
 }

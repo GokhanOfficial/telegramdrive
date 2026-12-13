@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -78,6 +79,7 @@ func TestInvalidSearchParameters(t *testing.T) {
 	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
 		h, owner := phase1API(t, database, &config.Config{})
 		for _, tc := range []struct{ query, code string }{
+			{"q=%CC%87", "invalid_search"},
 			{"q=+&sort=name", "invalid_search"}, {"q=" + strings.Repeat("x", 414) + "&kind=photo", "invalid_search"},
 			{"q=" + strings.Repeat("ş", 414), "invalid_search"},
 			{"q=x&limit=0", "invalid_limit"}, {"q=x&limit=501", "invalid_limit"},
@@ -94,5 +96,54 @@ func TestInvalidSearchParameters(t *testing.T) {
 		} {
 			phase1Request(t, h, owner, "GET", "/api/search?"+tc.query, "", 400, tc.code)
 		}
+	})
+}
+
+func TestSearchUnicodeNames(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		h, c := previewAPI(t, database)
+		check := func(path string, want ...string) {
+			t.Helper()
+			var page struct{ Items []node }
+			storageGet(t, h, c, path, &page)
+			var got []string
+			for _, item := range page.Items {
+				got = append(got, item.Name)
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("%s: got %q, want %q", path, got, want)
+			}
+		}
+		upload := func(name string) string {
+			return strings.TrimSuffix(uploadPreviewFile(t, database, h, c, name, "", []byte(name)), "/content")
+		}
+		path := upload("İstanbul.pdf")
+		upload("Invoice.pdf")
+		upload("Zebra.pdf")
+		check("/api/search?ext=pdf&sort=name", "Invoice.pdf", "İstanbul.pdf", "Zebra.pdf")
+		check("/api/nodes/0/children?sort=name", "Invoice.pdf", "İstanbul.pdf", "Zebra.pdf")
+		upload("IĞDIR.PDF")
+		upload("şırnak.txt")
+		upload("ÜLSER.txt")
+		check("/api/search?q=istanbul", "İstanbul.pdf")
+		check("/api/search?q=iğdır", "IĞDIR.PDF")
+		check("/api/search?q=ŞIRNAK", "şırnak.txt")
+		check("/api/search?q=invoice", "Invoice.pdf")
+		check("/api/search?q=ülser", "ÜLSER.txt")
+		phase1Request(t, h, c, "PATCH", path, `{"name":"Özet.İŞ"}`, 200, "")
+		check("/api/search?q=istanbul")
+		check("/api/search?q=özet&ext=ış", "Özet.İŞ")
+
+		mkdir := func(name string) string {
+			res := phase1Request(t, h, c, "POST", "/api/nodes", `{"parent_id":"0","name":"`+name+`"}`, 201, "")
+			var folder node
+			if err := json.Unmarshal(res.Body.Bytes(), &folder); err != nil {
+				t.Fatal(err)
+			}
+			return folder.ID
+		}
+		src, dst := mkdir("İşler"), mkdir("Dest")
+		phase1Request(t, h, c, "POST", "/api/nodes/copy", `{"ids":["`+src+`"],"target_id":"`+dst+`"}`, 200, "")
+		check("/api/search?q=işler", "İşler", "İşler")
 	})
 }

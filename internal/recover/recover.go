@@ -18,6 +18,7 @@ import (
 	"github.com/GokhanOfficial/telegramdrive/internal/contenthash"
 	tgcrypto "github.com/GokhanOfficial/telegramdrive/internal/crypto"
 	"github.com/GokhanOfficial/telegramdrive/internal/db"
+	"github.com/GokhanOfficial/telegramdrive/internal/textfold"
 	"github.com/GokhanOfficial/telegramdrive/internal/tg"
 )
 
@@ -345,8 +346,8 @@ func insert(ctx context.Context, d *db.DB, tx *sql.Tx, parts []*document, tops m
 			target = &parent
 		}
 		var folder int64
-		err := tx.QueryRowContext(ctx, d.Rebind(`INSERT INTO nodes (uid,user_id,parent_id,name,kind,created_at,modified_at)
-			VALUES (?,?,?,?, 'dir',?,?) ON CONFLICT DO NOTHING RETURNING id`), hex.EncodeToString(uid[:]), owner, target, component, now, now).Scan(&folder)
+		err := tx.QueryRowContext(ctx, d.Rebind(`INSERT INTO nodes (uid,user_id,parent_id,name,name_fold,kind,created_at,modified_at)
+			VALUES (?,?,?,?,?, 'dir',?,?) ON CONFLICT DO NOTHING RETURNING id`), hex.EncodeToString(uid[:]), owner, target, component, textfold.FoldName(component), now, now).Scan(&folder)
 		if errors.Is(err, sql.ErrNoRows) {
 			err = tx.QueryRowContext(ctx, d.Rebind(`SELECT id FROM nodes WHERE user_id = ? AND COALESCE(parent_id,0) = ?
 				AND name = ? AND kind = 'dir' AND trashed_at IS NULL`), owner, parent, component).Scan(&folder)
@@ -364,10 +365,11 @@ func insert(ctx context.Context, d *db.DB, tx *sql.Tx, parts []*document, tops m
 	if parent != 0 {
 		target = &parent
 	}
+	name := segments[len(segments)-1]
 	err = tx.QueryRowContext(ctx, d.Rebind(`INSERT INTO nodes
-		(uid,user_id,parent_id,name,kind,size,encrypted,enc_header,content_hash,created_at,modified_at,is_starred,is_archived,is_hidden)
-		VALUES (?,?,?,?,'file',?,?,?,NULLIF(?,''),?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id`),
-		m.ID, owner, target, segments[len(segments)-1], m.Size, m.Encrypted, first.header, m.ContentHash, now, time.Unix(m.MTime, 0).UTC(),
+		(uid,user_id,parent_id,name,name_fold,kind,size,encrypted,enc_header,content_hash,created_at,modified_at,is_starred,is_archived,is_hidden)
+		VALUES (?,?,?,?,?,'file',?,?,?,NULLIF(?,''),?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id`),
+		m.ID, owner, target, name, textfold.FoldName(name), m.Size, m.Encrypted, first.header, m.ContentHash, now, time.Unix(m.MTime, 0).UTC(),
 		m.Starred, m.Archived, m.Hidden).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return errCollision

@@ -19,6 +19,7 @@ import (
 	"github.com/GokhanOfficial/telegramdrive/internal/db"
 	"github.com/GokhanOfficial/telegramdrive/internal/jobs"
 	"github.com/GokhanOfficial/telegramdrive/internal/plan"
+	"github.com/GokhanOfficial/telegramdrive/internal/textfold"
 	"github.com/GokhanOfficial/telegramdrive/internal/tg"
 )
 
@@ -443,10 +444,10 @@ func (s *server) insertUploadedNode(ctx context.Context, tx *sql.Tx, u upload, h
 	}
 	var id int64
 	err := tx.QueryRowContext(ctx, s.db.Rebind(`INSERT INTO nodes
-		(uid, user_id, parent_id, name, kind, size, mime, encrypted, enc_header, content_hash, created_at, modified_at, caption_rev, s3_etag,
+		(uid, user_id, parent_id, name, name_fold, kind, size, mime, encrypted, enc_header, content_hash, created_at, modified_at, caption_rev, s3_etag,
 		is_starred, is_archived, is_hidden)
-		VALUES (?, ?, ?, ?, 'file', ?, ?, ?, ?, ?, ?, ?, 1, NULLIF(?, ''), ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id`),
-		u.UID, u.Owner, u.Parent, u.Name, u.Size, u.MIME, u.Encrypted, u.Header, hash, now, u.MTime, u.S3ETag,
+		VALUES (?, ?, ?, ?, ?, 'file', ?, ?, ?, ?, ?, ?, ?, 1, NULLIF(?, ''), ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id`),
+		u.UID, u.Owner, u.Parent, u.Name, textfold.FoldName(u.Name), u.Size, u.MIME, u.Encrypted, u.Header, hash, now, u.MTime, u.S3ETag,
 		previous.IsStarred, previous.IsArchived, previous.IsHidden).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return node{}, errNameConflict

@@ -9,6 +9,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/GokhanOfficial/telegramdrive/internal/textfold"
 )
 
 type searchQuery struct {
@@ -26,8 +28,8 @@ func parseSearch(params url.Values) (searchQuery, string) {
 	if utf8.RuneCountInString(query) > 413 {
 		return result, "invalid_search"
 	}
-	if query != "" {
-		result.where += " AND LOWER(n.name) LIKE LOWER(?) ESCAPE '!'"
+	if query = textfold.FoldName(query); query != "" {
+		result.where += " AND n.name_fold LIKE ? ESCAPE '!'"
 		result.args = append(result.args, "%"+escapeSearch.Replace(query)+"%")
 	}
 	if params.Has("kind") {
@@ -42,12 +44,12 @@ func parseSearch(params url.Values) (searchQuery, string) {
 		result.where += " AND n.kind = 'file'"
 	}
 	if params.Has("ext") {
-		ext := strings.ToLower(strings.TrimLeft(strings.TrimSpace(params.Get("ext")), "."))
+		ext := textfold.FoldName(strings.TrimLeft(strings.TrimSpace(params.Get("ext")), "."))
 		if ext == "" || utf8.RuneCountInString(ext) > 32 || strings.ContainsAny(ext, "/\\") || strings.IndexFunc(ext, unicode.IsSpace) >= 0 {
 			return result, "invalid_ext"
 		}
 		// The first wildcard requires a character before the suffix.
-		result.where += " AND LOWER(n.name) LIKE ? ESCAPE '!'"
+		result.where += " AND n.name_fold LIKE ? ESCAPE '!'"
 		result.args = append(result.args, "_%."+escapeSearch.Replace(ext))
 	}
 	var minimum int64
@@ -133,7 +135,7 @@ func parseSearch(params url.Values) (searchQuery, string) {
 		switch params.Get("sort") {
 		case "modified_at":
 		case "name":
-			column, direction = "LOWER(n.name)", " ASC"
+			column, direction = "n.name_fold", " ASC"
 		case "size":
 			column = "n.size"
 		default:

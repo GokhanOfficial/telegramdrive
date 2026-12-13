@@ -15,6 +15,7 @@ import (
 	"github.com/GokhanOfficial/telegramdrive/internal/caption"
 	"github.com/GokhanOfficial/telegramdrive/internal/db"
 	"github.com/GokhanOfficial/telegramdrive/internal/jobs"
+	"github.com/GokhanOfficial/telegramdrive/internal/textfold"
 	"github.com/GokhanOfficial/telegramdrive/internal/tg"
 )
 
@@ -720,8 +721,8 @@ func (s *server) prepareCopies(ctx context.Context, tx *sql.Tx, owner, dest int6
 			}
 			if entry.Kind == "dir" {
 				var id int64
-				if err := tx.QueryRowContext(ctx, s.db.Rebind(`INSERT INTO nodes (uid,user_id,parent_id,name,kind,created_at,modified_at)
-					VALUES (?,?,?,?,'dir',?,?) RETURNING id`), u.UID, owner, target, u.Name, now, u.MTime).Scan(&id); err != nil {
+				if err := tx.QueryRowContext(ctx, s.db.Rebind(`INSERT INTO nodes (uid,user_id,parent_id,name,name_fold,kind,created_at,modified_at)
+					VALUES (?,?,?,?,?,'dir',?,?) RETURNING id`), u.UID, owner, target, u.Name, textfold.FoldName(u.Name), now, u.MTime).Scan(&id); err != nil {
 					return err
 				}
 				copied[entry.id] = id

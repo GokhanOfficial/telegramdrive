@@ -601,3 +601,37 @@ func TestMigrateCombinedLineages(t *testing.T) {
 		})
 	}
 }
+
+func TestNodeNameFoldMigration(t *testing.T) {
+	dbtest.ForEachDSN(t, func(t *testing.T, driver, dsn string) {
+		ctx := t.Context()
+		d, err := db.Open(ctx, driver, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		dialect := goose.DialectSQLite3
+		if driver == "postgres" {
+			dialect = goose.DialectPostgres
+		}
+		provider, err := goose.NewProvider(dialect, d.DB, os.DirFS(filepath.Join("migrations", driver)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := provider.DownTo(ctx, 27); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := insertDir(d, insertUser(t, d, "owner"), nil, "İŞ-IĞDIR-ı"); err != nil {
+			t.Fatal(err)
+		}
+		upgraded, err := db.Open(ctx, driver, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer upgraded.Close()
+		var fold string
+		if err := upgraded.QueryRowContext(ctx, "SELECT name_fold FROM nodes").Scan(&fold); err != nil || fold != "iş-iğdir-i" {
+			t.Fatalf("upgraded name_fold = %q, error %v", fold, err)
+		}
+	})
+}

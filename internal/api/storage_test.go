@@ -14,6 +14,7 @@ import (
 	"github.com/GokhanOfficial/telegramdrive/internal/config"
 	"github.com/GokhanOfficial/telegramdrive/internal/db"
 	"github.com/GokhanOfficial/telegramdrive/internal/db/dbtest"
+	"github.com/GokhanOfficial/telegramdrive/internal/textfold"
 )
 
 const storageURL = "/api/me/storage"
@@ -40,9 +41,9 @@ func storageNode(t *testing.T, database *db.DB, owner int, parent *int64, name, 
 	rand.Read(uid[:])
 	var id int64
 	err := database.QueryRowContext(t.Context(), database.Rebind(`INSERT INTO nodes
-		(uid, user_id, parent_id, name, kind, mime, size, encrypted, created_at, modified_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`),
-		fmt.Sprintf("%x", uid), owner, parent, name, kind, mime, size, encrypted, created, created).Scan(&id)
+		(uid, user_id, parent_id, name, name_fold, kind, mime, size, encrypted, created_at, modified_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`),
+		fmt.Sprintf("%x", uid), owner, parent, name, textfold.FoldName(name), kind, mime, size, encrypted, created, created).Scan(&id)
 	if err != nil {
 		t.Fatal(err)
 	}

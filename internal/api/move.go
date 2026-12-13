@@ -11,6 +11,7 @@ import (
 	"github.com/GokhanOfficial/telegramdrive/internal/caption"
 	"github.com/GokhanOfficial/telegramdrive/internal/db"
 	"github.com/GokhanOfficial/telegramdrive/internal/jobs"
+	"github.com/GokhanOfficial/telegramdrive/internal/textfold"
 )
 
 var errCycle = errors.New("cannot move a directory inside itself")
@@ -101,8 +102,8 @@ func (s *server) relocate(ctx context.Context, tx *sql.Tx, owner, id, target int
 	if conflict || reserved {
 		return node{}, errNameConflict
 	}
-	if _, err := tx.ExecContext(ctx, s.db.Rebind("UPDATE nodes SET parent_id = ?, name = ? WHERE id = ?"),
-		dest, name, id); err != nil {
+	if _, err := tx.ExecContext(ctx, s.db.Rebind("UPDATE nodes SET parent_id = ?, name = ?, name_fold = ? WHERE id = ?"),
+		dest, name, textfold.FoldName(name), id); err != nil {
 		return node{}, err
 	}
 	if _, err := tx.ExecContext(ctx, s.db.Rebind(subtree+`UPDATE nodes SET caption_rev = caption_rev + 1

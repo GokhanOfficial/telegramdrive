@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/GokhanOfficial/telegramdrive/internal/caption"
+	"github.com/GokhanOfficial/telegramdrive/internal/textfold"
 )
 
 type node struct {
@@ -199,9 +200,9 @@ func (s *server) makeDirectory(ctx context.Context, tx *sql.Tx, owner, parent in
 	now := time.Now().UTC()
 	var id int64
 	err = tx.QueryRowContext(ctx, s.db.Rebind(`INSERT INTO nodes
-		(uid, user_id, parent_id, name, kind, created_at, modified_at)
-		VALUES (?, ?, ?, ?, 'dir', ?, ?) ON CONFLICT DO NOTHING RETURNING id`),
-		hex.EncodeToString(raw), owner, parentID, name, now, now).Scan(&id)
+		(uid, user_id, parent_id, name, name_fold, kind, created_at, modified_at)
+		VALUES (?, ?, ?, ?, ?, 'dir', ?, ?) ON CONFLICT DO NOTHING RETURNING id`),
+		hex.EncodeToString(raw), owner, parentID, name, textfold.FoldName(name), now, now).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		if !existOK {
 			return node{}, false, errNameConflict
@@ -236,7 +237,7 @@ func (s *server) children(w http.ResponseWriter, r *http.Request, u user, _ stri
 	}
 	ctx := r.Context()
 	params := r.URL.Query()
-	orderColumns := map[string]string{"": "n.name", "name": "n.name", "modified": "n.modified_at", "size": "n.size"}
+	orderColumns := map[string]string{"": "n.name_fold", "name": "n.name_fold", "modified": "n.modified_at", "size": "n.size"}
 	orderColumn, validSort := orderColumns[params.Get("sort")]
 	direction := " ASC"
 	switch params.Get("order") {

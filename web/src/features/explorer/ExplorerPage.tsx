@@ -5,6 +5,7 @@ import {
   Download,
   Eye,
   FolderInput,
+  FilePlus,
   FolderPlus,
   FolderX,
   HardDriveUpload,
@@ -158,7 +159,14 @@ export function ExplorerPage() {
     currentFolder.set(folderId);
     setSelection({ selected: new Set(), anchor: null, focus: null });
   }, [folderId, setSelection]);
-  useEffect(() => commands.on((c) => c === "new-folder" && ctl.openNewFolder()), [ctl]);
+  useEffect(
+    () =>
+      commands.on((c) => {
+        if (c === "new-folder") ctl.openNewFolder();
+        else if (c === "new-note") ctl.openNewNote();
+      }),
+    [ctl],
+  );
   useEffect(() => {
     setSelection((s) => prune(s, new Set(listing.items.map((n) => n.id))));
   }, [listing.items, setSelection]);
@@ -229,6 +237,11 @@ export function ExplorerPage() {
             <Button icon={<FolderPlus className="size-4" />} onClick={ctl.openNewFolder}>
               {t("nav.newFolder")}
             </Button>
+            {!needsStorage && (
+              <Button icon={<FilePlus className="size-4" />} onClick={ctl.openNewNote}>
+                {t("nav.newNote")}
+              </Button>
+            )}
           </>
         }
       />

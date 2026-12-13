@@ -1,14 +1,21 @@
-import { Check, Copy, Download, ListOrdered, Moon, Sun, WrapText } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { Check, Copy, Download, ListOrdered, Moon, Pencil, Save, Sun, WrapText } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
+import { isApiError } from "@/api/client";
+import { nodes } from "@/api/endpoints";
+import { errorMessage } from "@/api/errors";
 import type { DriveNode } from "@/api/types";
+import { toast } from "@/components/ui/toast";
 import { copyText } from "@/lib/clipboard";
 import { formatBytes, formatNumber } from "@/lib/format";
 import { readPref, writePref } from "@/lib/storage";
 import { useTheme } from "@/lib/theme";
 import Markdown from "./Markdown";
 import { extension, textFlavor } from "./media";
+import { utf8Length } from "./markdownFormat";
 import { CinemaButton, PreviewFailure } from "./parts";
+import { FormatBar, TextEditor, type EditorHandle } from "./TextEditor";
 import { TEXT_LIMIT, loadText, parseDelimited, prettyJson, sniffDelimiter, type TextLoad } from "./text";
 
 const KEY = "tgd.reader";
@@ -100,11 +107,20 @@ export default function TextPreview({
   src,
   topbar,
   onDownload,
+  initialEdit = false,
+  onDirtyChange,
+  onSaved,
 }: {
   node: DriveNode;
   src: string;
   topbar: ReactNode;
   onDownload: () => void;
+  /** Open straight in the editor (a note that was just created). */
+  initialEdit?: boolean;
+  /** Reports whether the editor holds changes that are not saved yet. */
+  onDirtyChange?: (dirty: boolean) => void;
+  /** The server's answer after a successful save. */
+  onSaved?: (node: DriveNode) => void;
 }) {
   const { t, i18n } = useTranslation();
   const flavor = textFlavor(node);
@@ -115,6 +131,17 @@ export default function TextPreview({
   const [prefs, setPrefs] = useState<ReaderPrefs>(() => readPref(KEY, {}, isPrefs));
   const readerRef = useRef<HTMLDivElement>(null);
   const theme = useTheme();
+  const queryClient = useQueryClient();
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [mdPreview, setMdPreview] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<{ message: string; conflict: boolean } | null>(null);
+  /** `modified_at` from our own last save, which the listing may not have caught up with. */
+  const [savedModified, setSavedModified] = useState<string | null>(null);
+  const editor = useRef<EditorHandle>(null);
+  const skipLoad = useRef<{ id: string; size: number } | null>(null);
+  const autoEdit = useRef(initialEdit);
 
   const wrap = prefs.wrap ?? (flavor === "plain" || flavor === "markdown");
   const numbers = prefs.numbers ?? (flavor === "code" || flavor === "json");
@@ -128,13 +155,23 @@ export default function TextPreview({
   };
 
   useEffect(() => {
+    // A save replaces the node ID and size; keep the in-memory text without reloading.
+    if (skipLoad.current && skipLoad.current.id === node.id && skipLoad.current.size === node.size) {
+      skipLoad.current = null;
+      return;
+    }
     const abort = new AbortController();
     setLoad(null);
     loadText(src, node.size, abort.signal).then(setLoad, () => undefined);
     return () => abort.abort();
-  }, [src, node.size, attempt]);
+  }, [src, node.id, node.size, attempt]);
 
   const text = load?.status === "ok" ? load.text : "";
+  const editable = load?.status === "ok" && !load.truncated && node.size <= TEXT_LIMIT;
+  const dirty = editing && draft !== text;
+  const draftBytes = useMemo(() => (editing ? utf8Length(draft) : 0), [editing, draft]);
+  const tooLarge = draftBytes > TEXT_LIMIT;
+  const hasText = text !== "";
   const pretty = useMemo(() => (flavor === "json" && text ? prettyJson(text) : null), [flavor, text]);
   /** The nicer view this file offers next to its source, if any. */
   const rich =
@@ -162,8 +199,68 @@ export default function TextPreview({
   // Arrow and Page keys should scroll the file straight away.
   const loaded = load?.status === "ok";
   useEffect(() => {
-    if (loaded) readerRef.current?.focus({ preventScroll: true });
-  }, [loaded]);
+    if (loaded && !editing) readerRef.current?.focus({ preventScroll: true });
+  }, [loaded, editing]);
+
+  const startEdit = useCallback(() => {
+    setDraft(text);
+    setMdPreview(false);
+    setSaveError(null);
+    setEditing(true);
+  }, [text]);
+  useEffect(() => {
+    if (autoEdit.current && editable) {
+      autoEdit.current = false;
+      startEdit();
+    }
+  }, [editable, startEdit]);
+
+  const dirtyCallback = useRef(onDirtyChange);
+  dirtyCallback.current = onDirtyChange;
+  useEffect(() => dirtyCallback.current?.(dirty), [dirty]);
+  useEffect(() => () => dirtyCallback.current?.(false), []);
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
+
+  const cancelEdit = () => {
+    if (dirty && !window.confirm(t("editor.discardConfirm"))) return;
+    setEditing(false);
+    setSaveError(null);
+  };
+
+  const save = async (overwrite = false) => {
+    if (!editing || saving || !dirty || tooLarge) return;
+    setSaving(true);
+    setSaveError(null);
+    const known = savedModified && Date.parse(savedModified) > Date.parse(node.modified_at) ? savedModified : node.modified_at;
+    try {
+      const saved = await nodes.saveContent(node.id, draft, {
+        mime: flavor === "markdown" ? "text/markdown" : "text/plain",
+        expectedModified: overwrite ? undefined : known,
+      });
+      skipLoad.current = { id: saved.id, size: saved.size };
+      setLoad({ status: "ok", text: draft, truncated: false, total: saved.size });
+      setSavedModified(saved.modified_at);
+      for (const key of ["children", "node", "tree", "storage", "search", "recent"]) void queryClient.invalidateQueries({ queryKey: [key] });
+      toast.success(t("editor.saved"));
+      onSaved?.(saved);
+    } catch (e) {
+      setSaveError({ message: errorMessage(e, t), conflict: isApiError(e, "edit_conflict") });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const onDocKey = (e: KeyboardEvent) => {
+    if (editing && (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      void save();
+    }
+  };
 
   useEffect(() => {
     if (copied === null) return;
@@ -174,10 +271,57 @@ export default function TextPreview({
   const failure =
     load?.status === "problem" ? load.problem : load?.status === "binary" ? ("format" as const) : null;
 
+  const toneButton = (
+    <CinemaButton
+      label={t(tone === "dark" ? "preview.lightReader" : "preview.darkReader")}
+      onClick={() => change({ tone: tone === "dark" ? "light" : "dark" })}
+    >
+      {tone === "dark" ? <Sun /> : <Moon />}
+    </CinemaButton>
+  );
+  const wrapButton = (
+    <CinemaButton label={t("preview.wordWrap")} pressed={wrap} onClick={() => change({ wrap: !wrap })}>
+      <WrapText />
+    </CinemaButton>
+  );
+  const markdown = flavor === "markdown";
+
   return (
-    <div className="tgd-doc">
+    <div className="tgd-doc" onKeyDown={onDocKey}>
       {topbar}
-      {loaded && text !== "" && (
+      {loaded && editing && (
+        <div className="tgd-docbar" role="toolbar" aria-label={t("editor.controls")}>
+          {markdown && (
+            <div className="tgd-segment" role="group" aria-label={t("preview.viewMode")}>
+              <button type="button" aria-pressed={!mdPreview} onClick={() => setMdPreview(false)}>
+                {t("editor.write")}
+              </button>
+              <button type="button" aria-pressed={mdPreview} onClick={() => setMdPreview(true)}>
+                {t("editor.previewTab")}
+              </button>
+            </div>
+          )}
+          {markdown && <FormatBar disabled={mdPreview} onFormat={(a) => editor.current?.format(a)} />}
+          <span className="tgd-docbar-space" />
+          {!mdPreview && wrapButton}
+          {toneButton}
+          <button type="button" className="tgd-pill" onClick={cancelEdit} disabled={saving}>
+            {t(dirty ? "editor.cancel" : "editor.done")}
+          </button>
+          <button
+            type="button"
+            className="tgd-pill"
+            data-primary
+            onClick={() => void save()}
+            disabled={!dirty || saving || tooLarge}
+            title={t("editor.saveHint")}
+          >
+            <Save aria-hidden />
+            {t(saving ? "editor.saving" : "editor.save")}
+          </button>
+        </div>
+      )}
+      {loaded && !editing && (
         <div className="tgd-docbar" role="toolbar" aria-label={t("preview.readerControls")}>
           {rich && (
             <div className="tgd-segment" role="group" aria-label={t("preview.viewMode")}>
@@ -190,11 +334,15 @@ export default function TextPreview({
             </div>
           )}
           <span className="tgd-docbar-space" />
-          {showCode && (
+          {editable && (
+            <button type="button" className="tgd-pill" data-primary onClick={startEdit}>
+              <Pencil aria-hidden />
+              {t("editor.edit")}
+            </button>
+          )}
+          {hasText && showCode && (
             <>
-              <CinemaButton label={t("preview.wordWrap")} pressed={wrap} onClick={() => change({ wrap: !wrap })}>
-                <WrapText />
-              </CinemaButton>
+              {wrapButton}
               <CinemaButton
                 label={t("preview.lineNumbers")}
                 pressed={numbers && numberable}
@@ -205,21 +353,34 @@ export default function TextPreview({
               </CinemaButton>
             </>
           )}
-          <CinemaButton
-            label={t(tone === "dark" ? "preview.lightReader" : "preview.darkReader")}
-            onClick={() => change({ tone: tone === "dark" ? "light" : "dark" })}
-          >
-            {tone === "dark" ? <Sun /> : <Moon />}
-          </CinemaButton>
-          <CinemaButton
-            label={copied ? t("common.copied") : t("common.copy")}
-            onClick={() => void copyText(source).then(setCopied)}
-          >
-            {copied ? <Check className="tgd-ok" /> : <Copy />}
-          </CinemaButton>
+          {toneButton}
+          {hasText && (
+            <CinemaButton
+              label={copied ? t("common.copied") : t("common.copy")}
+              onClick={() => void copyText(source).then(setCopied)}
+            >
+              {copied ? <Check className="tgd-ok" /> : <Copy />}
+            </CinemaButton>
+          )}
           <span className="sr-only" role="status">
             {copied === null ? "" : copied ? t("common.copied") : t("preview.copyFailed")}
           </span>
+        </div>
+      )}
+
+      {editing && saveError && (
+        <div className="tgd-banner" data-tone="danger" role="alert">
+          <span>{saveError.message}</span>
+          {saveError.conflict && (
+            <button type="button" onClick={() => void save(true)} disabled={saving}>
+              {t("editor.overwrite")}
+            </button>
+          )}
+        </div>
+      )}
+      {editing && tooLarge && (
+        <div className="tgd-banner" role="status">
+          {t("editor.tooLarge", { size: formatBytes(draftBytes, i18n.language), limit: formatBytes(TEXT_LIMIT, i18n.language) })}
         </div>
       )}
 
@@ -253,7 +414,30 @@ export default function TextPreview({
             onRetry={failure === "network" ? () => setAttempt((a) => a + 1) : undefined}
           />
         )}
-        {loaded && (
+        {loaded && editing && (
+          <div className="tgd-reader tgd-reader-edit" data-tone={tone} data-preview={markdown && mdPreview}>
+            {markdown && mdPreview ? (
+              draft === "" ? (
+                <p className="tgd-reader-empty">{t("editor.nothingToPreview")}</p>
+              ) : (
+                <article className="tgd-md">
+                  <Markdown source={draft.slice(0, MAX_MARKDOWN)} />
+                  {draft.length > MAX_MARKDOWN && <p className="tgd-reader-note">{t("preview.markdownClipped")}</p>}
+                </article>
+              )
+            ) : (
+              <TextEditor
+                ref={editor}
+                value={draft}
+                onChange={setDraft}
+                label={t("editor.textLabel", { name: node.name })}
+                wrap={wrap}
+                markdown={markdown}
+              />
+            )}
+          </div>
+        )}
+        {loaded && !editing && (
           <div ref={readerRef} className="tgd-reader" data-tone={tone} tabIndex={0} role="region" aria-label={node.name}>
             {text === "" ? (
               <p className="tgd-reader-empty">{t("preview.emptyFile")}</p>

@@ -1,4 +1,4 @@
-import { del, get, patch, post, withQuery } from "./client";
+import { del, get, patch, post, putText, withQuery } from "./client";
 import type {
   AccountPatch,
   AccountStatus,
@@ -97,6 +97,15 @@ export const nodes = {
   move: (ids: Id[], target_id: Id) => post<{ nodes: DriveNode[] }>("/nodes/move", { ids, target_id }),
   copy: (ids: Id[], target_id: Id) => post<{ nodes: DriveNode[] }>("/nodes/copy", { ids, target_id }),
   trash: (ids: Id[]) => post<void>("/nodes/trash", { ids }),
+  /**
+   * Overwrites a text file (up to 2 MiB). `expectedModified` makes the server
+   * refuse with `edit_conflict` when the file changed since it was read.
+   */
+  saveContent: (id: Id, text: string, opts: { expectedModified?: string; mime?: string } = {}) =>
+    putText<DriveNode>(`/nodes/${id}/content`, text, {
+      "Content-Type": `${opts.mime ?? "text/plain"}; charset=utf-8`,
+      ...(opts.expectedModified ? { "X-TGD-Expected-Modified": opts.expectedModified } : {}),
+    }),
   telegram: (id: Id, signal?: AbortSignal) => get<TelegramInfo>(`/nodes/${id}/telegram`, undefined, signal),
   search: (params: SearchParams, cursor?: string | null, signal?: AbortSignal) =>
     get<Page<LocatedNode>>("/search", { ...params, cursor, limit: 200 }, signal),

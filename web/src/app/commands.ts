@@ -30,7 +30,7 @@ export type ClipboardState = { mode: "copy" | "cut"; ids: Id[]; names: string[];
 export const clipboard = store<ClipboardState>(null);
 export const useClipboard = () => useSyncExternalStore(clipboard.subscribe, clipboard.get);
 
-type Command = "new-folder" | "upload-files" | "upload-folder";
+type Command = "new-folder" | "new-note" | "upload-files" | "upload-folder";
 const commandListeners = new Set<(c: Command) => void>();
 export const commands = {
   emit(c: Command) {

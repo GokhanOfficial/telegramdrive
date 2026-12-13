@@ -2,7 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { isApiError } from "@/api/client";
-import { downloads, nodes, trash } from "@/api/endpoints";
+import { downloads, nodes, trash, uploads } from "@/api/endpoints";
 import { errorMessage } from "@/api/errors";
 import type { DriveNode, Id } from "@/api/types";
 import { toast } from "@/components/ui/toast";
@@ -173,9 +173,25 @@ export function useNodeActions() {
     [fail, invalidate],
   );
 
+  /** Creates an empty file (a 0-byte upload completes at once). */
+  const createFile = useCallback(
+    async (parent: Id, name: string): Promise<DriveNode | null> => {
+      try {
+        const res = await uploads.create({ parent_id: parent, name, size: 0, mtime: Math.floor(Date.now() / 1000) });
+        return res.status === "completed" ? res.node : null;
+      } catch (e) {
+        fail(e);
+        return null;
+      } finally {
+        invalidate();
+      }
+    },
+    [fail, invalidate],
+  );
+
   return useMemo(
-    () => ({ move, copy, moveToTrash, rename, mkdir, restore, invalidate }),
-    [move, copy, moveToTrash, rename, mkdir, restore, invalidate],
+    () => ({ move, copy, moveToTrash, rename, mkdir, createFile, restore, invalidate }),
+    [move, copy, moveToTrash, rename, mkdir, createFile, restore, invalidate],
   );
 }
 

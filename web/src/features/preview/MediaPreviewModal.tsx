@@ -38,6 +38,10 @@ const PdfPreview = lazy<ComponentType<PdfProps>>(() =>
 );
 
 export interface MediaPreviewProps {
+  /** Resolved node to display (allows showing a newly created or saved node before the listing refetches). */
+  node?: DriveNode;
+  /** Stable session identity for the currently open preview slot (survives save-induced node ID replacements). */
+  sessionKey?: Id;
   /** Previewable files of the current listing, in listing order. */
   items: DriveNode[];
   index: number;
@@ -47,32 +51,48 @@ export interface MediaPreviewProps {
   siblings: readonly DriveNode[];
   locationOf: (n: DriveNode) => string;
   onShow: (id: Id) => void;
+  onSavedNode?: (saved: DriveNode) => void;
   onClose: () => void;
+  /** Open the current text file straight in the editor (a note just created). */
+  initialEdit?: boolean;
 }
 
 export default function MediaPreviewModal({
+  node: propNode,
+  sessionKey,
   items,
   index,
   hasMore,
   siblings,
   locationOf,
   onShow,
+  onSavedNode,
   onClose,
+  initialEdit = false,
 }: MediaPreviewProps) {
   const { t, i18n } = useTranslation();
-  const node = items[index]!;
+  const node = propNode ?? items[index]!;
   const kind = mediaKind(node);
   const src = previewUrl(node.id);
   const contentRef = useRef<HTMLDivElement>(null);
   const opener = useRef<HTMLElement | null>(null);
   const video = useRef<VideoHandle | null>(null);
   const [info, setInfo] = useState(false);
+  /** The text editor holds changes that are not saved. */
+  const dirty = useRef(false);
+  const onDirty = useCallback((d: boolean) => {
+    dirty.current = d;
+  }, []);
+  const discardOk = useCallback(() => !dirty.current || window.confirm(t("editor.discardConfirm")), [t]);
   const [meta, setMeta] = useState<{ id: Id; width: number; height: number } | null>(null);
 
-  const prevId = items[index - 1]?.id;
-  const nextId = items[index + 1]?.id;
-  const onPrev = useMemo(() => (prevId ? () => onShow(prevId) : undefined), [prevId, onShow]);
-  const onNext = useMemo(() => (nextId ? () => onShow(nextId) : undefined), [nextId, onShow]);
+  const prevId = index > 0 ? items[index - 1]?.id : undefined;
+  const nextId = index >= 0 ? items[index + 1]?.id : undefined;
+  const onPrev = useMemo(() => (prevId ? () => discardOk() && onShow(prevId) : undefined), [prevId, onShow, discardOk]);
+  const onNext = useMemo(() => (nextId ? () => discardOk() && onShow(nextId) : undefined), [nextId, onShow, discardOk]);
+  const close = useCallback(() => {
+    if (discardOk()) onClose();
+  }, [discardOk, onClose]);
 
   const onMeta = useCallback((id: Id, width: number, height: number) => setMeta({ id, width, height }), []);
   const download = () => downloadNodes([node]);
@@ -102,7 +122,7 @@ export default function MediaPreviewModal({
     return () => window.removeEventListener("keydown", onKey);
   }, [kind, onPrev, onNext, toggleInfo]);
 
-  const preload = [items[index + 1], items[index - 1]]
+  const preload = (index >= 0 ? [items[index + 1], items[index - 1]] : [])
     .filter((n): n is DriveNode => !!n && n.size <= PRELOAD_MAX_BYTES && mediaKind(n) === "photo")
     .map((n) => previewUrl(n.id));
 
@@ -114,17 +134,17 @@ export default function MediaPreviewModal({
     <PreviewTopbar
       name={node.name}
       meta={details.filter(Boolean)}
-      position={`${index + 1} / ${items.length}${hasMore ? "+" : ""}`}
+      position={index >= 0 ? `${index + 1} / ${items.length}${hasMore ? "+" : ""}` : ""}
       nav={kind === "pdf" || kind === "text" ? { onPrev, onNext } : undefined}
       infoOpen={info}
       onInfo={toggleInfo}
       onDownload={download}
-      onClose={onClose}
+      onClose={close}
     />
   );
 
   return (
-    <Dialog.Root open onOpenChange={(open) => !open && onClose()}>
+    <Dialog.Root open onOpenChange={(open) => !open && close()}>
       <Dialog.Portal>
         <Dialog.Overlay className="tgd-cinema-overlay" />
         <Dialog.Content
@@ -189,7 +209,16 @@ export default function MediaPreviewModal({
                 <PdfPreview key={node.id} node={node} src={src} topbar={topbar} onDownload={download} />
               </Suspense>
             ) : kind === "text" ? (
-              <TextPreview key={node.id} node={node} src={src} topbar={topbar} onDownload={download} />
+              <TextPreview
+                key={sessionKey ?? node.id}
+                node={node}
+                src={src}
+                topbar={topbar}
+                onDownload={download}
+                initialEdit={initialEdit}
+                onDirtyChange={onDirty}
+                onSaved={(saved) => (onSavedNode ? onSavedNode(saved) : saved.id !== node.id && onShow(saved.id))}
+              />
             ) : (
               <PhotoPreview
                 node={node}

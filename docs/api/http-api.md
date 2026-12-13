@@ -196,6 +196,7 @@ Devices settings.
 | POST `/nodes/copy` | Copies `ids` to the directory `target_id` and returns `{nodes}`. Copied folders populate through background jobs. |
 | POST `/nodes/trash` | Trashes `ids` and their descendants. |
 | GET, HEAD `/nodes/{id}/content` | Serves file content with HTTP Range support and optional `?inline=1` for preview. |
+| PUT `/nodes/{id}/content` | Replaces file content with 0–2 MiB of raw bytes and returns the new node. |
 | GET `/nodes/{id}/telegram` | Returns actual Telegram document names, captions, and message IDs for a file. |
 | GET `/zip?ids=…` | Downloads a streaming ZIP of comma-separated node IDs. |
 | GET `/search?q=…` | Finds nodes by name (ASCII case-insensitive) and optional filters (`kind=photo\|video\|audio\|document\|archive`, `ext`, `min_size`, `max_size`, `after`, `before`, `sort=modified_at\|name\|size`, `dir=asc\|desc`, `limit`, `cursor`). At least `q` or one filter is required. Date-only `after`/`before` (`YYYY-MM-DD`) are interpreted in UTC (`before` inclusive of the whole day); RFC 3339 timestamps are inclusive in UTC. Validation errors return `400` (`invalid_search`, `invalid_kind`, `invalid_ext`, `invalid_size`, `invalid_date`, `invalid_sort`, `invalid_dir`). |
@@ -209,6 +210,25 @@ until it is null. During caption synchronization, file nodes report
 `status:"caption_pending"`. A copy uses a new logical file ID but retains
 the original Telegram document filename, as dictated by Telegram's copy
 operation.
+
+## Saving editor changes
+
+Send the raw file body to `PUT /api/nodes/{id}/content` with the session
+cookie and `X-TGD-CSRF: 1`. An empty body truncates the file. To prevent
+stale edits, send the original `modified_at` as `X-TGD-Expected-Modified`
+(RFC 3339 with optional nanoseconds). A different instant returns
+`409 edit_conflict`. Invalid timestamps and directories return
+`400 invalid_request`, invalid IDs return `400 invalid_id`, and missing,
+trashed or other users' nodes return `404 not_found`.
+
+A successful save returns `200 OK` with the node object directly. Use its
+**new ID** and `modified_at` for subsequent requests. The parent, name and
+MIME type stay the same. Publication atomically replaces the old node and
+queues permanent deletion of its Telegram messages. Both versions count
+toward quota until cleanup. The body is buffered in memory and uses the
+normal upload encryption and hash pipeline. Bodies over 2 MiB return
+`413 payload_too_large`, insufficient quota returns `413 quota_exceeded`,
+and a locked encryption key returns `423 key_locked`.
 
 ## File content and preview
 

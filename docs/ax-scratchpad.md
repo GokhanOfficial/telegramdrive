@@ -1,0 +1,1 @@
+- On prometheus, run the Go integration suite with rclone v1.76.1 on PATH. The system v1.60.1 lacks the S3 flags used by TestRclonePutObject.

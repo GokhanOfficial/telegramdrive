@@ -6,6 +6,7 @@ import {
   FolderInput,
   FolderOpen,
   FolderPlus,
+  FilePlus,
   FolderUp,
   Info,
   Pencil,
@@ -21,6 +22,7 @@ import { clipboard, commands, useClipboard } from "@/app/commands";
 import { toast } from "@/components/ui/toast";
 import type { MenuEntry } from "@/components/ui/overlays";
 import { mediaKind } from "@/features/preview/media";
+import { noteFileName } from "@/features/preview/markdownFormat";
 import { modKey } from "@/lib/media";
 import { emptySelection, selectAll, type Selection } from "@/lib/selection";
 import { downloadNodes, useNodeActions } from "./actions";
@@ -41,7 +43,7 @@ export function useBrowserController<T extends DriveNode>({
   folder: { id: Id; name: string } | null;
   items: T[];
   onOpen: (n: T) => void;
-  onPreview: (n: T) => void;
+  onPreview: (n: T, opts?: { edit?: boolean }) => void;
   onToggleDetails: () => void;
 }) {
   const { t } = useTranslation();
@@ -50,6 +52,7 @@ export function useBrowserController<T extends DriveNode>({
   const [selection, setSelection] = useState<Selection>(emptySelection);
   const [rename, setRename] = useState<T | null>(null);
   const [newFolder, setNewFolder] = useState(false);
+  const [newNote, setNewNote] = useState(false);
   const [transfer, setTransfer] = useState<{ mode: "move" | "copy"; items: T[] } | null>(null);
 
   const setClipboard = useCallback(
@@ -133,6 +136,7 @@ export function useBrowserController<T extends DriveNode>({
   const backgroundMenu: MenuEntry[] | undefined = folder
     ? [
         { key: "new", label: t("nav.newFolder"), icon: <FolderPlus className="size-4" />, onSelect: () => setNewFolder(true) },
+        { key: "newNote", label: t("nav.newNote"), icon: <FilePlus className="size-4" />, onSelect: () => setNewNote(true) },
         { key: "upFiles", label: t("nav.uploadFiles"), icon: <Upload className="size-4" />, onSelect: () => commands.emit("upload-files") },
         { key: "upDir", label: t("nav.uploadFolder"), icon: <FolderUp className="size-4" />, onSelect: () => commands.emit("upload-folder") },
         "separator",
@@ -212,6 +216,23 @@ export function useBrowserController<T extends DriveNode>({
           onSubmit={async (name) => !!(await actions.mkdir(folder.id, name))}
         />
       )}
+      {folder && (
+        <NameDialog
+          open={newNote}
+          onOpenChange={setNewNote}
+          title={t("nav.newNote")}
+          submitLabel={t("common.create")}
+          initial={t("names.newNoteDefault")}
+          selectStem
+          allowInitial
+          onSubmit={async (name) => {
+            const made = await actions.createFile(folder.id, noteFileName(name));
+            // The note opens in the editor once the refreshed listing has it.
+            if (made) onPreview(made as T, { edit: true });
+            return !!made;
+          }}
+        />
+      )}
       <MoveCopyDialog
         open={!!transfer}
         onOpenChange={(o) => !o && setTransfer(null)}
@@ -230,6 +251,7 @@ export function useBrowserController<T extends DriveNode>({
     onShortcut,
     dialogs,
     openNewFolder: () => setNewFolder(true),
+    openNewNote: () => setNewNote(true),
     openTransfer: (mode: "move" | "copy", targets: T[]) => setTransfer({ mode, items: targets }),
     actions,
   };

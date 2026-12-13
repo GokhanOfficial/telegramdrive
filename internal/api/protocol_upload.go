@@ -16,14 +16,21 @@ func (d protocolDrive) put(ctx context.Context, req uploadRequest, body io.Reade
 		return false, err
 	}
 	defer d.s.releaseUploadSlot()
+	_, replaced, err := d.uploadWhole(ctx, req, body, readDeadline)
+	return replaced, err
+}
+
+// uploadWhole requires the caller to hold an upload slot, including while
+// buffering a bounded editor request. Empty files complete in beginUpload.
+func (d protocolDrive) uploadWhole(ctx context.Context, req uploadRequest, body io.Reader, readDeadline func()) (*node, bool, error) {
 	req.streamOwner = d.s.streamOwner
-	u, _, _, err := d.s.beginUpload(ctx, d.owner, req)
+	u, _, completed, err := d.s.beginUpload(ctx, d.owner, req)
 	if err != nil || u.ID == 0 {
-		return u.Replace != nil, err
+		return &completed, u.Replace != nil, err
 	}
 	release, err := d.s.lockUpload(ctx, u.ID, true)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	defer release()
 	done := false
@@ -38,21 +45,21 @@ func (d protocolDrive) put(ctx context.Context, req uploadRequest, body io.Reade
 	}()
 	current, err := d.s.uploadByID(ctx, u.Owner, u.ID)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if current.State != "uploading" {
-		return false, errPrecondition
+		return nil, false, errPrecondition
 	}
 	parts, err := d.s.uploadParts(ctx, u.ID)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	for i := range parts {
 		p := &parts[i]
 		for start := int64(0); start < p.Size; {
 			end := min(p.Size, start+u.chunkSize())
 			if err := d.s.storeChunk(ctx, u, p, len(parts), d.username, start, end, body, readDeadline); err != nil {
-				return false, err
+				return nil, false, err
 			}
 			start = end
 		}
@@ -62,5 +69,5 @@ func (d protocolDrive) put(ctx context.Context, req uploadRequest, body io.Reade
 		err = io.ErrUnexpectedEOF
 	}
 	done = err == nil
-	return u.Replace != nil, err
+	return n, u.Replace != nil, err
 }

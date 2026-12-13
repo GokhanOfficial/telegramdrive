@@ -81,6 +81,17 @@ export function reportApiError(e: ApiError): void {
   listeners.forEach((l) => l(e));
 }
 
+async function finish<T>(res: Response): Promise<T> {
+  if (!res.ok) {
+    const err = errorFromResponse(res.status, res.statusText, await res.text().catch(() => ""), res.headers.get("Retry-After"));
+    reportApiError(err);
+    throw err;
+  }
+  if (res.status === 204) return undefined as T;
+  const text = await res.text();
+  return (text ? JSON.parse(text) : undefined) as T;
+}
+
 export async function request<T>(method: Method, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (method !== "GET") headers[CSRF_HEADER] = "1";
@@ -92,14 +103,19 @@ export async function request<T>(method: Method, path: string, body?: unknown, s
     body: body === undefined ? undefined : JSON.stringify(body),
     signal,
   });
-  if (!res.ok) {
-    const err = errorFromResponse(res.status, res.statusText, await res.text().catch(() => ""), res.headers.get("Retry-After"));
-    reportApiError(err);
-    throw err;
-  }
-  if (res.status === 204) return undefined as T;
-  const text = await res.text();
-  return (text ? JSON.parse(text) : undefined) as T;
+  return finish<T>(res);
+}
+
+/** PUTs a raw text body (not JSON); the response is JSON like any other call. */
+export async function putText<T>(path: string, text: string, headers: Record<string, string> = {}, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(`/api${path}`, {
+    method: "PUT",
+    headers: { Accept: "application/json", [CSRF_HEADER]: "1", ...headers },
+    credentials: "same-origin",
+    body: text,
+    signal,
+  });
+  return finish<T>(res);
 }
 
 export const get = <T>(path: string, query?: Query, signal?: AbortSignal) =>

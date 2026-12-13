@@ -20,6 +20,7 @@ export function NameDialog({
   submitLabel,
   initial = "",
   selectStem,
+  allowInitial,
   onSubmit,
 }: {
   open: boolean;
@@ -28,6 +29,8 @@ export function NameDialog({
   submitLabel: string;
   initial?: string;
   selectStem?: boolean;
+  /** Submitting the suggested name is fine (creating, as opposed to renaming). */
+  allowInitial?: boolean;
   onSubmit: (name: string) => Promise<boolean>;
 }) {
   const { t } = useTranslation();
@@ -60,7 +63,7 @@ export function NameDialog({
       width="sm"
       onSubmit={async () => {
         setTouched(true);
-        if (problem || name === initial) {
+        if (problem || (name === initial && !allowInitial)) {
           if (name === initial && !problem) onOpenChange(false);
           return;
         }

@@ -28,6 +28,7 @@ const (
 )
 
 type upload struct {
+	editModified           *time.Time // editor saves purge the previous version on publication
 	ChunkBytes             *int64
 	CopySource, Replace    *int64
 	ContentHash            *string
@@ -176,6 +177,7 @@ func (s *server) createUpload(w http.ResponseWriter, r *http.Request, auth user,
 }
 
 type uploadRequest struct {
+	edit          *node
 	parent        int64
 	name          string
 	size          int64
@@ -210,9 +212,9 @@ func (s *server) beginUpload(ctx context.Context, owner int64, req uploadRequest
 	}
 	encrypted := encryption != "null"
 	var header []byte
-	if encrypted && req.size != 0 {
+	if encrypted && (req.size != 0 || req.edit != nil) {
 		key, err := s.masterKey()
-		if err == nil {
+		if err == nil && req.size != 0 {
 			header, err = tgcrypto.NewFileHeader(key)
 		}
 		if err != nil {
@@ -231,7 +233,14 @@ func (s *server) beginUpload(ctx context.Context, owner int64, req uploadRequest
 			return err
 		}
 		parent := req.parent
-		if req.path != nil {
+		if req.edit != nil {
+			id := nodeID(*req.edit)
+			u.Replace, u.editModified = &id, &req.edit.Modified
+			if req.edit.Parent != nil {
+				parent, _ = strconv.ParseInt(*req.edit.Parent, 10, 64)
+			}
+			u.Name, u.MIME = req.edit.Name, req.edit.MIME
+		} else if req.path != nil {
 			d := protocolDrive{s: s, owner: owner}
 			var err error
 			parent, u.Name, err = d.writeParent(ctx, tx, req.path, req.createParents)
@@ -360,6 +369,13 @@ func (s *server) reserveUploadName(ctx context.Context, tx *sql.Tx, u upload, pa
 		return err
 	}
 	n, err := s.childNode(ctx, tx, u.Owner, parent, u.Name)
+	// An editor save must never turn into a create if the target moved
+	// or was replaced while the request body was being read.
+	if u.editModified != nil {
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && !n.Modified.Equal(*u.editModified)) {
+			return errPrecondition
+		}
+	}
 	if err == nil && (u.Replace == nil || nodeID(n) != *u.Replace) {
 		return errNameConflict
 	}
@@ -386,8 +402,19 @@ func (s *server) insertUploadedNode(ctx context.Context, tx *sql.Tx, u upload, h
 		if err != nil {
 			return node{}, err
 		}
+		if u.editModified != nil && !previous.Modified.Equal(*u.editModified) {
+			return node{}, errPrecondition
+		}
 		if err := s.trashTree(ctx, tx, u.Owner, *u.Replace, now); err != nil {
 			return node{}, err
+		}
+		if u.editModified != nil {
+			if _, err := tx.ExecContext(ctx, s.db.Rebind("UPDATE nodes SET purging = TRUE WHERE user_id = ? AND id = ?"), u.Owner, *u.Replace); err != nil {
+				return node{}, err
+			}
+			if _, err := s.jobs.EnqueueTx(ctx, tx, trashPurgeJob, nil, jobs.Dedupe(trashPurgeJob)); err != nil {
+				return node{}, err
+			}
 		}
 	}
 	var id int64

@@ -8,6 +8,7 @@ import {
   FolderUp,
   HardDrive,
   KeyRound,
+  FilePlus,
   LogOut,
   Menu,
   Monitor,
@@ -74,6 +75,15 @@ function NewMenu({ compact }: { compact?: boolean }) {
             if (!onFiles) navigate("/files");
             // Let the explorer mount before it receives the command.
             setTimeout(() => commands.emit("new-folder"), onFiles ? 0 : 50);
+          },
+        },
+        {
+          key: "note",
+          label: t("nav.newNote"),
+          icon: <FilePlus className="size-4" />,
+          onSelect: () => {
+            if (!onFiles) navigate("/files");
+            setTimeout(() => commands.emit("new-note"), onFiles ? 0 : 50);
           },
         },
         "separator",

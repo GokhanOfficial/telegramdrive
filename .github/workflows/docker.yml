@@ -6,11 +6,11 @@ name: docker
 # - weekly schedule: no-cache rebuild to refresh base image and OS packages
 on:
   push:
+    paths-ignore: ['**.md', 'docs/**', '.github/dependabot.yml']
     branches: [main, "feat/**"]
     tags: ["v*"]
-  pull_request:
   schedule:
-    - cron: "0 2 * * 1" # Mondays 02:00 UTC (weekly no-cache base refresh)
+    - cron: "0 2 1 * *" # 1st of month 02:00 UTC (monthly no-cache base refresh)
   workflow_dispatch:
 
 permissions:

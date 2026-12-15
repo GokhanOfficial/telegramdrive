@@ -1,58 +1,70 @@
+# Dependabot — ortak politika (2026-12, Actions kotası diyeti)
+#
+# - Sürüm güncellemeleri AYLIK (ayın 1'i 04:00 İstanbul) ve ekosistem başına TEK PR:
+#   minor + patch tek grupta toplanır. Haftalık ve klasör başına ayrı PR'lar her biri
+#   CI + image derlemesi tetiklediği için kotanın en büyük tüketicisiydi.
+# - Aynı ekosistemin klasörleri (`directories`) tek kayıtta: tek PR, tek derleme.
+# - open-pull-requests-limit: 2 — birikme olmasın.
+# - cooldown 3 gün: yeni yayımlanan sürüm (olası kötü amaçlı/geri çekilen yayın) beklenir.
+# - GÜVENLİK güncellemeleri bu takvime bağlı değildir; açık bulunduğunda hemen gelir.
+# - Kasıtlı `ignore` kuralları (ör. major sürümler, postgres major) korunmuştur.
+
 version: 2
 updates:
   - package-ecosystem: gomod
-    directory: /
+    directory: "/"
     schedule:
-      interval: weekly
-      day: monday
-    cooldown:
-      default-days: 3 # Wait 3 days after release to reduce supply-chain risk
-    open-pull-requests-limit: 5
+      interval: monthly
+      time: "04:00"
+      timezone: Europe/Istanbul
+    cooldown: { default-days: 3 }
+    open-pull-requests-limit: 2
     groups:
-      minor-patch:
+      gomod-minor-patch:
+        patterns: ["*"]
         update-types: [minor, patch]
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
-
   - package-ecosystem: npm
-    directory: /web
+    directory: "/web"
     schedule:
-      interval: weekly
-      day: monday
-    cooldown:
-      default-days: 3
-    open-pull-requests-limit: 5
+      interval: monthly
+      time: "04:00"
+      timezone: Europe/Istanbul
+    cooldown: { default-days: 3 }
+    open-pull-requests-limit: 2
     groups:
-      minor-patch:
+      npm-minor-patch:
+        patterns: ["*"]
         update-types: [minor, patch]
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
-
   - package-ecosystem: docker
-    directory: /
+    directory: "/"
     schedule:
-      interval: weekly
-      day: monday
-    cooldown:
-      default-days: 3
-    open-pull-requests-limit: 5
+      interval: monthly
+      time: "04:00"
+      timezone: Europe/Istanbul
+    cooldown: { default-days: 3 }
+    open-pull-requests-limit: 2
     groups:
-      minor-patch:
+      docker-minor-patch:
+        patterns: ["*"]
         update-types: [minor, patch]
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
-
   - package-ecosystem: github-actions
-    directory: /
+    directory: "/"
     schedule:
-      interval: weekly
-      day: monday
-    cooldown:
-      default-days: 3
-    open-pull-requests-limit: 5
+      interval: monthly
+      time: "04:00"
+      timezone: Europe/Istanbul
+    cooldown: { default-days: 3 }
+    open-pull-requests-limit: 2
     groups:
-      minor-patch:
+      github-actions-minor-patch:
+        patterns: ["*"]
         update-types: [minor, patch]

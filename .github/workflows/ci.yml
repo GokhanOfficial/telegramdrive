@@ -2,12 +2,18 @@ name: ci
 
 on:
   push:
+    paths-ignore: ['**.md', 'docs/**', '.github/dependabot.yml']
     branches: [main, "feat/**"]
   pull_request:
+    paths-ignore: ['**.md', 'docs/**', '.github/dependabot.yml']
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   security:

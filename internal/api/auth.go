@@ -8,7 +8,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
-	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -98,10 +97,7 @@ func matchesPassword(password, encoded string) bool {
 }
 
 func (s *server) limitPasswords(w http.ResponseWriter, r *http.Request) bool {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
+	host := clientIP(r)
 	now := time.Now()
 	s.loginMu.Lock()
 	defer s.loginMu.Unlock()

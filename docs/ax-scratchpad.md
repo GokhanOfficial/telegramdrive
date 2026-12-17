@@ -1,2 +1,2 @@
-- On prometheus, run the Go integration suite with rclone v1.76.1 on PATH. The system v1.60.1 lacks the S3 flags used by TestRclonePutObject.
 - On prometheus, `/tmp` is `tmpfs` (RAM/swap): never write large temp files under `/tmp` or allocate GiB-scale synthetic fixtures in memory; run ad-hoc Go stress/measurement scripts with `GOMEMLIMIT` / `MemoryMax` caps.
+- prometheus: system rclone is the official v1.76.1 .deb (2026-12-17); the Debian v1.60.1 lacked the S3 flags TestRclonePutObject uses.

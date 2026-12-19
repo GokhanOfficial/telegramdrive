@@ -46,7 +46,7 @@ If `data/` is created by Docker instead (it does so as root when missing), the
 app cannot write its database and master key; fix it with the `chown` above.
 
 The container runs hardened: read-only root filesystem, a small `/tmp`
-tmpfs, no capabilities, `no-new-privileges`, 512 MiB memory limit. Anything
+tmpfs, no capabilities, `no-new-privileges`, 1536 MiB memory limit. Anything
 the app writes goes to `/data` (= `./data`). If you enable the upload spool,
 point `TELEGRAMDRIVE_SPOOL_DIR` at a directory under `/data`.
 
@@ -132,3 +132,18 @@ host only downloads a small image (a static binary on distroless). Do not add a 
 - Health status: `docker inspect --format '{{json .State.Health}}' telegramdrive-telegramdrive-1`.
   The image's healthcheck runs `/telegramdrive healthcheck`, which requests
   `/healthz` on the configured `http.address`.
+
+### Archive jobs
+
+Extract and compress share a separate encrypted spool. These defaults apply independently of protocol uploads. Adjust the container and Go memory limits when increasing decoder memory.
+
+```dotenv
+
+# Archive jobs (spool defaults to <data-dir>/archive-spool)
+# TELEGRAMDRIVE_ARCHIVE_MAX_MEMORY_BYTES=1073741824
+# TELEGRAMDRIVE_ARCHIVE_MAX_DISK_BYTES=10737418240
+# TELEGRAMDRIVE_ARCHIVE_MAX_ENTRIES=10000
+# TELEGRAMDRIVE_ARCHIVE_MAX_TOTAL_BYTES=53687091200
+# TELEGRAMDRIVE_ARCHIVE_MAX_RATIO=200
+# TELEGRAMDRIVE_ARCHIVE_SPOOL_DIR=/data/archive-spool
+```

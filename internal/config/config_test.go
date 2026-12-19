@@ -324,3 +324,21 @@ func TestOIDCConfigValidation(t *testing.T) {
 		t.Fatalf("unexpected OIDC config: %+v / %+v", cfg.OIDC, cfg.Setup)
 	}
 }
+
+func TestArchiveLimits(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "data-dir: /drive\narchive:\n  max-entries: 7\n"))
+	if err != nil || cfg.Archive.MaxEntries != 7 || cfg.Archive.SpoolDir != "/drive/archive-spool" {
+		t.Fatal(cfg, err)
+	}
+	for k, v := range map[string]string{"MAX_MEMORY_BYTES": "123", "MAX_DISK_BYTES": "456", "MAX_ENTRIES": "5", "MAX_TOTAL_BYTES": "789", "MAX_RATIO": "3", "SPOOL_DIR": "/work"} {
+		t.Setenv("TELEGRAMDRIVE_ARCHIVE_"+k, v)
+	}
+	cfg, err = Load("")
+	if err != nil || cfg.Archive != (ArchiveConfig{123, 456, 5, 789, 3, "/work"}) {
+		t.Fatal(cfg, err)
+	}
+	t.Setenv("TELEGRAMDRIVE_ARCHIVE_MAX_RATIO", "0")
+	if _, err = Load(""); err == nil {
+		t.Fatal("zero ratio accepted")
+	}
+}

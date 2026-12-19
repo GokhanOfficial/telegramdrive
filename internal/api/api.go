@@ -24,6 +24,7 @@ import (
 )
 
 type server struct {
+	archives     archiveQueue
 	activeMu     sync.Mutex
 	activeParts  map[int64]int
 	partLocks    [128]sync.Mutex
@@ -108,6 +109,7 @@ func newAPI(database *db.DB, cfg *config.Config, logger *slog.Logger, runQR qrRu
 	stopJobs := s.startJobs(logger)
 	stopMultipart := s.multipart.start()
 	mux := http.NewServeMux()
+	stopArchives := s.startArchives(mux)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		if err := database.PingContext(r.Context()); err != nil {
 			http.Error(w, "database unavailable", http.StatusServiceUnavailable)
@@ -238,6 +240,7 @@ func newAPI(database *db.DB, cfg *config.Config, logger *slog.Logger, runQR qrRu
 			}
 			mux.ServeHTTP(w, r)
 		}), func() error {
+			stopArchives()
 			s.stopQR()
 			stopMultipart()
 			stopJobs()

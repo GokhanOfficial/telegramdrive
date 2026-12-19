@@ -58,7 +58,7 @@ export function TransfersDock() {
   return (
     <section
       aria-label={t("nav.transfers")}
-      className="anim-pop fixed right-4 bottom-4 z-30 hidden w-[380px] overflow-hidden rounded-2xl border border-line bg-raised shadow-pop md:block"
+      className="anim-pop hidden w-[380px] overflow-hidden rounded-2xl border border-line bg-raised shadow-pop md:block"
     >
       <header className="flex h-12 items-center gap-2 border-b border-line bg-shelf pr-2 pl-4">
         <div className="min-w-0 flex-1">

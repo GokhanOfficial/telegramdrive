@@ -788,3 +788,43 @@ setting (source `file` or `env`, PUT returns 409 `locked_setting`).
 Runtime changes are stored as JSON including credentials in the database.
 Protect database backups accordingly. Changes retire pooled clients and
 can interrupt active transfers. Saving does not test connectivity.
+
+## Background archives
+
+All endpoints require a session. Mutations require `X-TGD-CSRF: 1`.
+IDs are strings. The root parent ID is `"0"`. Passwords are optional,
+sent in JSON only, and never included in job history.
+
+| Method and path | Request and response |
+| --- | --- |
+| POST /api/archive/inspect | Send `{"node_id":"42","password":"…"}`. Returns 200 with the listing summary below. |
+| POST /api/archive/extract | Same input. Returns 202 with `{"job":ArchiveJob}`. Creates a new sibling folder, adding a numeric suffix (` (1)`, ` (2)`, as elsewhere) on conflict. Returns 429 `archive_queue_full` when the caller already has 5 queued or running jobs. |
+| POST /api/archive/compress | Send `{"ids":["42","43"],"parent_id":"0","name":"photos.zip"}`. Select 1–500 nodes. Returns 202 with `{"job":ArchiveJob}`. The server appends .zip if needed. |
+| GET /api/archive/jobs | Returns 200 with `{"jobs":[ArchiveJob]}`, newest 50 for the caller. |
+| GET /api/archive/jobs/{id} | Returns 200 with ArchiveJob. |
+| POST /api/archive/jobs/{id}/cancel | Returns 200 with `{"job":ArchiveJob}`. Cancellation is asynchronous and idempotent. |
+| DELETE /api/archive/jobs/{id} | Deletes finished history with 204. Active jobs return 409 `job_active`. |
+
+Example inspection response
+
+```json
+{"format":"zip","volumes":[{"id":"42","name":"photos.zip","size":123}],"encrypted":false,"needs_password":false,"entry_count":1,"dir_count":0,"total_uncompressed":5,"limits":{"max_entries":10000,"max_total_bytes":53687091200,"max_disk_bytes":10737418240,"max_memory_bytes":1073741824}}
+```
+
+Supported inputs include ZIP/ZIP64, RAR4/5 and 7z, including sibling
+`.partN.rar`, `.rar` plus `.r00`, `.7z.001` and byte-split `.zip.001`.
+Spanned .z01 ZIPs are unsupported. Encrypted headers can hide counts until a
+password is supplied. Example ArchiveJob
+
+```json
+{"id":"abc","kind":"extract","state":"queued","source_name":"photos.zip","target_id":null,"target_name":null,"parent_id":"0","entries_done":0,"entries_total":null,"entries_skipped":0,"bytes_done":0,"bytes_total":null,"error":null,"created_at":"2026-12-19T12:00:00Z","updated_at":"2026-12-19T12:00:00Z","finished_at":null}
+```
+
+Kinds are `extract` and `compress`. States are `queued`, `running`,
+`succeeded`, `failed` and `canceled`. Errors use `{"error":{"code":"…","message":"…"}}`.
+Missing resources return 404, locked keys 423 and storage outages 503.
+Format and limit errors return 422 or appear on the job as `invalid_archive`,
+`unsupported_archive`, `missing_volume`, `wrong_password`, `too_many_entries`,
+`archive_too_large`, `ratio_exceeded`, `entry_too_large`, `memory_limit` or
+`disk_limit`. Jobs can also report `quota_exceeded`, `key_locked`,
+`storage_unavailable`, `interrupted` or `canceled`.

@@ -27,10 +27,10 @@ type fakeOIDCProvider struct {
 	kid    string
 
 	// Set before each authorize/callback round-trip.
-	nextSub      string
-	nextEmail    string
-	nextUsername string
-	lastNonce    string
+	nextSub       string
+	nextEmail     string
+	nextUsername  string
+	lastNonce     string
 	lastChallenge string
 }
 

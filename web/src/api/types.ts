@@ -146,6 +146,46 @@ export interface ArchiveListing {
   entries: ArchiveEntry[];
 }
 
+/** Server-side extract/compress job (`/api/archive/jobs`). */
+export type ArchiveJobKind = "extract" | "compress";
+export type ArchiveJobState = "queued" | "running" | "succeeded" | "failed" | "canceled";
+
+export interface ArchiveJob {
+  id: Id;
+  kind: ArchiveJobKind;
+  state: ArchiveJobState;
+  source_name: string;
+  /** The extracted folder or the created ZIP, once it exists. */
+  target_id: Id | null;
+  target_name: string | null;
+  parent_id: Id;
+  entries_done: number;
+  entries_total: number | null;
+  /** Symlinks, hardlinks and devices the extraction left out. */
+  entries_skipped: number;
+  bytes_done: number;
+  bytes_total: number | null;
+  error: { code: string; message: string } | null;
+  created_at: string;
+  updated_at: string;
+  finished_at: string | null;
+}
+
+export type ArchiveFormat = "zip" | "rar" | "7z";
+
+export interface ArchiveInspection {
+  format: ArchiveFormat;
+  /** Every volume of a multi-volume set, in order; one entry otherwise. */
+  volumes: { id: Id; name: string; size: number }[];
+  encrypted: boolean;
+  /** No password, or a wrong one, was given for an encrypted archive. */
+  needs_password: boolean;
+  entry_count: number;
+  dir_count: number;
+  total_uncompressed: number | null;
+  limits: { max_entries: number; max_total_bytes: number; max_disk_bytes: number; max_memory_bytes: number };
+}
+
 export interface NodeFlagsPatch {
   is_starred?: boolean;
   is_archived?: boolean;

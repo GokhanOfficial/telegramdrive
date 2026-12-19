@@ -39,6 +39,7 @@ import { useFolderDrop } from "@/features/explorer/dnd";
 import { TelegramImportHost } from "@/features/imports/TelegramImportHost";
 import { StorageSetupBanner } from "@/features/telegram/StorageSetup";
 import { TransfersDock } from "@/features/transfers/TransfersDock";
+import { ArchiveJobsDock } from "@/features/archive/ArchiveJobsDock";
 import { applyLocale } from "@/i18n";
 import { cn } from "@/lib/cn";
 import { formatBytes } from "@/lib/format";
@@ -652,7 +653,11 @@ export function Shell() {
       <MobileNewButton />
       <UploadPickers />
       <TelegramImportHost />
-      <TransfersDock />
+      {/* Archive jobs sit above the transfers panel; both stack bottom-right. */}
+      <div className="pointer-events-none fixed right-4 bottom-20 z-30 flex flex-col items-end gap-3 md:bottom-4 [&>*]:pointer-events-auto">
+        <ArchiveJobsDock />
+        <TransfersDock />
+      </div>
     </UploadProvider>
   );
 }

@@ -32,6 +32,7 @@ type Config struct {
 	Crypto   CryptoConfig   `koanf:"crypto"`
 	Telegram TelegramConfig `koanf:"telegram"`
 	Log      LogConfig      `koanf:"log"`
+	Archive  ArchiveConfig  `koanf:"archive"`
 	Spool    SpoolConfig    `koanf:"spool"`
 	Memory   MemoryConfig   `koanf:"memory"`
 	Runtime  RuntimeConfig  `koanf:"runtime"`
@@ -72,6 +73,15 @@ type TelegramConfig struct {
 // LogConfig configures logging.
 type LogConfig struct {
 	Level string `koanf:"level"` // "debug", "info", "warn" or "error"
+}
+
+type ArchiveConfig struct {
+	MaxMemoryBytes int64  `koanf:"max-memory-bytes" json:"max_memory_bytes"`
+	MaxDiskBytes   int64  `koanf:"max-disk-bytes" json:"max_disk_bytes"`
+	MaxEntries     int64  `koanf:"max-entries" json:"max_entries"`
+	MaxTotalBytes  int64  `koanf:"max-total-bytes" json:"max_total_bytes"`
+	MaxRatio       int64  `koanf:"max-ratio" json:"max_ratio"`
+	SpoolDir       string `koanf:"spool-dir" json:"-"`
 }
 
 // SpoolConfig configures the optional on-disk upload spool.
@@ -147,6 +157,12 @@ func defaults() map[string]any {
 		"telegram.app-id":              0,
 		"telegram.app-hash":            "",
 		"log.level":                    "info",
+		"archive.spool-dir":            "",
+		"archive.max-memory-bytes":     int64(1073741824),
+		"archive.max-disk-bytes":       int64(10737418240),
+		"archive.max-entries":          int64(10000),
+		"archive.max-total-bytes":      int64(53687091200),
+		"archive.max-ratio":            int64(200),
 		"spool.enabled":                false,
 		"spool.dir":                    "",
 		"spool.max-bytes":              int64(5 << 30),
@@ -367,6 +383,9 @@ func knownKeys() map[string]reflect.Kind {
 
 // deriveDefaults fills paths that default to locations under DataDir.
 func (c *Config) deriveDefaults() {
+	if c.Archive.SpoolDir == "" {
+		c.Archive.SpoolDir = filepath.Join(c.DataDir, "archive-spool")
+	}
 	if c.Database.DSN == "" && c.Database.Driver == "sqlite" {
 		c.Database.DSN = filepath.Join(c.DataDir, defaultSQLiteFile)
 	}
@@ -411,6 +430,21 @@ func (c *Config) Validate() error {
 	case "debug", "info", "warn", "error":
 	default:
 		bad("log.level", "unsupported level %q (want debug, info, warn or error)", c.Log.Level)
+	}
+	if c.Archive.MaxMemoryBytes <= 0 {
+		bad("archive.max-memory-bytes", "must be positive")
+	}
+	if c.Archive.MaxDiskBytes <= 0 {
+		bad("archive.max-disk-bytes", "must be positive")
+	}
+	if c.Archive.MaxEntries <= 0 {
+		bad("archive.max-entries", "must be positive")
+	}
+	if c.Archive.MaxTotalBytes <= 0 {
+		bad("archive.max-total-bytes", "must be positive")
+	}
+	if c.Archive.MaxRatio <= 0 {
+		bad("archive.max-ratio", "must be positive")
 	}
 	if c.Spool.Enabled && c.Spool.Dir == "" {
 		bad("spool.dir", "must be set when spool.enabled is true")

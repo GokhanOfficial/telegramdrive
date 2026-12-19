@@ -7,6 +7,8 @@ import type {
   AdminAccount,
   ApiCredentials,
   AdminUser,
+  ArchiveInspection,
+  ArchiveJob,
   ArchiveListing,
   AuthProviders,
   Channel,
@@ -172,6 +174,19 @@ export const uploads = {
 };
 
 /** Importing files into the drive from Telegram (bot forward window or a chat of a user account). */
+/** Server-side archive extraction and ZIP creation jobs. */
+export const archiveJobs = {
+  inspect: (nodeId: Id, password?: string) =>
+    post<ArchiveInspection>("/archive/inspect", { node_id: nodeId, ...(password ? { password } : {}) }),
+  extract: (nodeId: Id, password?: string) =>
+    post<{ job: ArchiveJob }>("/archive/extract", { node_id: nodeId, ...(password ? { password } : {}) }),
+  compress: (ids: Id[], parentId: Id, name: string) =>
+    post<{ job: ArchiveJob }>("/archive/compress", { ids, parent_id: parentId, name }),
+  list: (signal?: AbortSignal) => get<{ jobs: ArchiveJob[] }>("/archive/jobs", undefined, signal),
+  cancel: (id: Id) => post<{ job: ArchiveJob }>(`/archive/jobs/${encodeURIComponent(id)}/cancel`),
+  remove: (id: Id) => del<void>(`/archive/jobs/${encodeURIComponent(id)}`),
+};
+
 export const imports = {
   sources: (signal?: AbortSignal) => get<ImportSources>("/imports/sources", undefined, signal),
   dialogs: (accountId: Id, limit = 50, signal?: AbortSignal) =>

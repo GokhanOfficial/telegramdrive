@@ -119,3 +119,43 @@ Renames, moves and file flag changes bump `caption_rev` atomically in SQL. A coa
 - **Auth:** Argon2id password auth + optional TOTP, opaque HttpOnly `SameSite=Lax` session cookie (`tgd_session`), `X-TGD-CSRF: 1` on JSON mutations, optional OIDC/SSO (`oidc.*`) with optional setup token bootstrap (`setup.token`), plus separate per-user application passwords (WebDAV) and SigV4 credentials (S3).
 
 For the full HTTP, WebDAV, and S3 contract see [docs/api/http-api.md](api/http-api.md). For measured Telegram throughput and rate limits see [docs/telegram-limits.md](telegram-limits.md).
+
+## Archive jobs
+
+The authenticated archive endpoints persist only a public job snapshot and
+its owner. Requests and passwords stay in process memory. A single process-wide
+slot serializes extraction and compression. Startup marks unfinished jobs as
+interrupted. Failed or canceled extraction moves its output tree to trash.
+Each running job refreshes `updated_at` at least every 30 seconds, including
+while queued or uploading. At boot and then every minute, unfinished jobs whose
+snapshot is older than a 3 minute grace window are marked interrupted and their
+partial output is trashed, so a second instance sharing the database never
+reclaims a live job. Each user may have 5 queued or running jobs (HTTP 429
+`archive_queue_full`); a global backstop of 128 remains.
+
+Volume discovery is owner- and parent-scoped. Bot-backed seekable downloads
+meter storage reads. ZIP and 7z use concatenated byte ranges, while RAR opens
+named volumes. The format layer checks paths, counts, declared sizes, decoder
+memory and actual output as it streams. A job may contain up to 10,000 files
+and 10,000 directories, 50 GiB unpacked and a ratio of 200 above the 1 MiB
+threshold. Links and special files are skipped. The 7z codec registration
+avoids a global password cache and checks dictionaries before allocation.
+
+The default 1 GiB memory budget includes decoder admission and a watchdog
+sampling Go heap object bytes through runtime/metrics every 250 ms.
+At admission the decoder budget is the smaller of the configured budget and the
+headroom below the runtime memory limit (`GOMEMLIMIT`, when set) minus the
+current heap and a 128 MiB margin; an archive whose estimated decoder memory
+exceeds it fails with `memory_limit`. The watchdog cancels a job with
+`memory_limit` when heap growth since the job started exceeds the budget or
+the total heap exceeds 90% of the runtime memory limit, so a warm heap cannot
+lift the effective ceiling above the limit. This is a process-wide estimate:
+other traffic can trigger cancellation and an allocation can occur between
+samples. The container memory limit remains the hard ceiling.
+
+Each extracted file or the entire new ZIP is staged under
+`<data-dir>/archive-spool` with an ephemeral key and immediate unlink. This
+independent 10 GiB budget preserves 256 MiB of free space even when the
+S3/WebDAV spool is disabled. Known-size uploads reuse the normal quota,
+encryption and Telegram part pipeline. A transient upload failure retries
+from the encrypted file with backoff.

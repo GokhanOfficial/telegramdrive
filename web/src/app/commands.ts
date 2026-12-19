@@ -47,3 +47,7 @@ export const commands = {
 /** Whether the desktop transfers panel is shown. */
 export const dockVisible = store(true);
 export const useDockVisible = () => useSyncExternalStore(dockVisible.subscribe, dockVisible.get);
+
+/** Whether the archive jobs panel is shown; starting a job brings it back. */
+export const archiveDockVisible = store(true);
+export const useArchiveDockVisible = () => useSyncExternalStore(archiveDockVisible.subscribe, archiveDockVisible.get);

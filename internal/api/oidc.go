@@ -138,9 +138,9 @@ func randomHex(n int) string {
 }
 
 type authProvidersResponse struct {
-	Password             bool              `json:"password"`
-	OIDC                 oidcProviderView  `json:"oidc"`
-	SetupTokenConfigured bool              `json:"setup_token_configured"`
+	Password             bool             `json:"password"`
+	OIDC                 oidcProviderView `json:"oidc"`
+	SetupTokenConfigured bool             `json:"setup_token_configured"`
 }
 
 type oidcProviderView struct {

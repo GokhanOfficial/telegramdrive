@@ -6,12 +6,14 @@ import {
   Download,
   Eye,
   EyeOff,
+  FileArchive,
   FolderInput,
   FolderOpen,
   FolderPlus,
   FilePlus,
   FolderUp,
   Info,
+  PackageOpen,
   Pencil,
   Scissors,
   Send,
@@ -27,8 +29,10 @@ import type { DriveNode, Id } from "@/api/types";
 import { clipboard, commands, useClipboard } from "@/app/commands";
 import { toast } from "@/components/ui/toast";
 import type { MenuEntry } from "@/components/ui/overlays";
+import { CompressDialog, ExtractDialog } from "@/features/archive/ArchiveDialogs";
 import { mediaKind } from "@/features/preview/media";
 import { noteFileName } from "@/features/preview/markdownFormat";
+import { isExtractable } from "@/lib/archiveName";
 import { modKey } from "@/lib/media";
 import { emptySelection, selectAll, type Selection } from "@/lib/selection";
 import { downloadNodes, useNodeActions } from "./actions";
@@ -60,6 +64,8 @@ export function useBrowserController<T extends DriveNode>({
   const [newFolder, setNewFolder] = useState(false);
   const [newNote, setNewNote] = useState(false);
   const [transfer, setTransfer] = useState<{ mode: "move" | "copy"; items: T[] } | null>(null);
+  const [extract, setExtract] = useState<T | null>(null);
+  const [compress, setCompress] = useState<T[] | null>(null);
 
   const setClipboard = useCallback(
     (mode: "copy" | "cut", targets: T[]) => {
@@ -103,6 +109,12 @@ export function useBrowserController<T extends DriveNode>({
         icon: <Download className="size-4" />,
         onSelect: () => downloadNodes(targets),
       });
+      if (one && isExtractable(one)) {
+        entries.push({ key: "extract", label: t("archiveJobs.extractHere"), icon: <PackageOpen className="size-4" />, onSelect: () => setExtract(one) });
+      }
+      if (targets.length) {
+        entries.push({ key: "compress", label: t("archiveJobs.compressZip"), icon: <FileArchive className="size-4" />, onSelect: () => setCompress(targets) });
+      }
       entries.push("separator");
       if (one) {
         entries.push({ key: "rename", label: t("actions.rename"), icon: <Pencil className="size-4" />, shortcut: "F2", onSelect: () => setRename(one) });
@@ -262,6 +274,13 @@ export function useBrowserController<T extends DriveNode>({
           }}
         />
       )}
+      <ExtractDialog node={extract} onOpenChange={(o) => !o && setExtract(null)} />
+      <CompressDialog
+        items={compress}
+        parentId={folder?.id ?? compress?.[0]?.parent_id ?? "0"}
+        folderName={folder?.name}
+        onOpenChange={(o) => !o && setCompress(null)}
+      />
       <MoveCopyDialog
         open={!!transfer}
         onOpenChange={(o) => !o && setTransfer(null)}

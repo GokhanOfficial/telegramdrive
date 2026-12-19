@@ -32,6 +32,7 @@ RUN if [ -f package.json ]; then npm run build; fi && mkdir -p dist
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION} AS build
 WORKDIR /src
 COPY go.mod go.sum ./
+COPY third_party/sevenzip/go.mod ./third_party/sevenzip/
 RUN go mod download
 COPY . .
 COPY --from=web /src/web/dist ./web/dist

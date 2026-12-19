@@ -22,8 +22,7 @@ export async function openPdf(url: string) {
     standardFontDataUrl: `${__PDFJS_ASSETS__}standard_fonts/`,
     wasmUrl: `${__PDFJS_ASSETS__}wasm/`,
     iccUrl: `${__PDFJS_ASSETS__}iccs/`,
-    // The page's CSP forbids eval.
-    isEvalSupported: false,
+    // pdf.js 5.7+ removed eval/Function code generation (PostScript runs via Wasm/IR).
     enableXfa: false,
   });
 }

@@ -98,7 +98,7 @@ export default defineConfig(({ mode }) => {
       include: ["src/**/*.test.{ts,tsx}"],
       setupFiles: ["src/test/setup.ts"],
       pool: "forks",
-      poolOptions: { forks: { singleFork: true } },
+      maxWorkers: 1,
     },
   };
 });

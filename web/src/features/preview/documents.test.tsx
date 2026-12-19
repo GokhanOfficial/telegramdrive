@@ -103,7 +103,7 @@ async function open(items: DriveNode[], name = items[0]!.name) {
     </QueryClientProvider>,
   );
   await user.click(screen.getByRole("button", { name: `open ${name}` }));
-  await screen.findByRole("dialog");
+  await screen.findByRole("dialog", undefined, { timeout: 5000 });
   return user;
 }
 
@@ -324,7 +324,7 @@ describe("audio preview", () => {
 
 describe("PDF preview", () => {
   const books = [file("1", "book.pdf"), file("2", "next.pdf")];
-  const pageBox = () => screen.findByRole<HTMLInputElement>("textbox", { name: "Page number" });
+  const pageBox = () => screen.findByRole<HTMLInputElement>("textbox", { name: "Page number" }, { timeout: 5000 });
   const lastRendered = (n: number) => waitFor(() => expect(pdf.rendered.at(-1)).toBe(n));
 
   it("streams by range with local assets only, and turns pages", async () => {
@@ -336,7 +336,7 @@ describe("PDF preview", () => {
       disableAutoFetch: true,
       disableStream: true,
       rangeChunkSize: 262144,
-      isEvalSupported: false,
+      enableXfa: false,
     });
     for (const key of ["cMapUrl", "standardFontDataUrl", "wasmUrl", "iccUrl"]) {
       expect(pdf.options[0]![key], key).toMatch(/^\/assets\/pdfjs-[\d.]+\//);

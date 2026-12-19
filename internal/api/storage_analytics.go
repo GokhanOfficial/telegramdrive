@@ -13,7 +13,8 @@ import (
 var storageKinds = [...]string{"photos", "videos", "audio", "documents", "archives", "code", "other"}
 
 // Keep extension and MIME precedence aligned with web/src/lib/fileKind.ts.
-// Its code extensions are registered after videos, so .ts maps to code.
+// Its code extensions are registered after videos, so .ts maps to code
+// unless the file is too large to be source (see tsSourceMaxBytes).
 var storageExtensions = func() map[string]string {
 	extensions := make(map[string]string)
 	for category, list := range map[string]string{
@@ -32,10 +33,18 @@ var storageExtensions = func() map[string]string {
 	return extensions
 }()
 
-func storageCategoryFor(name, mime string) string {
+// tsSourceMaxBytes separates TypeScript from MPEG transport streams, which
+// share `.ts` and are both reported as video/mp2t. Matches TS_SOURCE_MAX_BYTES
+// in web/src/lib/fileKind.ts.
+const tsSourceMaxBytes = 4 << 20
+
+func storageCategoryFor(name, mime string, size int64) string {
 	if dot := strings.LastIndexByte(name, '.'); dot > 0 {
 		// JavaScript lowercases İ to i plus a combining dot.
 		ext := strings.ToLower(strings.ReplaceAll(name[dot+1:], "İ", "i\u0307"))
+		if ext == "ts" && size > tsSourceMaxBytes {
+			return "videos"
+		}
 		if category, ok := storageExtensions[ext]; ok {
 			return category
 		}
@@ -172,7 +181,7 @@ func (s *server) storageSummary(w http.ResponseWriter, r *http.Request, auth use
 			continue
 		}
 		result.FileCount++
-		categories[storageCategoryFor(name, mime)].add(size)
+		categories[storageCategoryFor(name, mime, size)].add(size)
 		if month := months[created.UTC().Format("2006-01")]; month != nil {
 			month.add(size)
 		}
@@ -236,7 +245,7 @@ func (s *server) storageFiles(w http.ResponseWriter, r *http.Request, auth user,
 func (s *server) storageCategoryPage(ctx context.Context, orderedQuery string, args []any, category string, offset, limit int) ([]any, int, error) {
 	// Classify a narrow result so only the selected page needs file-part
 	// counts and the other LocatedNode fields.
-	rows, err := s.db.QueryContext(ctx, s.db.Rebind("SELECT n.id, n.name, COALESCE(n.mime, '')"+
+	rows, err := s.db.QueryContext(ctx, s.db.Rebind("SELECT n.id, n.name, COALESCE(n.mime, ''), n.size"+
 		orderedQuery), args...)
 	if err != nil {
 		return nil, 0, err
@@ -247,10 +256,11 @@ func (s *server) storageCategoryPage(ctx context.Context, orderedQuery string, a
 	for rows.Next() {
 		var id int64
 		var name, mime string
-		if err := rows.Scan(&id, &name, &mime); err != nil {
+		var size int64
+		if err := rows.Scan(&id, &name, &mime, &size); err != nil {
 			return nil, 0, err
 		}
-		if storageCategoryFor(name, mime) == category {
+		if storageCategoryFor(name, mime, size) == category {
 			if total >= offset && len(ids) < limit {
 				ids = append(ids, id)
 			}

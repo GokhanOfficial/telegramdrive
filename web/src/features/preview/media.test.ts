@@ -79,6 +79,11 @@ describe("mediaKind", () => {
     expect(mediaKind(file("main.ts", "video/mp2t"))).toBe("text");
   });
 
+  it("keeps a transport-stream-sized .ts as a download instead of opening it as text", () => {
+    expect(mediaKind(file("main.ts", "video/mp2t", { size: 4 * 1024 * 1024 }))).toBe("text");
+    expect(mediaKind(file("lecture.TS", "video/mp2t", { size: 646_871_340 }))).toBeNull();
+  });
+
   it("lists ZIP archives by extension or MIME type", () => {
     expect(mediaKind(file("a.zip"))).toBe("archive");
     expect(mediaKind(file("B.ZIP", "application/x-zip-compressed"))).toBe("archive");

@@ -232,20 +232,24 @@ func TestStorageCategoryParity(t *testing.T) {
 				storageNode(t, database, 1, nil, name, "file", mime, 1, false, now)
 				want[name] = true
 			}
-			for _, tc := range []struct{ name, mime, category string }{
-				{".go", "image/svg+xml", "photos"},
-				{"turkish.İMG", "image/png", "photos"},
-				{"video.weird", "video/mp4", "videos"},
-				{"audio.", "audio/ogg", "audio"},
-				{"document", "text/plain; charset=utf-8", "documents"},
-				{"mime-case", "Image/png", "other"},
-				{"double.txt.GZ", "image/jpeg", "archives"},
-				{"transport.ts", "video/mp2t", "code"},
-				{"mime-only-pdf", "application/pdf", "other"},
-				{"unknown.bin", "", "other"},
+			for _, tc := range []struct {
+				name, mime, category string
+				size                 int64
+			}{
+				{".go", "image/svg+xml", "photos", 1},
+				{"turkish.İMG", "image/png", "photos", 1},
+				{"video.weird", "video/mp4", "videos", 1},
+				{"audio.", "audio/ogg", "audio", 1},
+				{"document", "text/plain; charset=utf-8", "documents", 1},
+				{"mime-case", "Image/png", "other", 1},
+				{"double.txt.GZ", "image/jpeg", "archives", 1},
+				{"transport.ts", "video/mp2t", "code", 4 << 20},
+				{"recording.TS", "video/mp2t", "videos", 4<<20 + 1},
+				{"mime-only-pdf", "application/pdf", "other", 1},
+				{"unknown.bin", "", "other", 1},
 			} {
 				if tc.category == group.category {
-					storageNode(t, database, 1, nil, tc.name, "file", tc.mime, 1, false, now)
+					storageNode(t, database, 1, nil, tc.name, "file", tc.mime, tc.size, false, now)
 					want[tc.name] = true
 				}
 			}

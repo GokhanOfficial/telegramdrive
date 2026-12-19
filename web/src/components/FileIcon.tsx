@@ -64,7 +64,7 @@ export function FileIcon({
   node,
   size = "md",
 }: {
-  node: Pick<DriveNode, "kind" | "name" | "mime">;
+  node: Pick<DriveNode, "kind" | "name" | "mime"> & { size?: number };
   size?: "sm" | "md" | "lg" | "xl";
 }) {
   const kind = fileKind(node);

@@ -1,5 +1,6 @@
 import { downloads } from "@/api/endpoints";
 import type { DriveNode, Id } from "@/api/types";
+import { isTransportStream } from "@/lib/fileKind";
 
 /**
  * What the in-browser preview can show. The lists follow what browsers can
@@ -47,8 +48,10 @@ function stem(name: string): string {
 
 const baseMime = (mime: string | undefined) => (mime || "").split(";")[0]!.trim().toLowerCase();
 
-export function mediaKind(node: Pick<DriveNode, "kind" | "name" | "mime">): MediaKind | null {
+export function mediaKind(node: Pick<DriveNode, "kind" | "name" | "mime"> & { size?: number }): MediaKind | null {
   if (node.kind !== "file") return null;
+  // Browsers can't play raw transport streams, so a large `.ts` stays a download.
+  if (isTransportStream(node)) return null;
   const ext = extension(node.name);
   if (PHOTO_EXT.has(ext)) return "photo";
   if (VIDEO_EXT.has(ext)) return "video";
@@ -56,7 +59,7 @@ export function mediaKind(node: Pick<DriveNode, "kind" | "name" | "mime">): Medi
   if (ext === "pdf") return "pdf";
   // Only ZIP can be listed with Range requests; rar, 7z and tar stay downloads.
   if (ext === "zip") return "archive";
-  // `.ts` is TypeScript here; a transport stream is caught by the binary check.
+  // A small `.ts` is TypeScript; one that slips through is caught by the binary check.
   if (TEXT_EXT.has(ext) || TEXT_DOTFILE.test(node.name)) return "text";
   if (NEVER_EXT.has(ext)) return null;
   const mime = baseMime(node.mime);

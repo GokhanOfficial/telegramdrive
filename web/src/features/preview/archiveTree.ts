@@ -168,7 +168,7 @@ export type EntryPreview = { kind: "image" } | { kind: "text"; flavor: TextFlavo
  */
 export function entryPreview(e: ArchiveEntry): EntryPreview | null {
   if (e.dir || e.encrypted) return null;
-  const node = { kind: "file" as const, name: e.name, mime: "" };
+  const node = { kind: "file" as const, name: e.name, mime: "", size: e.size };
   const kind = mediaKind(node);
   if (kind === "photo" && e.size <= ENTRY_IMAGE_LIMIT) return { kind: "image" };
   if (kind === "text" && e.size <= ENTRY_TEXT_LIMIT) return { kind: "text", flavor: textFlavor(node) };

@@ -449,7 +449,7 @@ function ArchiveRow({
     <tr data-encrypted={e.encrypted}>
       <td>
         <div className="tgd-archive-name" title={e.path}>
-          <FileIcon node={{ kind: "file", name: e.name, mime: "" }} size="md" />
+          <FileIcon node={{ kind: "file", name: e.name, mime: "", size: e.size }} size="md" />
           <span className="tgd-archive-label">
             {e.name}
             {where && <span className="tgd-archive-where">{where}</span>}

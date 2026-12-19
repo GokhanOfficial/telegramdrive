@@ -29,8 +29,22 @@ add("code", "js ts tsx jsx go rs py rb java kt c h cpp hpp cs php sh json yaml y
 add("text", "txt md log ini conf cfg srt nfo");
 add("disk", "iso img dmg vhd vhdx qcow2 vmdk apk exe msi deb rpm appimage");
 
-export function fileKind(node: Pick<DriveNode, "kind" | "name" | "mime">): FileKind {
+/**
+ * `.ts` is both TypeScript and an MPEG transport stream, and the stored MIME
+ * type can't tell them apart (browsers report video/mp2t for both). Source
+ * files this large practically don't exist, so size is the tie-breaker.
+ * Mirrored in internal/api/storage_analytics.go.
+ */
+export const TS_SOURCE_MAX_BYTES = 4 * 1024 * 1024;
+
+export function isTransportStream(node: { name: string; size?: number }): boolean {
+  const dot = node.name.lastIndexOf(".");
+  return dot > 0 && node.name.slice(dot + 1).toLowerCase() === "ts" && (node.size ?? 0) > TS_SOURCE_MAX_BYTES;
+}
+
+export function fileKind(node: Pick<DriveNode, "kind" | "name" | "mime"> & { size?: number }): FileKind {
   if (node.kind === "dir") return "folder";
+  if (isTransportStream(node)) return "video";
   const dot = node.name.lastIndexOf(".");
   const ext = dot > 0 ? node.name.slice(dot + 1).toLowerCase() : "";
   const byExt = EXT[ext];

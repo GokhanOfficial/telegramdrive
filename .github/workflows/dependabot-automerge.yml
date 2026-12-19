@@ -1,9 +1,14 @@
-name: Dependabot automerge
+name: dependabot-automerge
 
-# Squash-merges Dependabot PRs once every CI check passes on the PR head SHA,
-# then dispatches docker.yml on main (merges made with GITHUB_TOKEN do not
-# trigger on: push workflows). Major version bumps are disabled in dependabot.yml;
-# security updates must still pass the full CI suite.
+# Ortak Dependabot otomatik birleştirme (2026-12-19). Bütün projelerde aynı dosya; yalnız
+# tetikleyen workflow, runner, OTOMATIK_TURLER ve IMAGE_WORKFLOW değişir.
+# Birleştirme koşulları (hepsi):
+#   - PR'ı dependabot[bot] açtı ve dal bu repoda (fork değil),
+#   - tetikleyen workflow başarılı ve commit'teki bütün kontroller yeşil,
+#   - commit meta verisindeki her güncelleme türü OTOMATIK_TURLER içinde (güvenlik PR'ları dahil),
+#   - birleştirme kontrol edilen commit'e kilitli (--match-head-commit).
+# Major ya da türü okunamayan PR'a bir kez yorum bırakılır, elle incelenir.
+# GITHUB_TOKEN ile yapılan birleştirme push tetiklemediği için image workflow'u elle başlatılır.
 on:
   workflow_run:
     workflows: ["ci"]
@@ -16,31 +21,50 @@ permissions:
   checks: read
 
 jobs:
-  merge:
+  dependabot-merge:
     if: >-
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.actor.login == 'dependabot[bot]'
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          BASE: ${{ github.event.repository.default_branch }}
           SHA: ${{ github.event.workflow_run.head_sha }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
+          # Repoda PR testleri var: minor ve patch otomatik birleşir.
+          OTOMATIK_TURLER: "minor patch"
+          IMAGE_WORKFLOW: "docker.yml"
         run: |
           set -euo pipefail
-          pr=$(gh pr list -R "$REPO" --state open --head "$BRANCH" --json number,headRefOid,author \
+          pr=$(gh pr list -R "$REPO" --state open --base "$BASE" --head "$BRANCH" --json number,headRefOid,author \
                --jq '.[] | select(.author.login == "app/dependabot" or .author.login == "dependabot[bot]") | select(.headRefOid == env.SHA) | .number' | head -1)
-          if [ -z "$pr" ]; then
-            echo "No open up-to-date Dependabot PR found (may already be merged)."
+          if [ -z "$pr" ]; then echo "Açık ve güncel Dependabot PR'ı yok (zaten birleşmiş olabilir)."; exit 0; fi
+
+          kalan=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
+                  --jq '[.check_runs[] | select(.name != "dependabot-merge") | select(.status != "completed" or (.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral"))] | length')
+          if [ "$kalan" != "0" ]; then echo "Bitmemiş veya başarısız $kalan kontrol var; sonraki tamamlanmada tekrar denenecek."; exit 0; fi
+
+          # Dependabot commit mesajına her bağımlılık için "update-type: version-update:semver-<tür>" yazar.
+          mesaj=$(gh api "repos/$REPO/commits/$SHA" --jq '.commit.message')
+          turler=$(printf '%s\n' "$mesaj" | grep -oE 'update-type: *version-update:semver-[a-z]+' | sed 's/.*semver-//' | sort -u | tr '\n' ' ' || true)
+          izinsiz=""
+          for t in $turler; do
+            case " $OTOMATIK_TURLER " in *" $t "*) ;; *) izinsiz="$izinsiz $t" ;; esac
+          done
+          echo "Güncelleme türleri: ${turler:-okunamadı} | otomatik: $OTOMATIK_TURLER"
+          if [ -z "$turler" ] || [ -n "$izinsiz" ]; then
+            isaret='<!-- dependabot-automerge:elle -->'
+            yorumlar=$(gh pr view "$pr" -R "$REPO" --json comments --jq '.comments[].body')
+            if ! printf '%s\n' "$yorumlar" | grep -qF "$isaret"; then
+              gh pr comment "$pr" -R "$REPO" --body "$isaret
+          Otomatik birleştirme atlandı: güncelleme türü (${turler:-okunamadı}) bu repoda otomatik birleşenlerin ($OTOMATIK_TURLER) dışında. Elle inceleyip birleştirin."
+            fi
             exit 0
           fi
-          pending=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
-                    --jq '[.check_runs[] | select(.name != "merge") | select(.status != "completed" or (.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral"))] | length')
-          if [ "$pending" != "0" ]; then
-            echo "$pending check(s) still pending or failed; will retry on next completion."
-            exit 0
-          fi
-          gh pr merge "$pr" -R "$REPO" --squash --delete-branch
-          gh workflow run docker.yml -R "$REPO" --ref main
+
+          gh pr merge "$pr" -R "$REPO" --squash --delete-branch --match-head-commit "$SHA"
+          gh workflow run "$IMAGE_WORKFLOW" -R "$REPO" --ref "$BASE"

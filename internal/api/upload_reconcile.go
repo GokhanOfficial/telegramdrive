@@ -11,6 +11,7 @@ import (
 	"github.com/GokhanOfficial/telegramdrive/internal/accounts"
 	"github.com/GokhanOfficial/telegramdrive/internal/caption"
 	tgcrypto "github.com/GokhanOfficial/telegramdrive/internal/crypto"
+	"github.com/GokhanOfficial/telegramdrive/internal/db"
 	"github.com/GokhanOfficial/telegramdrive/internal/jobs"
 	"github.com/GokhanOfficial/telegramdrive/internal/tg"
 )
@@ -25,10 +26,14 @@ func (s *server) markPartSending(ctx context.Context, id int64, p *uploadPart) e
 // posted. A retry of an uncertain send clears it: either attempt's message
 // may be the one reconciled.
 func (s *server) markPartSendingCaption(ctx context.Context, id int64, p *uploadPart, digest []byte) error {
+	digestExpr := "?"
+	if s.db.Dialect == db.Postgres {
+		digestExpr = "CAST(? AS BYTEA)"
+	}
 	_, err := s.db.ExecContext(ctx, s.db.Rebind(`UPDATE upload_parts SET sending = TRUE, send_scan_next = NULL,
 		send_floor = CASE WHEN sending THEN send_floor
 			ELSE (SELECT max_message_id FROM channels WHERE channels.id = upload_parts.channel_id) END,
-		caption_digest = CASE WHEN sending THEN NULL ELSE ? END
+		caption_digest = CASE WHEN sending THEN NULL ELSE `+digestExpr+` END
 		WHERE upload_id = ? AND part_no = ?`), digest, id, p.No)
 	return err
 }

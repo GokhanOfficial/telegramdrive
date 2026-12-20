@@ -14,7 +14,7 @@ import (
 func pendingCaptionJobs(t *testing.T, s *server) int {
 	t.Helper()
 	var n int
-	if err := s.db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM jobs WHERE kind = ? AND state = 'pending'", captionJob).Scan(&n); err != nil {
+	if err := s.db.QueryRowContext(t.Context(), s.db.Rebind("SELECT COUNT(*) FROM jobs WHERE kind = ? AND state = 'pending'"), captionJob).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	return n

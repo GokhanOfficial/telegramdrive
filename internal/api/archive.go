@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -51,12 +52,12 @@ func (a *archiveReaderAt) ReadAt(p []byte, off int64) (int, error) {
 // Meter Telegram windows, including TGDE overhead, but exclude cache hits.
 type archiveStorage struct {
 	tg.Storage
-	bytes int64
+	bytes atomic.Int64
 }
 
 func (m *archiveStorage) ReadRange(ctx context.Context, account tg.AccountID, ref tg.MessageRef, offset int64, limit int) ([]byte, error) {
 	data, err := m.Storage.ReadRange(ctx, account, ref, offset, limit)
-	m.bytes += int64(len(data))
+	m.bytes.Add(int64(len(data)))
 	return data, err
 }
 
@@ -101,7 +102,7 @@ func (s *server) withArchive(serve func(http.ResponseWriter, *http.Request, *zip
 		}
 		meter := &archiveStorage{Storage: reader.storage}
 		reader.storage = meter
-		defer func() { s.recordBandwidth(r.Context(), owner, 0, meter.bytes) }()
+		defer func() { s.recordBandwidth(r.Context(), owner, 0, meter.bytes.Load()) }()
 		ra := &archiveReaderAt{reader: reader, budget: maxArchiveDirBytes}
 		zr, err := zip.NewReader(ra, n.Size)
 		// Clear directory-parse budget before streaming entry payloads.

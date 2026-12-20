@@ -307,3 +307,38 @@ func TestOpenBlocksHugeClaimRejectedWithoutAllocation(t *testing.T) {
 		t.Fatal("plainTotal above 2^53 accepted")
 	}
 }
+
+func benchmarkBlocks(b *testing.B, open bool) {
+	var key MasterKey
+	header, err := NewFileHeader(key)
+	if err != nil {
+		b.Fatal(err)
+	}
+	enc, err := NewBlockEncrypter(key, header)
+	if err != nil {
+		b.Fatal(err)
+	}
+	dec, err := NewDecryptor(key, header)
+	if err != nil {
+		b.Fatal(err)
+	}
+	plain := testPlain(1 << 20)
+	size := int64(len(plain))
+	raw, err := enc.EncryptBlocks(nil, plain, 0, size)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(size)
+	for b.Loop() {
+		if open {
+			_, err = dec.OpenBlocks(raw, 0, 0, size, size)
+		} else {
+			_, err = enc.EncryptBlocks(raw[:0], plain, 0, size)
+		}
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+func BenchmarkEncryptBlocks(b *testing.B) { benchmarkBlocks(b, false) }
+func BenchmarkOpenBlocks(b *testing.B)    { benchmarkBlocks(b, true) }

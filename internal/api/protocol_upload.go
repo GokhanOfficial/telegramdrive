@@ -12,10 +12,10 @@ const maxUploadSize = 8 << 40
 // put runs a single-body protocol upload through the same durable chunk and
 // media publication pipeline as the resumable HTTP API.
 func (d protocolDrive) put(ctx context.Context, req uploadRequest, body io.Reader, readDeadline func()) (bool, error) {
-	if err := d.s.acquireUploadSlot(ctx); err != nil {
+	if err := d.s.acquireUploadSlot(ctx, d.owner); err != nil {
 		return false, err
 	}
-	defer d.s.releaseUploadSlot()
+	defer d.s.releaseUploadSlot(d.owner)
 	_, replaced, err := d.uploadWhole(ctx, req, body, readDeadline)
 	return replaced, err
 }
@@ -43,6 +43,10 @@ func (d protocolDrive) uploadWhole(ctx context.Context, req uploadRequest, body 
 			defer cancel()
 			if err := d.s.cancelUploadLocked(cleanup, u.Owner, u.ID); err != nil {
 				slog.WarnContext(cleanup, "unable to cancel protocol upload", "upload_id", u.ID)
+			} else if len(u.createdDirs) != 0 {
+				if err := d.removeCreatedDirs(cleanup, u.createdDirs); err != nil {
+					slog.WarnContext(cleanup, "unable to remove directories of a failed upload", "upload_id", u.ID)
+				}
 			}
 		}
 	}()
@@ -73,14 +77,33 @@ func (d protocolDrive) uploadWhole(ctx context.Context, req uploadRequest, body 
 			body = reader
 		}
 	}
+	// A whole-body stream has no client-visible chunk acknowledgements and is
+	// cancelled on failure, so each part streams in one pipelined request:
+	// pieces stay in flight across chunk boundaries and the part keeps its
+	// account admission throughout.
+	// With a body digest to verify, every part is posted only after the
+	// whole body passed it, so a corrupt request never reaches the channel.
 	for i := range parts {
 		p := &parts[i]
-		for start := int64(0); start < p.Size; {
-			end := min(p.Size, start+u.chunkSize())
-			if err := d.s.storeChunk(ctx, u, p, len(parts), d.username, start, end, body, readDeadline); err != nil {
+		if err := d.s.streamChunk(ctx, u, p, len(parts), d.username, 0, p.Size, body, readDeadline, req.verify == nil); err != nil {
+			return nil, false, err
+		}
+	}
+	if req.verify != nil {
+		etag, err := req.verify()
+		if err != nil {
+			return nil, false, err
+		}
+		if etag != "" {
+			if _, err := d.s.db.ExecContext(ctx, d.s.db.Rebind("UPDATE upload_sessions SET s3_etag = ? WHERE id = ?"), etag, u.ID); err != nil {
 				return nil, false, err
 			}
-			start = end
+			u.S3ETag = etag
+		}
+		for i := range parts {
+			if err := d.s.publishStreamedPart(ctx, u, &parts[i], len(parts), d.username); err != nil {
+				return nil, false, err
+			}
 		}
 	}
 	if req.telegramImport != nil && body != nil {

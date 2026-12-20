@@ -90,3 +90,59 @@ func TestThroughputFailuresFailTheExperiment(t *testing.T) {
 		t.Fatalf("throughput with differing bytes: err = %v, want a failure", err)
 	}
 }
+
+// TestUploadConnectionsExperiment: every connection count gets its own
+// storage, closed after its runs, and every in-flight setting gets a row; a
+// failed piece is recorded and fails the experiment.
+func TestUploadConnectionsExperiment(t *testing.T) {
+	main := fake.New(fake.Options{})
+	r := fakeRunner(main)
+	r.uploadConns, r.uploadInflight = []int{0, 1, 4}, []int{4, 8}
+	var opened []int
+	closed := 0
+	var last *fake.Storage
+	r.openUploadEnv = func(ctx context.Context, conns int) (tg.Storage, tg.AccountID, func() error, error) {
+		opened = append(opened, conns)
+		last = fake.New(fake.Options{})
+		return last, 1, func() error { closed++; return nil }, nil
+	}
+	var sec section
+	if err := r.uploadConnections(context.Background(), &sec); err != nil {
+		t.Fatal(err)
+	}
+	if len(opened) != 3 || closed != 3 || r.s != tg.Storage(main) {
+		t.Fatalf("opened %v, closed %d, runner storage restored %v", opened, closed, r.s == tg.Storage(main))
+	}
+	if rows := strings.Count(sec.String(), " | ok |"); rows != 6 {
+		t.Fatalf("%d successful rows, want 6:\n%s", rows, sec.String())
+	}
+	if got := last.Stats().Calls["SavePiece"]; got != 2*2 { // 1 MiB = 2 pieces, two runs
+		t.Fatalf("last storage saved %d pieces", got)
+	}
+
+	boom := errors.New("save rpc failed")
+	r.openUploadEnv = func(ctx context.Context, conns int) (tg.Storage, tg.AccountID, func() error, error) {
+		f := fake.New(fake.Options{})
+		f.FailNext("SavePiece", boom)
+		return f, 1, func() error { closed++; return nil }, nil
+	}
+	sec.Reset()
+	closed = 0
+	if err := r.uploadConnections(context.Background(), &sec); !errors.Is(err, boom) || closed != 1 {
+		t.Fatalf("failed upload: err %v, closed %d", err, closed)
+	}
+	if !strings.Contains(sec.String(), boom.Error()) {
+		t.Fatalf("table does not record the failure:\n%s", sec.String())
+	}
+}
+
+func TestParseCounts(t *testing.T) {
+	if got, err := parseCounts("0, 2,4", 0, 16); err != nil || len(got) != 3 || got[1] != 2 {
+		t.Fatalf("parseCounts = %v, %v", got, err)
+	}
+	for _, bad := range []string{"", "1,x", "17", "-1"} {
+		if _, err := parseCounts(bad, 0, 16); err == nil {
+			t.Fatalf("parseCounts(%q) accepted", bad)
+		}
+	}
+}

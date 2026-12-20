@@ -681,7 +681,7 @@ func (s *server) prepareCopies(ctx context.Context, tx *sql.Tx, owner, dest int6
 				return err
 			}
 		}
-		rows, err := tx.QueryContext(ctx, s.db.Rebind(subtree+`SELECT `+nodeFields+`
+		rows, err := tx.QueryContext(ctx, s.db.Rebind(subtree+`SELECT `+s.nodeFields()+`
 			FROM nodes n JOIN subtree st ON st.id = n.id WHERE n.trashed_at IS NULL ORDER BY LENGTH(st.suffix), st.suffix`),
 			root, owner, owner)
 		if err != nil {

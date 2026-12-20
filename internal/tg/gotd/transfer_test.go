@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -851,5 +852,40 @@ func TestPeerResolutionWaitHonoursContext(t *testing.T) {
 	}
 	if waited {
 		<-second
+	}
+}
+
+// TestUploadConnectionsSavePiecesThroughHomeDCPool: with UploadConnections
+// set, pieces go through the file connection pool of the account's home DC,
+// which is sized for them; by default they stay on the main connection.
+func TestUploadConnectionsSavePiecesThroughHomeDCPool(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		conns   int
+		homeDC  int
+		wantDCs []int
+	}{{0, 2, nil}, {4, 2, []int{2}}, {4, 0, nil}} {
+		s, _ := testStorageWith(t, Config{UploadConnections: c.conns}, true,
+			expect[*tdtg.UploadSaveBigFilePartRequest](nil, boolTrue()))
+		s.mu.Lock()
+		s.accounts[testAcct].homeDC = c.homeDC
+		s.mu.Unlock()
+		dcs := recordFileDCs(s)
+		if err := s.SavePiece(ctx, testAcct, 5, 0, 1, []byte{1}); err != nil {
+			t.Fatalf("connections %d: %v", c.conns, err)
+		}
+		if got := dcs(); !slices.Equal(got, c.wantDCs) {
+			t.Errorf("connections %d, home DC %d: file pool DCs %v, want %v", c.conns, c.homeDC, got, c.wantDCs)
+		}
+	}
+	for _, c := range []struct {
+		reads, conns int
+		want         int64
+	}{{4, 0, 4}, {4, 2, 4}, {2, 8, 8}} {
+		s := New(Config{MaxConcurrentReads: c.reads, UploadConnections: c.conns}, nil, nil)
+		t.Cleanup(func() { _ = s.Close() })
+		if got := s.clientOptions(&account{id: testAcct}, Credentials{}, nil).FilePoolSize; got != c.want {
+			t.Errorf("reads %d, upload connections %d: FilePoolSize %d, want %d", c.reads, c.conns, got, c.want)
+		}
 	}
 }

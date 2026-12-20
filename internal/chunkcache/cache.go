@@ -25,14 +25,19 @@ const (
 )
 
 type entry struct {
-	name string
-	size int64
+	name    string
+	size    int64
+	readers int
+	invalid bool
 }
 
-// Cache owns a private directory. Disk operations are serialized so the cap
-// and free-space check account for the pending write as well as committed
-// entries. Fetches happen outside the cache.
+// Cache owns a private directory. life keeps the directory lock and Root
+// alive during concurrent I/O. mu protects the index and disk reservations.
 type Cache struct {
+	life      sync.RWMutex
+	pending   map[string]bool
+	reserved  uint64
+	seq       uint64
 	mu        sync.Mutex
 	root      *os.Root
 	dir       *os.File
@@ -70,7 +75,7 @@ func Open(path string, maxBytes, minFreeBytes int64) (*Cache, error) {
 		_ = root.Close()
 		return nil, err
 	}
-	c := &Cache{root: root, dir: dir, minFree: minFreeBytes, entries: make(map[string]*list.Element)}
+	c := &Cache{root: root, dir: dir, minFree: minFreeBytes, entries: make(map[string]*list.Element), pending: make(map[string]bool)}
 	if err := c.restore(maxBytes); err != nil {
 		_ = c.Close()
 		return nil, err
@@ -88,13 +93,16 @@ func (c *Cache) restore(maxBytes int64) error {
 	}
 	c.blockSize = blockSize
 	c.maxBlocks = uint64(maxBytes) / blockSize
-	if err := c.root.Remove(partialName); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
 	for {
 		files, err := c.dir.ReadDir(256)
 		for _, file := range files {
 			name := file.Name()
+			if strings.HasPrefix(name, partialName) {
+				if err := c.root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return err
+				}
+				continue
+			}
 			if !isChunkName(name) {
 				continue
 			}
@@ -184,23 +192,38 @@ func (c *Cache) Get(ctx context.Context, key [sha256.Size]byte, size int) []byte
 	if c == nil || size <= 0 || size > maxWindow || ctx.Err() != nil {
 		return nil
 	}
+	c.life.RLock()
+	defer c.life.RUnlock()
+	name := nameFor(key)
+	c.mu.Lock()
+	element := c.entries[name]
+	if c.failed || c.root == nil || element == nil || ctx.Err() != nil {
+		c.mu.Unlock()
+		return nil
+	}
+	e := element.Value.(*entry)
+	if e.invalid || e.size != int64(size+sha256.Size) {
+		if e.readers == 0 {
+			c.remove(element)
+		}
+		c.mu.Unlock()
+		return nil
+	}
+	// Do not unlink an open file: its blocks would still be allocated.
+	e.readers++
+	c.mu.Unlock()
+
+	data, err := c.read(name, size+sha256.Size)
+	valid := err == nil && bytes.Equal(checksum(key, data[:size]), data[size:])
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.failed || c.root == nil || ctx.Err() != nil {
-		return nil
-	}
-	name := nameFor(key)
-	element := c.entries[name]
-	if element == nil {
-		return nil
-	}
-	if element.Value.(entry).size != int64(size+sha256.Size) {
-		c.remove(element)
-		return nil
-	}
-	data, err := c.read(name, size+sha256.Size)
-	if err != nil || !bytes.Equal(checksum(key, data[:size]), data[size:]) {
-		c.remove(element)
+	e.readers--
+	if !valid || e.invalid {
+		e.invalid = true
+		if e.readers == 0 {
+			c.remove(element)
+		}
 		return nil
 	}
 	if ctx.Err() != nil {
@@ -239,61 +262,80 @@ func (c *Cache) Put(ctx context.Context, key [sha256.Size]byte, data []byte) {
 	if blocks > c.maxBlocks {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.life.RLock()
+	defer c.life.RUnlock()
 	name := nameFor(key)
-	if c.failed || c.root == nil || c.entries[name] != nil || ctx.Err() != nil {
+	partial := c.reserve(ctx, name, blocks)
+	if partial == "" {
 		return
-	}
-	for {
-		// Leave room for a directory block as well as the window file.
-		enough, err := c.spaceAvailable(blocks + 1)
-		if err != nil || ctx.Err() != nil {
-			return
-		}
-		if enough && blocks <= c.maxBlocks-c.used && len(c.entries) < maxEntries {
-			break
-		}
-		if c.order.Len() == 0 || !c.remove(c.order.Back()) {
-			return
-		}
 	}
 
-	f, err := c.root.OpenFile(partialName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return
-	}
-	defer func() {
-		if err := c.root.Remove(partialName); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			// The partial still consumes reserved space. Stop admitting new
-			// entries until startup can reclaim it.
-			c.failed = true
+	err := c.write(ctx, partial, key, data)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.pending, name)
+	c.reserved -= blocks
+	if err == nil && !c.failed && ctx.Err() == nil {
+		// The completed partial is already reflected in diskSpace. Continue
+		// reserving space for other writers and one directory block per rename.
+		enough, statErr := c.spaceAvailable(c.reserved + uint64(len(c.pending)) + 1)
+		if statErr == nil && enough && ctx.Err() == nil && c.root.Rename(partial, name) == nil {
+			c.add(name, size)
+			return
 		}
-	}()
+	}
+	if err := c.root.Remove(partial); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		c.failed = true
+	}
+}
+
+func (c *Cache) reserve(ctx context.Context, name string, blocks uint64) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.failed || c.root == nil || c.entries[name] != nil || c.pending[name] {
+		return ""
+	}
+	for {
+		enough, err := c.spaceAvailable(c.reserved + blocks + uint64(len(c.pending)) + 1)
+		if err != nil || ctx.Err() != nil {
+			return ""
+		}
+		if enough && blocks <= c.maxBlocks-c.used-c.reserved && len(c.entries)+len(c.pending) < maxEntries {
+			break
+		}
+		victim := c.order.Back()
+		for victim != nil && victim.Value.(*entry).readers != 0 {
+			victim = victim.Prev()
+		}
+		if victim == nil || !c.remove(victim) {
+			return ""
+		}
+	}
+	c.pending[name] = true
+	c.reserved += blocks
+	c.seq++
+	return fmt.Sprintf("%s-%d", partialName, c.seq)
+}
+
+func (c *Cache) write(ctx context.Context, partial string, key [sha256.Size]byte, data []byte) error {
+	f, err := c.root.OpenFile(partial, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
 	_, err = f.Write(data)
 	if err == nil && ctx.Err() == nil {
 		_, err = f.Write(checksum(key, data))
 	}
-	closeErr := f.Close()
-	if err != nil || closeErr != nil || ctx.Err() != nil {
-		return
-	}
-	enough, err := c.spaceAvailable(1)
-	if err != nil || !enough || ctx.Err() != nil {
-		return
-	}
-	if err := c.root.Rename(partialName, name); err == nil {
-		c.add(name, size)
-	}
+	return errors.Join(err, f.Close())
 }
 
 func (c *Cache) add(name string, size int64) {
-	c.entries[name] = c.order.PushFront(entry{name, size})
+	c.entries[name] = c.order.PushFront(&entry{name: name, size: size})
 	c.used += c.blocksFor(size)
 }
 
 func (c *Cache) remove(element *list.Element) bool {
-	e := element.Value.(entry)
+	e := element.Value.(*entry)
 	if err := c.root.Remove(e.name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		c.failed = true
 		return false
@@ -308,8 +350,8 @@ func (c *Cache) Close() error {
 	if c == nil {
 		return nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.life.Lock()
+	defer c.life.Unlock()
 	if c.root == nil {
 		return nil
 	}

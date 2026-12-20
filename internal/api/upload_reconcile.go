@@ -18,10 +18,18 @@ import (
 var errPostedPartNotFound = errors.New("no matching document in the recorded channel range")
 
 func (s *server) markPartSending(ctx context.Context, id int64, p *uploadPart) error {
+	return s.markPartSendingCaption(ctx, id, p, nil)
+}
+
+// markPartSendingCaption also records the digest of the caption about to be
+// posted. A retry of an uncertain send clears it: either attempt's message
+// may be the one reconciled.
+func (s *server) markPartSendingCaption(ctx context.Context, id int64, p *uploadPart, digest []byte) error {
 	_, err := s.db.ExecContext(ctx, s.db.Rebind(`UPDATE upload_parts SET sending = TRUE, send_scan_next = NULL,
 		send_floor = CASE WHEN sending THEN send_floor
-			ELSE (SELECT max_message_id FROM channels WHERE channels.id = upload_parts.channel_id) END
-		WHERE upload_id = ? AND part_no = ?`), id, p.No)
+			ELSE (SELECT max_message_id FROM channels WHERE channels.id = upload_parts.channel_id) END,
+		caption_digest = CASE WHEN sending THEN NULL ELSE ? END
+		WHERE upload_id = ? AND part_no = ?`), digest, id, p.No)
 	return err
 }
 

@@ -526,8 +526,11 @@ caption policy applies in both modes.
    documents from abandoned or cancelled uploads.
 
 New byte-upload plans cap each Telegram document at 2,000 MiB of stored data,
-including encryption overhead. The Premium path above that size has
-yet to be validated. The upload buffer budget must be at least 20 MiB.
+including encryption overhead. Resumable uploads of 512 MiB or more are split on 8 MiB
+segment boundaries into up to one part per upload-capable account (each
+at least 256 MiB except the last), so the parts can upload in parallel;
+WebDAV and S3 single-stream uploads keep the size-only split. The Premium path above that size has
+yet to be validated. The upload buffer budget must be at least 26 MiB (one pipelined upload slot).
 
 Requests default to 16 MiB for both storage modes. The chunk size is
 fixed for each upload at creation. For encrypted uploads, the server
@@ -709,9 +712,9 @@ upload_concurrency = 2
 ```
 
 Run `rclone lsf tgd-s3:drive` or
-`rclone copyto ./file.bin tgd-s3:drive/folder/file.bin`. For concurrent
-transfers, keep the total number of simultaneous PUTs near two to avoid
-staging throttles. For large files, choose a chunk size that keeps the
+`rclone copyto ./file.bin tgd-s3:drive/folder/file.bin`. Single PUTs below
+`upload_cutoff` stream without staging. Multipart parts are staged, so keep
+concurrent multipart transfers near two to avoid staging throttles. For large files, choose a chunk size that keeps the
 upload under the part cap and fits the configured aggregate spool budget.
 
 ### Operations and limits
@@ -739,7 +742,11 @@ upload under the part cap and fits the configured aggregate spool budget.
   SHA-1, and SHA-256. AWS streaming signatures and trailer checksums,
   versioning, ACLs, object tagging, and UploadPartCopy are outside this
   endpoint's scope.
-- Nonempty PUT, unknown-length PUT, and multipart require
+- A known-length PUT streams to Telegram without the spool. No part is
+  posted until the body reaches EOF and its signed SHA-256, Content-MD5, and
+  checksum headers verify; a failed request is cancelled and leaves no
+  object (and removes parent prefixes it created that are still empty).
+- Unknown-length PUT and multipart require
   `spool.enabled: true` and an existing writable `spool.dir`. S3 and
   WebDAV share the aggregate `spool.max-bytes` limit (5 GiB by default),
   a 256 MiB free-space floor, and two concurrent staging slots. Temporary
@@ -754,7 +761,10 @@ upload under the part cap and fits the configured aggregate spool budget.
   must be at least 5 MiB. The total staged object must fit the shared spool.
   Replacing a part needs room for the new part while the old one remains
   available. Completion verifies the ordered part list and ETags before
-  sending to Telegram. The existing object remains readable until the
+  sending to Telegram. A completion still running after 15 seconds commits a
+  `200` response with the XML declaration and sends a space every 15
+  seconds so clients do not time out; a failure after that point is returned
+  as an `<Error>` document in the body, as S3 does. The existing object remains readable until the
   replacement publishes. Verified objects use the drive's normal encryption,
   captions, and upload checkpoints.
 - Incomplete multipart uploads expire 24 hours after initiation and are

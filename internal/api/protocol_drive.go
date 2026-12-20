@@ -29,10 +29,17 @@ func nodeID(n node) int64 {
 	return id
 }
 
+func childFilter(owner, parent int64) (string, []any) {
+	const base = " FROM nodes n WHERE n.user_id = ? AND n.trashed_at IS NULL AND n.parent_id "
+	if parent == 0 {
+		return base + "IS NULL", []any{owner}
+	}
+	return base + "= ?", []any{owner, parent}
+}
+
 func (s *server) childNode(ctx context.Context, q queryer, owner, parent int64, name string) (node, error) {
-	return scanNode(q.QueryRowContext(ctx, s.db.Rebind(`SELECT `+nodeFields+` FROM nodes n
-		WHERE n.user_id = ? AND COALESCE(n.parent_id, 0) = ? AND n.name = ? AND n.trashed_at IS NULL`),
-		owner, parent, name))
+	filter, args := childFilter(owner, parent)
+	return scanNode(q.QueryRowContext(ctx, s.db.Rebind("SELECT "+s.nodeFields()+filter+" AND n.name = ?"), append(args, name)...))
 }
 
 func (d protocolDrive) lookup(ctx context.Context, q queryer, path []string) (node, error) {
@@ -68,6 +75,12 @@ func (d protocolDrive) parent(ctx context.Context, tx *sql.Tx, path []string) (i
 
 // writeParent can create implicit directories in the caller's tree transaction.
 func (d protocolDrive) writeParent(ctx context.Context, tx *sql.Tx, path []string, create bool) (int64, string, error) {
+	return d.createParent(ctx, tx, path, create, nil)
+}
+
+// createParent is writeParent that appends the IDs of directories it creates
+// to created, when set.
+func (d protocolDrive) createParent(ctx context.Context, tx *sql.Tx, path []string, create bool, created *[]int64) (int64, string, error) {
 	if !create || len(path) == 0 {
 		return d.parent(ctx, tx, path)
 	}
@@ -75,7 +88,11 @@ func (d protocolDrive) writeParent(ctx context.Context, tx *sql.Tx, path []strin
 	for _, name := range path[:len(path)-1] {
 		n, err := d.s.childNode(ctx, tx, d.owner, parent, name)
 		if errors.Is(err, sql.ErrNoRows) {
-			n, _, err = d.s.makeDirectory(ctx, tx, d.owner, parent, name, true)
+			var made bool
+			n, made, err = d.s.makeDirectory(ctx, tx, d.owner, parent, name, true)
+			if err == nil && made && created != nil {
+				*created = append(*created, nodeID(n))
+			}
 		}
 		if err != nil {
 			return 0, "", err
@@ -88,20 +105,38 @@ func (d protocolDrive) writeParent(ctx context.Context, tx *sql.Tx, path []strin
 	return parent, path[len(path)-1], nil
 }
 
+// removeCreatedDirs deletes, deepest first, the directories a failed stream
+// created that are still empty and not the parent of a pending upload.
+func (d protocolDrive) removeCreatedDirs(ctx context.Context, dirs []int64) error {
+	return d.change(ctx, func(tx *sql.Tx) error {
+		for i := len(dirs) - 1; i >= 0; i-- {
+			if _, err := tx.ExecContext(ctx, d.s.db.Rebind(`DELETE FROM nodes WHERE id = ? AND user_id = ? AND kind = 'dir'
+				AND NOT EXISTS (SELECT 1 FROM nodes c WHERE c.parent_id = ?)
+				AND NOT EXISTS (SELECT 1 FROM upload_sessions us WHERE us.parent_id = ? AND us.state = 'uploading')`),
+				dirs[i], d.owner, dirs[i], dirs[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 func (d protocolDrive) walkChildren(ctx context.Context, parent int64, visit func(node) error) error {
 	// Read in bounded batches and release SQL resources before writing to
 	// the client. IDs provide a stable cursor even during concurrent edits.
 	const batch = 200
+	filter, args := childFilter(d.owner, parent)
+	query := d.s.db.Rebind(`SELECT n.id,n.uid,n.name,n.kind,n.size,COALESCE(n.mime,''),n.created_at,n.modified_at` + filter +
+		" AND n.id > ? ORDER BY n.id LIMIT ?")
 	for cursor := int64(0); ; {
-		rows, err := d.s.db.QueryContext(ctx, d.s.db.Rebind(`SELECT `+nodeFields+` FROM nodes n
-			WHERE n.user_id = ? AND COALESCE(n.parent_id, 0) = ? AND n.trashed_at IS NULL AND n.id > ?
-			ORDER BY n.id LIMIT ?`), d.owner, parent, cursor, batch)
+		rows, err := d.s.db.QueryContext(ctx, query, append(args, cursor, batch)...)
 		if err != nil {
 			return err
 		}
 		items := make([]node, 0, batch)
 		for rows.Next() {
-			n, err := scanNode(rows)
+			var n node
+			err := rows.Scan(&n.ID, &n.UID, &n.Name, &n.Kind, &n.Size, &n.MIME, &n.Created, &n.Modified)
 			if err != nil {
 				rows.Close()
 				return err

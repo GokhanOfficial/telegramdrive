@@ -255,15 +255,19 @@ func (d protocolDrive) davContent(w http.ResponseWriter, r *http.Request, path [
 		davError(w, r, errCollection)
 		return
 	}
-	n, reader, err := d.s.openDownload(ctx, d.owner, nodeID(n))
-	if err != nil {
-		davError(w, r, err)
-		return
-	}
-	if r.Method == http.MethodGet && r.Header.Get("Range") == "" {
-		if err := d.s.enablePrefetch(ctx, reader); err != nil {
+	reader := &downloadReader{size: n.Size}
+	if r.Method == http.MethodGet {
+		n, reader, err = d.s.openDownload(ctx, d.owner, nodeID(n))
+		if err != nil {
 			davError(w, r, err)
 			return
+		}
+		defer func() { cancel(); reader.Close() }()
+		if prefetchDownloadRange(r.Header.Get("Range"), n.Size) {
+			if err := d.s.enablePrefetch(ctx, reader); err != nil {
+				davError(w, r, err)
+				return
+			}
 		}
 	}
 	contentType := n.MIME
@@ -283,6 +287,9 @@ func davError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		http.Error(w, "Resource not found", http.StatusNotFound)
+	case clientReadTimeout(err):
+		davLog(r, err, http.StatusRequestTimeout)
+		http.Error(w, "Request body timed out", http.StatusRequestTimeout)
 	case errors.Is(err, errDAVPath), errors.Is(err, caption.ErrNameInvalid), errors.Is(err, caption.ErrPathInvalid),
 		errors.Is(err, caption.ErrPathTooLong), errors.Is(err, errChunkBody):
 		http.Error(w, "Invalid WebDAV request", http.StatusBadRequest)
@@ -313,8 +320,23 @@ func davError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, errSpoolBusy), errors.Is(err, errUploadBusy), errors.Is(err, errVaultPending):
 		w.Header().Set("Retry-After", "2")
 		http.Error(w, "Upload capacity temporarily unavailable", http.StatusTooManyRequests)
+	case telegramTransient(err):
+		davLog(r, err, http.StatusServiceUnavailable)
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, "Telegram is temporarily unavailable", http.StatusServiceUnavailable)
 	default:
-		slog.ErrorContext(r.Context(), "WebDAV operation failed", "method", r.Method)
+		davLog(r, err, http.StatusInternalServerError)
 		http.Error(w, "WebDAV operation failed", http.StatusInternalServerError)
+	}
+}
+
+// davLog records a failed WebDAV request by method, status and error class
+// only: never its path, file name or credentials.
+func davLog(r *http.Request, err error, status int) {
+	attrs := append([]any{"method", r.Method, "status", status}, errorAttrs(err)...)
+	if status >= http.StatusInternalServerError {
+		slog.ErrorContext(r.Context(), "WebDAV operation failed", attrs...)
+	} else {
+		slog.WarnContext(r.Context(), "WebDAV operation failed", attrs...)
 	}
 }

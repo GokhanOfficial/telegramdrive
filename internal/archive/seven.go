@@ -1,6 +1,7 @@
 package archive
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
@@ -80,7 +81,7 @@ func registerSeven(limit int64) {
 				if len(p) != 2+s+v {
 					return nil, Invalid
 				}
-				a := &sevenAES{ReadCloser: r, power: p[0] & 63, salt: p[2 : 2+s]}
+				a := &sevenAES{ReadCloser: r, input: bufio.NewReaderSize(r, 32<<10), power: p[0] & 63, salt: p[2 : 2+s]}
 				copy(a.iv[:], p[2+s:])
 				return a, nil
 			}
@@ -131,6 +132,7 @@ func sevenMetadata(z *sevenzip.Reader, limit int64) (map[int]bool, error) {
 // replacement derives the key per stream and never caches the password.
 type sevenAES struct {
 	io.ReadCloser
+	input     *bufio.Reader
 	power     byte
 	salt      []byte
 	iv, block [16]byte
@@ -171,7 +173,7 @@ func (a *sevenAES) Read(p []byte) (int, error) {
 	written := 0
 	for len(p) > 0 {
 		if len(a.pending) == 0 {
-			if _, e := io.ReadFull(a.ReadCloser, a.block[:]); e != nil {
+			if _, e := io.ReadFull(a.input, a.block[:]); e != nil {
 				return written, e
 			}
 			a.mode.CryptBlocks(a.block[:], a.block[:])

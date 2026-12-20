@@ -64,7 +64,11 @@ func (s *Storage) SavePiece(ctx context.Context, acct tg.AccountID, uploadID int
 			return err
 		}
 		defer release()
-		ok, err := a.api.UploadSaveBigFilePart(ctx, &tdtg.UploadSaveBigFilePartRequest{
+		api, err := s.pieceAPI(ctx, a)
+		if err != nil {
+			return err
+		}
+		ok, err := api.UploadSaveBigFilePart(ctx, &tdtg.UploadSaveBigFilePartRequest{
 			FileID:         uploadID,
 			FilePart:       piece,
 			FileTotalParts: totalPieces,
@@ -84,6 +88,19 @@ func (s *Storage) SavePiece(ctx context.Context, acct tg.AccountID, uploadID int
 		}
 		return nil
 	})
+}
+
+// pieceAPI is the client that saves a's pieces: its main connection, or with
+// Config.UploadConnections its file connection pool to its home DC.
+func (s *Storage) pieceAPI(ctx context.Context, a *account) (*tdtg.Client, error) {
+	if s.cfg.UploadConnections <= 0 || a.homeDC <= 0 || a.files == nil {
+		return a.api, nil
+	}
+	inv, err := a.files(ctx, a.homeDC)
+	if err != nil {
+		return nil, fmt.Errorf("tg/gotd: upload connections to DC %d: %w", a.homeDC, err)
+	}
+	return tdtg.NewClient(inv), nil
 }
 
 // checkPiece applies the upload.saveBigFilePart piece rules of package tg.

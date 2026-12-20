@@ -337,3 +337,60 @@ func TestReplacementWaitsForOldClientShutdown(t *testing.T) {
 		t.Fatalf("started %d clients, want 2", n)
 	}
 }
+
+type blockedSessionSave struct {
+	savedSessions
+	entered, release chan struct{}
+}
+
+func (c *blockedSessionSave) SaveSession(ctx context.Context, id tg.AccountID, b []byte) error {
+	close(c.entered)
+	<-c.release
+	return c.savedSessions.SaveSession(ctx, id, b)
+}
+
+func TestSessionWriteDoesNotBlockOtherAccounts(t *testing.T) {
+	c := &blockedSessionSave{entered: make(chan struct{}), release: make(chan struct{})}
+	s := New(Config{}, c, nil)
+	defer s.Close()
+	release := sync.OnceFunc(func() { close(c.release) })
+	defer release()
+	s.connect = func(ctx context.Context, a *account) error { a.api = tdtg.NewClient(selfInvoker()); return nil }
+	a, err := s.acquire(t.Context(), testAcct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.release(a)
+	store := s.clientOptions(a, Credentials{}, nil).SessionStorage
+	saved := make(chan error, 1)
+	go func() { saved <- store.StoreSession(t.Context(), []byte("old")) }()
+	<-c.entered
+	other := make(chan error, 1)
+	go func() { _, err := s.Self(t.Context(), testAcct+1); other <- err }()
+	select {
+	case err := <-other:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("unrelated account blocked by session persistence")
+	}
+	forgotten := make(chan struct{})
+	go func() { s.Forget(testAcct); close(forgotten) }()
+	select {
+	case <-forgotten:
+		t.Fatal("Forget returned before in-flight write finished")
+	case <-time.After(30 * time.Millisecond):
+	}
+	release()
+	if err := <-saved; err != nil {
+		t.Fatal(err)
+	}
+	<-forgotten
+	if err := store.StoreSession(t.Context(), []byte("late")); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(c.saved, []string{"old"}) {
+		t.Fatal(c.saved)
+	}
+}

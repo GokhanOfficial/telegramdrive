@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/GokhanOfficial/telegramdrive/internal/accounts"
 	"github.com/GokhanOfficial/telegramdrive/internal/chunkcache"
@@ -24,48 +25,54 @@ import (
 )
 
 type server struct {
-	archives     archiveQueue
-	activeMu     sync.Mutex
-	activeParts  map[int64]int
-	partLocks    [128]sync.Mutex
-	uploadSlots  sync.Mutex
-	accountMu    sync.Mutex
-	proxyMu      sync.Mutex
-	proxy        gotd.ProxyConfig
-	phoneMu      sync.Mutex
-	phoneLogins  map[string]*phoneLogin
-	qrMu         sync.Mutex
-	qrLogins     map[string]*qrLogin
-	qrWorkers    int
-	qrWait       sync.WaitGroup
-	qrClosed     bool
-	qrRun        qrRunner
-	vaultMu      sync.Mutex
-	config       *config.Config
-	totpKeyFile  string
-	jobs         *jobs.Queue
-	db           *db.DB
-	crypto       config.CryptoConfig
-	setupMu      sync.Mutex
-	unlockedKey  *tgcrypto.MasterKey
-	loginMu      sync.Mutex
-	logins       map[string]loginWindow
-	passwordWork chan struct{}
-	storage      tg.Storage
-	credentials  *credentialStore
-	forget       func(tg.AccountID)
-	closeStorage func() error
-	accounts     *accounts.Store
-	router       *accounts.Router
-	uploadLocks  [64]sync.RWMutex
-	uploadWork   chan struct{}
-	streamOwner  string
-	spool        uploadSpool
-	s3Requests   chan struct{}
-	multipart    s3Multipart
-	oidc         *oidcManager
+	archives    archiveQueue
+	archiveSlot chan struct{}
+	inspectSlot chan struct{}
+	activeMu    sync.Mutex
+	activeParts map[int64]int
+	partLocks   [128]sync.Mutex
+	uploadSlots sync.Mutex
+	// Guarded by uploadSlots: slots held per user and users recently refused.
+	uploadUsers   map[int64]int
+	uploadWaiting map[int64]time.Time
+	accountMu     sync.Mutex
+	proxyMu       sync.Mutex
+	proxy         gotd.ProxyConfig
+	phoneMu       sync.Mutex
+	phoneLogins   map[string]*phoneLogin
+	qrMu          sync.Mutex
+	qrLogins      map[string]*qrLogin
+	qrWorkers     int
+	qrWait        sync.WaitGroup
+	qrClosed      bool
+	qrRun         qrRunner
+	vaultMu       sync.Mutex
+	config        *config.Config
+	totpKeyFile   string
+	jobs          *jobs.Queue
+	db            *db.DB
+	crypto        config.CryptoConfig
+	setupMu       sync.Mutex
+	unlockedKey   *tgcrypto.MasterKey
+	loginMu       sync.Mutex
+	logins        map[string]loginWindow
+	passwordWork  chan struct{}
+	storage       tg.Storage
+	credentials   *credentialStore
+	forget        func(tg.AccountID)
+	closeStorage  func() error
+	accounts      *accounts.Store
+	router        *accounts.Router
+	uploadLocks   [64]sync.RWMutex
+	uploadWork    chan struct{}
+	streamOwner   string
+	spool         uploadSpool
+	s3Requests    chan struct{}
+	multipart     s3Multipart
+	oidc          *oidcManager
 
 	downloadCache *chunkcache.Cache
+	pieceBuffers  chan *pieceBuffers
 }
 
 func New(database *db.DB, cfg *config.Config, logger *slog.Logger) (http.Handler, func() error) {
@@ -98,6 +105,7 @@ func newAPI(database *db.DB, cfg *config.Config, logger *slog.Logger, runQR qrRu
 		budget = 256 << 20
 	}
 	s.uploadWork = make(chan struct{}, int(min(8, budget/config.UploadSlotBytes)))
+	s.pieceBuffers = newPiecePool(cap(s.uploadWork))
 	s.accounts = accounts.NewStore(database, nil)
 	s.router = accounts.NewRouter(s.accounts, nil)
 	s.initStorage(cfg, logger)

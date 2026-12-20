@@ -33,6 +33,7 @@ type upload struct {
 	importItem             int64
 	purgeReplaced          bool
 	editModified           *time.Time // editor saves purge the previous version on publication
+	createdDirs            []int64    // parents a verify-deferred stream created, top down
 	ChunkBytes             *int64
 	CopySource, Replace    *int64
 	ContentHash            *string
@@ -164,6 +165,7 @@ func (s *server) createUpload(w http.ResponseWriter, r *http.Request, auth user,
 	owner, _ := strconv.ParseInt(auth.ID, 10, 64)
 	u, parts, completed, err := s.beginUpload(r.Context(), owner, uploadRequest{
 		conflict: body.Conflict, parent: parent, name: body.Name, size: body.Size, mtime: time.Unix(body.MTime, 0).UTC(), expected: expected,
+		parallel: true,
 	})
 	if err != nil {
 		uploadProblem(w, r, err)
@@ -200,6 +202,14 @@ type uploadRequest struct {
 	createParents  bool
 	s3ETag         string
 	streamOwner    string
+	// parallel plans large files as several parts for a client that uploads
+	// parts concurrently (the resumable browser API). Single-stream protocol
+	// uploads write parts one after another and keep the plain plan.
+	parallel bool
+	// verify runs once a streamed body has been read to its end and before
+	// any part is posted to Telegram. It returns the S3 ETag, if the stream
+	// determines it.
+	verify func() (string, error)
 }
 
 func (s *server) beginUpload(ctx context.Context, owner int64, req uploadRequest) (upload, []plan.Part, node, error) {
@@ -263,7 +273,11 @@ func (s *server) beginUpload(ctx context.Context, owner int64, req uploadRequest
 		} else if req.path != nil {
 			d := protocolDrive{s: s, owner: owner}
 			var err error
-			parent, u.Name, err = d.writeParent(ctx, tx, req.path, req.createParents)
+			var created *[]int64
+			if req.verify != nil {
+				u.createdDirs, created = nil, &u.createdDirs
+			}
+			parent, u.Name, err = d.createParent(ctx, tx, req.path, req.createParents, created)
 			if err != nil {
 				return err
 			}
@@ -326,10 +340,12 @@ func (s *server) beginUpload(ctx context.Context, owner int64, req uploadRequest
 			return errQuota
 		}
 		var eligible, premium bool
-		if err := tx.QueryRowContext(ctx, s.db.Rebind(`SELECT COUNT(*) > 0, COUNT(CASE WHEN a.kind = 'user' AND a.is_premium = TRUE THEN 1 END) > 0
+		var uploaders int
+		if err := tx.QueryRowContext(ctx, s.db.Rebind(`SELECT COUNT(*) > 0, COUNT(CASE WHEN a.kind = 'user' AND a.is_premium = TRUE THEN 1 END) > 0,
+			COUNT(DISTINCT a.id)
 			FROM channels c JOIN account_channels ac ON ac.channel_id = c.id JOIN accounts a ON a.id = ac.account_id AND a.owner_user_id = c.owner_user_id
 			WHERE c.owner_user_id = ? AND c.active = TRUE AND ac.is_admin = TRUE AND a.enabled = TRUE
-			AND (a.kind = 'bot' OR a.is_premium = TRUE)`), owner).Scan(&eligible, &premium); err != nil {
+			AND (a.kind = 'bot' OR a.is_premium = TRUE)`), owner).Scan(&eligible, &premium, &uploaders); err != nil {
 			return err
 		}
 		if u.Size != 0 && !eligible {
@@ -348,7 +364,11 @@ func (s *server) beginUpload(ctx context.Context, owner int64, req uploadRequest
 				}
 			}
 		}
-		parts, err = plan.Plan(u.Size, u.Encrypted, premium, limits)
+		ways := 1
+		if req.parallel {
+			ways = uploaders
+		}
+		parts, err = plan.PlanParallel(u.Size, u.Encrypted, premium, limits, ways)
 		if err != nil {
 			return err
 		}
@@ -423,18 +443,27 @@ func (s *server) reserveUploadName(ctx context.Context, tx *sql.Tx, u upload, pa
 // is published by a resumed copy. The final transaction reads them again so
 // concurrent flag changes are picked up by the normal caption sync.
 func (s *server) encodeUploadCaption(ctx context.Context, u upload, m caption.Meta) (string, error) {
+	m, err := s.uploadCaptionMeta(ctx, u, m)
+	if err != nil {
+		return "", err
+	}
+	return s.encodeCaption(ctx, m)
+}
+
+// uploadCaptionMeta carries a replaced file's flags over to its new version.
+func (s *server) uploadCaptionMeta(ctx context.Context, u upload, m caption.Meta) (caption.Meta, error) {
 	if u.Replace != nil {
 		err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT is_starred, is_archived, is_hidden FROM nodes
 			WHERE user_id = ? AND id = ? AND trashed_at IS NULL`), u.Owner, *u.Replace).
 			Scan(&m.Starred, &m.Archived, &m.Hidden)
 		if errors.Is(err, sql.ErrNoRows) {
-			return "", errPrecondition
+			return m, errPrecondition
 		}
 		if err != nil {
-			return "", err
+			return m, err
 		}
 	}
-	return s.encodeCaption(ctx, m)
+	return m, nil
 }
 
 func (s *server) insertUploadedNode(ctx context.Context, tx *sql.Tx, u upload, hash string, now time.Time) (node, error) {

@@ -115,18 +115,57 @@ func Plan(size int64, encrypted, premiumAvailable bool, l Limits) ([]Part, error
 		return []Part{{No: 1, PlainSize: size, StoredSize: whole, Class: ClassPremium}}, nil
 	}
 
-	class := ClassBot
-	if premiumAvailable {
-		class = ClassAny
+	return split(size, encrypted, splitClass(premiumAvailable), func(first bool) int64 {
+		return maxSegments(l.SplitPartStored, encrypted, first)
+	}), nil
+}
+
+const (
+	// ParallelMinSize is the smallest file PlanParallel splits for parallel
+	// upload.
+	ParallelMinSize = 512 << 20
+	// ParallelPartMin is the smallest plaintext part PlanParallel creates
+	// when splitting a file Plan would keep in fewer parts.
+	ParallelPartMin = 256 << 20
+)
+
+// PlanParallel is Plan for clients that upload a file's parts concurrently,
+// such as the resumable browser API. A file of at least ParallelMinSize bytes
+// that Plan keeps in fewer than ways parts is split on segment boundaries into
+// at most ways parts of about equal size, each at least ParallelPartMin bytes
+// except the last, so each part can upload through a different account.
+// Every part stays within l.SplitPartStored and uses Plan's split class.
+// ways below 2 or a smaller file returns Plan's result.
+func PlanParallel(size int64, encrypted, premiumAvailable bool, l Limits, ways int) ([]Part, error) {
+	parts, err := Plan(size, encrypted, premiumAvailable, l)
+	if err != nil || ways < 2 || size < ParallelMinSize {
+		return parts, err
 	}
+	n := min(int64(ways), size/ParallelPartMin)
+	if int64(len(parts)) >= n {
+		return parts, nil
+	}
+	segments := (size + segment - 1) / segment
+	// The first part pays for the header, so its limit holds for every part.
+	per := min((segments+n-1)/n, maxSegments(l.SplitPartStored, encrypted, true))
+	return split(size, encrypted, splitClass(premiumAvailable), func(bool) int64 { return per }), nil
+}
+
+func splitClass(premiumAvailable bool) Class {
+	if premiumAvailable {
+		return ClassAny
+	}
+	return ClassBot
+}
+
+// split cuts size plaintext bytes into parts of segments(first) whole
+// segments each; the last part holds the rest.
+func split(size int64, encrypted bool, class Class, segments func(first bool) int64) []Part {
 	var parts []Part
 	var plainOff, storedOff int64
 	for plainOff < size {
 		first := len(parts) == 0
-		plain := maxSegments(l.SplitPartStored, encrypted, first) * segment
-		if rest := size - plainOff; rest < plain {
-			plain = rest
-		}
+		plain := min(segments(first)*segment, size-plainOff)
 		stored := storedSize(plain, encrypted, first)
 		parts = append(parts, Part{
 			No: len(parts) + 1, PlainOffset: plainOff, PlainSize: plain,
@@ -135,7 +174,7 @@ func Plan(size int64, encrypted, premiumAvailable bool, l Limits) ([]Part, error
 		plainOff += plain
 		storedOff += stored
 	}
-	return parts, nil
+	return parts
 }
 
 // maxSegments is the largest n with storedSize(n*segment) <= limit (n >= 1

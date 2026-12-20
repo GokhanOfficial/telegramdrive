@@ -63,18 +63,22 @@ func StoredSize(plain int64) int64 {
 	return int64(HeaderSize) + plain + numBlocks(plain)*TagSize
 }
 
-func blockNonce(prefix *[noncePrefixSize]byte, index int64) []byte {
-	n := make([]byte, chacha20poly1305.NonceSizeX)
-	copy(n, prefix[:])
+type blockNonce [chacha20poly1305.NonceSizeX]byte
+
+func (n *blockNonce) set(prefix *[noncePrefixSize]byte, index int64) []byte {
+	copy(n[:], prefix[:])
 	binary.BigEndian.PutUint64(n[noncePrefixSize:], uint64(index))
-	return n
+	return n[:]
 }
+
+var aadFinal = []byte{1}
+var aadNonFinal = []byte{0}
 
 func finalAAD(final bool) []byte {
 	if final {
-		return []byte{1}
+		return aadFinal
 	}
-	return []byte{0}
+	return aadNonFinal
 }
 
 // NewFileHeader returns a fresh header (HeaderSize bytes) for a new file: a
@@ -146,8 +150,8 @@ func openHeader(mk MasterKey, header []byte) (fileKey, error) {
 }
 
 // seal appends block index's ciphertext to dst.
-func (k *fileKey) seal(dst []byte, index int64, plain []byte, final bool) []byte {
-	return k.aead.Seal(dst, blockNonce(&k.prefix, index), plain, finalAAD(final))
+func (k *fileKey) seal(nonce *blockNonce, dst []byte, index int64, plain []byte, final bool) []byte {
+	return k.aead.Seal(dst, nonce.set(&k.prefix, index), plain, finalAAD(final))
 }
 
 // BlockEncrypter seals blocks of one file. Its output depends only on the
@@ -195,10 +199,11 @@ func (e *BlockEncrypter) EncryptBlocks(dst, plain []byte, firstBlock, plainTotal
 	case end < plainTotal && len(plain)%BlockSize != 0:
 		return nil, fmt.Errorf("crypto: %d bytes ending before the last block are not whole blocks", len(plain))
 	}
+	var nonce blockNonce
 	i := firstBlock
 	for {
 		n := min(len(plain), BlockSize)
-		dst = e.k.seal(dst, i, plain[:n], i == finalBlock)
+		dst = e.k.seal(&nonce, dst, i, plain[:n], i == finalBlock)
 		plain = plain[n:]
 		i++
 		if len(plain) == 0 {
@@ -212,6 +217,7 @@ type encryptWriter struct {
 	enc    *BlockEncrypter
 	buf    []byte // pending plaintext, at most BlockSize bytes
 	out    []byte // scratch for sealed blocks
+	nonce  blockNonce
 	index  int64
 	err    error // sticky
 	closed bool
@@ -237,7 +243,7 @@ func NewEncryptWriter(dst io.Writer, mk MasterKey) (io.WriteCloser, error) {
 }
 
 func (w *encryptWriter) sealBlock(final bool) error {
-	w.out = w.enc.k.seal(w.out[:0], w.index, w.buf, final)
+	w.out = w.enc.k.seal(&w.nonce, w.out[:0], w.index, w.buf, final)
 	w.buf = w.buf[:0]
 	w.index++
 	if _, err := w.dst.Write(w.out); err != nil {
@@ -344,6 +350,27 @@ func (d *Decryptor) StoredRange(plainOff, plainLen int64) (storedOff, storedLen 
 //
 // No plaintext is returned unless every covered block authenticated.
 func (d *Decryptor) OpenBlocks(stored []byte, firstBlock int64, plainOff, plainLen, plainTotal int64) ([]byte, error) {
+	var scratch BlockBuffer
+	return d.OpenBlocksInto(&scratch, stored, firstBlock, plainOff, plainLen, plainTotal)
+}
+
+// BlockBuffer holds reusable decryption scratch for one reader. Its zero
+// value is ready for use. It must not be shared by concurrent reads.
+type BlockBuffer struct {
+	nonce blockNonce
+	plain []byte
+}
+
+// Clear wipes the full backing capacity of any buffered plaintext and nonce.
+func (b *BlockBuffer) Clear() {
+	clear(b.plain[:cap(b.plain)])
+	b.plain = nil
+	clear(b.nonce[:])
+}
+
+// OpenBlocksInto is OpenBlocks with reusable storage. The returned bytes
+// are valid only until the next use of scratch.
+func (d *Decryptor) OpenBlocksInto(scratch *BlockBuffer, stored []byte, firstBlock, plainOff, plainLen, plainTotal int64) ([]byte, error) {
 	if plainTotal < 0 || plainTotal > maxPlainTotal {
 		return nil, fmt.Errorf("crypto: plaintext size %d out of range [0,%d]", plainTotal, int64(maxPlainTotal))
 	}
@@ -369,10 +396,14 @@ func (d *Decryptor) OpenBlocks(stored []byte, firstBlock int64, plainOff, plainL
 		return nil, fmt.Errorf("crypto: stored data has %d bytes, blocks %d..%d need %d", len(stored), firstBlock, lastBlock, need)
 	}
 
-	plain := make([]byte, 0, (lastBlock-firstBlock+1)*BlockSize)
+	capacity := (lastBlock - firstBlock + 1) * BlockSize
+	if int64(cap(scratch.plain)) < capacity {
+		scratch.plain = make([]byte, 0, capacity)
+	}
+	plain := scratch.plain[:0]
 	for i := firstBlock; i <= lastBlock; i++ {
 		ctLen := min(int64(BlockSize), plainTotal-i*BlockSize) + TagSize
-		out, err := d.k.aead.Open(plain, blockNonce(&d.k.prefix, i), stored[:ctLen], finalAAD(i == finalBlock))
+		out, err := d.k.aead.Open(plain, scratch.nonce.set(&d.k.prefix, i), stored[:ctLen], finalAAD(i == finalBlock))
 		if err != nil {
 			clear(plain[:cap(plain)])
 			return nil, fmt.Errorf("%w: block %d", ErrAuth, i)

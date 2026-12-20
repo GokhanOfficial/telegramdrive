@@ -65,7 +65,7 @@ download-cache:
   min-free-bytes: 0
 
 memory:
-  # Global memory budget for in-flight upload buffers in bytes (256 MiB, minimum 20 MiB).
+  # Global memory budget for in-flight upload buffers in bytes (256 MiB, minimum 26 MiB).
   upload-buffer-bytes: 268435456
 
 oidc:

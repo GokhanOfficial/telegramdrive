@@ -97,8 +97,10 @@ type DownloadCacheConfig struct {
 	MinFreeBytes int64 `koanf:"min-free-bytes"`
 }
 
-// UploadSlotBytes is the buffer budget for one streaming Telegram part.
-const UploadSlotBytes = 20 << 20
+// UploadSlotBytes is the buffer budget for one streaming Telegram part: a
+// plaintext segment and two pipelined ciphertext segments with their spanning
+// pieces (see api.pieceBuffers), about 25.1 MiB.
+const UploadSlotBytes = 26 << 20
 
 // MemoryConfig bounds in-memory buffering.
 type MemoryConfig struct {

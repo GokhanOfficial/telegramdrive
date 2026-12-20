@@ -78,8 +78,6 @@ type archiveQueue struct {
 	limits config.ArchiveConfig
 }
 
-var archiveSlot = make(chan struct{}, 1)
-var inspectSlot = make(chan struct{}, 1)
 var interrupted = &arc.Error{Code: "interrupted", Message: "Archive job interrupted by shutdown"}
 var canceled = &arc.Error{Code: "canceled", Message: "Archive job canceled"}
 var unavailable = &arc.Error{Code: "storage_unavailable", Message: "Storage unavailable"}
@@ -121,6 +119,8 @@ func archiveFailure(w http.ResponseWriter, e error) {
 
 func (s *server) startArchives(m *http.ServeMux) func() {
 	q := &s.archives
+	s.archiveSlot = make(chan struct{}, 1)
+	s.inspectSlot = make(chan struct{}, 1)
 	q.active = make(map[string]archiveActive)
 	q.limits = s.config.Archive
 	if q.limits == (config.ArchiveConfig{}) {
@@ -350,8 +350,8 @@ func (s *server) startArchive(w http.ResponseWriter, r *http.Request, u user, _ 
 		}
 		if j.Kind == "inspect" {
 			select {
-			case inspectSlot <- struct{}{}:
-				defer func() { <-inspectSlot }()
+			case s.inspectSlot <- struct{}{}:
+				defer func() { <-s.inspectSlot }()
 			case <-ctx.Done():
 				return
 			}
@@ -374,6 +374,12 @@ func (s *server) startArchive(w http.ResponseWriter, r *http.Request, u user, _ 
 			return
 		}
 	}
+	d.enqueueArchive(w, r, j, req)
+}
+
+func (d protocolDrive) enqueueArchive(w http.ResponseWriter, r *http.Request, j archiveJob, req archiveRequest) {
+	q := &d.s.archives
+	owner := d.owner
 	q.mu.Lock()
 	mine := 0
 	for _, a := range q.active {
@@ -391,15 +397,21 @@ func (s *server) startArchive(w http.ResponseWriter, r *http.Request, u user, _ 
 		problem(w, http.StatusTooManyRequests, "archive_queue_full", "Too many archive jobs are waiting. Wait for one to finish.")
 		return
 	}
-	if e := d.saveArchive(&j); e != nil {
-		q.mu.Unlock()
-		failed(w, r, e)
-		return
-	}
+	// Reserve both capacity and a shutdown reference before releasing
+	// the queue lock. A failed insert must undo both reservations.
 	work, stop := context.WithCancelCause(context.Background())
 	q.active[j.ID] = archiveActive{stop, owner}
 	q.wg.Add(1)
 	q.mu.Unlock()
+	if e := d.saveArchive(&j); e != nil {
+		stop(nil)
+		q.mu.Lock()
+		delete(q.active, j.ID)
+		q.mu.Unlock()
+		q.wg.Done()
+		failed(w, r, e)
+		return
+	}
 	go d.runArchive(work, stop, j, req)
 	respond(w, 202, map[string]any{"job": j})
 }
@@ -435,11 +447,11 @@ func (d protocolDrive) runArchive(ctx context.Context, stop context.CancelCauseF
 		q.mu.Unlock()
 		d.finishArchive(&j, err)
 		if held {
-			<-archiveSlot
+			<-d.s.archiveSlot
 		}
 	}()
 	select {
-	case archiveSlot <- struct{}{}:
+	case d.s.archiveSlot <- struct{}{}:
 		held = true
 	case <-ctx.Done():
 		return

@@ -3,8 +3,10 @@ package api
 import (
 	"bytes"
 	"crypto/hmac"
+	"crypto/md5"
 	"crypto/sha256"
 	"encoding/base32"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
@@ -146,10 +148,15 @@ type s3Fixture struct {
 
 func newS3Fixture(t *testing.T, database *db.DB) s3Fixture {
 	t.Helper()
+	return newS3FixtureSpool(t, database, true)
+}
+
+func newS3FixtureSpool(t *testing.T, database *db.DB, spool bool) s3Fixture {
+	t.Helper()
 	dir := t.TempDir()
 	cfg := &config.Config{DataDir: dir, Telegram: config.TelegramConfig{Backend: "fake"},
 		Crypto: config.CryptoConfig{KeyFile: filepath.Join(dir, "master.key")},
-		Spool:  config.SpoolConfig{Enabled: true, Dir: dir, MaxBytes: 24 << 20}}
+		Spool:  config.SpoolConfig{Enabled: spool, Dir: dir, MaxBytes: 24 << 20}}
 	handler, stop := New(database, cfg, nil)
 	var cookie *http.Cookie
 	call := func(path, body string, want int) *httptest.ResponseRecorder {
@@ -274,6 +281,45 @@ func TestS3Objects(t *testing.T) {
 			t.Fatal(out.Body.String())
 		}
 		signed(t, "HEAD", key, "", "", nil, 200)
+	})
+}
+
+// Known-length PUTs stream without the spool. A body that fails its signed
+// SHA-256 or Content-MD5 at EOF must not post any media to the channel.
+func TestS3StreamingPutVerifiesBeforePosting(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		f := newS3FixtureSpool(t, database, false)
+		t.Cleanup(func() { _ = f.stop() })
+		posted := func() int64 {
+			t.Helper()
+			var n int64
+			if err := database.QueryRowContext(t.Context(), "SELECT COALESCE(SUM(message_count), 0) FROM channels").Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		payload := strings.Repeat("0123456789abcdef", 96<<10) // 1.5 MiB: three pieces
+		before := posted()
+		f.signed(t, "PUT", "/dir/bad-sha", payload[:len(payload)-1]+"X", payload, nil, 400)
+		sum := md5.Sum([]byte("other"))
+		f.signed(t, "PUT", "/dir/bad-md5", payload, payload,
+			map[string]string{"Content-MD5": base64.StdEncoding.EncodeToString(sum[:])}, 400)
+		if got := posted(); got != before {
+			t.Fatalf("rejected bodies posted %d documents", got-before)
+		}
+		f.signed(t, "HEAD", "/dir/bad-sha", "", "", nil, 404)
+		f.signed(t, "GET", "/dir/", "", "", nil, 404)
+		sum = md5.Sum([]byte(payload))
+		etag := `"` + hex.EncodeToString(sum[:]) + `"`
+		out := f.signed(t, "PUT", "/dir/good", payload, payload,
+			map[string]string{"Content-MD5": base64.StdEncoding.EncodeToString(sum[:])}, 200)
+		if out.Header().Get("ETag") != etag || posted() != before+1 {
+			t.Fatalf("good PUT: etag %q, posted %d", out.Header().Get("ETag"), posted()-before)
+		}
+		out = f.signed(t, "GET", "/dir/good", "", "", nil, 200)
+		if out.Body.String() != payload || out.Header().Get("ETag") != etag {
+			t.Fatalf("streamed object: %d bytes, etag %q", out.Body.Len(), out.Header().Get("ETag"))
+		}
 	})
 }
 

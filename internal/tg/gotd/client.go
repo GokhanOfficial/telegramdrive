@@ -70,6 +70,12 @@ type Config struct {
 	// the spike). It also sizes the account's file connection pool per DC
 	// (gotd's FilePoolSize).
 	MaxConcurrentReads int
+	// UploadConnections, when above zero, saves pieces through the account's
+	// file connection pool to its home DC (gotd's FileDC) instead of the main
+	// connection, and sizes that pool to at least this many connections. Zero
+	// (the default) keeps pieces on the main connection. It is opt-in until
+	// tgspike's upload-conns experiment has measured it live.
+	UploadConnections int
 }
 
 const (
@@ -102,7 +108,7 @@ type Storage struct {
 	// revoked holds accounts whose authorization is gone; they are not
 	// started again.
 	revoked  map[tg.AccountID]error
-	retiring map[tg.AccountID]chan struct{}
+	retiring map[tg.AccountID]*account
 	closed   bool
 
 	stop    chan struct{}
@@ -149,7 +155,14 @@ type account struct {
 	files func(ctx context.Context, dc int) (tdtg.Invoker, error)
 	// closeFn closes the client (Client.Close; nil when there is none).
 	closeFn func() error
+	// homeDC is the account's own DC (0 when unknown), the target of piece
+	// uploads through files when Config.UploadConnections is set.
+	homeDC int
 
+	// Saves are admitted under Storage.mu only while this generation is
+	// current. Retirement drains them before the next generation can start.
+	saves    sync.WaitGroup
+	retired  chan struct{}
 	ready    chan struct{}
 	startErr error
 
@@ -200,7 +213,7 @@ func New(cfg Config, creds CredentialSource, log *slog.Logger) *Storage {
 		peers:    peerCache{hashes: make(map[peerKey]int64)},
 		accounts: make(map[tg.AccountID]*account),
 		revoked:  make(map[tg.AccountID]error),
-		retiring: make(map[tg.AccountID]chan struct{}),
+		retiring: make(map[tg.AccountID]*account),
 		stop:     make(chan struct{}),
 		now:      time.Now,
 		limits:   make(map[limitKey]chan struct{}),
@@ -228,8 +241,8 @@ func (s *Storage) Close() error {
 		s.retireLocked(a)
 	}
 	pending := make([]chan struct{}, 0, len(s.retiring))
-	for _, done := range s.retiring {
-		pending = append(pending, done)
+	for _, a := range s.retiring {
+		pending = append(pending, a.retired)
 	}
 	s.mu.Unlock()
 	close(s.stop)
@@ -272,7 +285,8 @@ func (s *Storage) acquire(ctx context.Context, id tg.AccountID) (*account, error
 			s.mu.Unlock()
 			return nil, fmt.Errorf("tg/gotd: account %d: %w", id, err)
 		}
-		if done := s.retiring[id]; done != nil {
+		if old := s.retiring[id]; old != nil {
+			done := old.retired
 			s.mu.Unlock()
 			select {
 			case <-done:
@@ -330,7 +344,7 @@ func (s *Storage) release(a *account) {
 func (s *Storage) drop(a *account) {
 	s.mu.Lock()
 	if s.accounts[a.id] == a {
-		delete(s.accounts, a.id)
+		s.retireLocked(a)
 	}
 	s.mu.Unlock()
 }
@@ -352,7 +366,6 @@ func (s *Storage) revoke(a *account, err error) {
 // peer caches. A replacement can start after the old client has stopped.
 func (s *Storage) Forget(id tg.AccountID) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	delete(s.revoked, id)
 	delete(s.inboxes, id)
 	if a := s.accounts[id]; a != nil {
@@ -360,6 +373,11 @@ func (s *Storage) Forget(id tg.AccountID) {
 	} else {
 		s.peers.forget(id)
 		s.forgetAccountDocuments(id)
+	}
+	old := s.retiring[id]
+	s.mu.Unlock()
+	if old != nil {
+		old.saves.Wait()
 	}
 }
 
@@ -369,14 +387,15 @@ func (s *Storage) retireLocked(a *account) {
 	delete(s.accounts, a.id)
 	s.peers.forget(a.id)
 	s.forgetAccountDocuments(a.id)
-	done := make(chan struct{})
-	s.retiring[a.id] = done
+	a.retired = make(chan struct{})
+	s.retiring[a.id] = a
 	go func() {
 		<-a.ready
 		s.closeClient(a)
+		a.saves.Wait()
 		s.mu.Lock()
 		delete(s.retiring, a.id)
-		close(done)
+		close(a.retired)
 		s.mu.Unlock()
 	}()
 }
@@ -513,6 +532,7 @@ func (s *Storage) connectGotd(ctx context.Context, a *account) error {
 		a.bot = creds.BotToken != "" || status.User.Bot
 	}
 	a.client, a.api, a.files, a.closeFn = c, c.API(), c.FileDC, c.Close
+	a.homeDC = c.Config().ThisDC
 	ok = true
 	return nil
 }
@@ -539,10 +559,13 @@ func (s *Storage) clientOptions(a *account, creds Credentials, resolver dcs.Reso
 		Logger:   logslog.New(slog.New(telegramLogHandler{s.log.With("account", a.id).Handler()})),
 		SessionStorage: &sessionStore{data: creds.Session, save: func(ctx context.Context, b []byte) error {
 			s.mu.Lock()
-			defer s.mu.Unlock()
 			if s.accounts[a.id] != a {
+				s.mu.Unlock()
 				return nil
 			}
+			a.saves.Add(1)
+			s.mu.Unlock()
+			defer a.saves.Done()
 			return s.creds.SaveSession(ctx, a.id, b)
 		}},
 		Middlewares: []telegram.Middleware{
@@ -561,7 +584,8 @@ func (s *Storage) clientOptions(a *account, creds Credentials, resolver dcs.Reso
 		},
 		// One file connection per read that may run at once (the reads
 		// of an account are bounded by MaxConcurrentReads).
-		FilePoolSize: int64(s.cfg.MaxConcurrentReads),
+		// Uploads through the pool may need more (Config.UploadConnections).
+		FilePoolSize: int64(max(s.cfg.MaxConcurrentReads, s.cfg.UploadConnections)),
 	}
 	if creds.BotToken != "" {
 		// Bots learn access hashes of channels from the updates they get.

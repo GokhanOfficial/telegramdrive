@@ -6,9 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/GokhanOfficial/telegramdrive/internal/caption"
+	"io"
 	"log/slog"
 	"math"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"runtime/debug"
@@ -17,9 +18,11 @@ import (
 	"time"
 
 	arc "github.com/GokhanOfficial/telegramdrive/internal/archive"
+	"github.com/GokhanOfficial/telegramdrive/internal/caption"
 	"github.com/GokhanOfficial/telegramdrive/internal/config"
 	"github.com/GokhanOfficial/telegramdrive/internal/db"
 	"github.com/GokhanOfficial/telegramdrive/internal/db/dbtest"
+	"github.com/GokhanOfficial/telegramdrive/internal/tg"
 )
 
 func TestArchiveJobs(t *testing.T) {
@@ -145,8 +148,13 @@ func TestArchiveJobs(t *testing.T) {
 		if good.Done != 1 || good.Bytes != 16 {
 			t.Fatal("encrypted extraction failed")
 		}
-		archiveSlot <- struct{}{}
-		defer func() { <-archiveSlot }()
+		// Hold only this server's worker slot while testing queued jobs.
+		queuedServer := &server{db: database, config: &config.Config{DataDir: t.TempDir()}}
+		mux := http.NewServeMux()
+		stop := queuedServer.startArchives(mux)
+		defer stop()
+		h = mux
+		queuedServer.archiveSlot <- struct{}{}
 		queued := start("extract", fmt.Sprintf(`{"node_id":%q,"password":"archive-test-marker"}`, *z.Target))
 		url := "/api/archive/jobs/" + queued.ID
 		phase1Request(t, h, c, "DELETE", url, "", 409, "job_active")
@@ -286,4 +294,77 @@ func TestArchiveHeartbeat(t *testing.T) {
 			t.Fatal("heartbeat did not protect the job", state, e)
 		}
 	})
+}
+
+func TestVolumeReaderTruncation(t *testing.T) {
+	vr := volumeReader{ctx: t.Context(), id: 1, current: &archiveReaderAt{reader: &downloadReader{ctx: t.Context(), size: 2, cache: []byte("PK"), parts: []downloadPart{{size: 2, stored: 2, readers: []tg.AccountID{1}}}}}}
+	r := vr.reader(1)
+	for _, offset := range []int64{0, 2} {
+		if _, err := r.ReadAt(make([]byte, 6), offset); err != io.ErrUnexpectedEOF && err != io.EOF {
+			t.Fatalf("expected short read, got %v", err)
+		}
+	}
+	_, err := arc.Walk(t.Context(), arc.Volumes{{Name: "truncated.zip", Size: 16, ReaderAt: r}}, config.ArchiveConfig{MaxMemoryBytes: 32 << 20}, "", nil, nil)
+	if err != arc.Invalid || vr.err != nil {
+		t.Fatalf("walk=%v storage=%v", err, vr.err)
+	}
+
+	// A truncated Telegram window mid-file (io.ErrUnexpectedEOF before reader.size) must surface as storage unavailable.
+	short := volumeReader{ctx: t.Context(), id: 1, current: &archiveReaderAt{reader: &downloadReader{
+		ctx:     t.Context(),
+		size:    100,
+		storage: shortReadStorage{},
+		parts:   []downloadPart{{size: 100, stored: 100, readers: []tg.AccountID{1}}},
+	}}}
+	if _, err := short.reader(1).ReadAt(make([]byte, 16), 0); err != io.ErrUnexpectedEOF || short.err != unavailable {
+		t.Fatalf("mid-file short storage read: err=%v storage=%v", err, short.err)
+	}
+}
+
+type shortReadStorage struct{ tg.Storage }
+
+func (shortReadStorage) ReadRange(context.Context, tg.AccountID, tg.MessageRef, int64, int) ([]byte, error) {
+	return []byte("abcd"), nil
+}
+
+func TestArchiveSnapshotDoesNotLockQueue(t *testing.T) {
+	d, _ := performanceDrive(t)
+	s := d.s
+	s.config = &config.Config{DataDir: t.TempDir()}
+	stop := s.startArchives(http.NewServeMux())
+	defer stop()
+	// Force the snapshot insert to fail after waiting for the only connection.
+	if _, err := s.db.Exec("DROP TABLE archive_jobs"); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := s.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	before := s.db.Stats().WaitCount
+	req := httptest.NewRequest("POST", "/api/archive/compress", nil)
+	out := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.enqueueArchive(out, req, archiveJob{ID: "test", Created: time.Now(), Kind: "compress", State: "queued"}, archiveRequest{})
+	}()
+	deadline := time.Now().Add(time.Second)
+	for s.db.Stats().WaitCount == before && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if s.db.Stats().WaitCount == before {
+		t.Fatal("no database write attempted")
+	}
+	if !s.archives.mu.TryLock() {
+		t.Error("queue locked while writing snapshot")
+	} else {
+		s.archives.mu.Unlock()
+	}
+	conn.Close()
+	<-done
+	if out.Code != 500 || len(s.archives.active) != 0 {
+		t.Fatal(out.Code, len(s.archives.active))
+	}
 }

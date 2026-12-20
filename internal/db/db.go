@@ -117,6 +117,11 @@ func openPostgres(dsn string) (*DB, error) {
 		})
 		return nil
 	}))
+	// Up to eight concurrent uploads can each hold two lock connections
+	// while using a third for metadata. Leave room for requests and workers.
+	s.SetMaxOpenConns(32)
+	s.SetMaxIdleConns(8)
+	s.SetConnMaxIdleTime(5 * time.Minute)
 	return &DB{DB: s, Dialect: Postgres}, nil
 }
 

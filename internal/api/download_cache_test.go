@@ -38,11 +38,11 @@ func TestDownloadCacheIsolatesWindows(t *testing.T) {
 		}},
 		storage: windowStorage{read: func() ([]byte, error) { return payload, nil }},
 	}
-	if raw, err := reader.fetchWindow(0, 0); err != nil || !bytes.Equal(raw, payload) {
+	if raw, err := reader.fetchWindow(reader.ctx, 0, 0); err != nil || !bytes.Equal(raw, payload) {
 		t.Fatalf("could not warm the window: %v", err)
 	}
 	reader.storage = windowStorage{read: func() ([]byte, error) { return nil, tg.ErrNotFound }}
-	if raw, err := reader.fetchWindow(0, 0); err != nil || !bytes.Equal(raw, payload) {
+	if raw, err := reader.fetchWindow(reader.ctx, 0, 0); err != nil || !bytes.Equal(raw, payload) {
 		t.Fatalf("unchanged window did not hit: %v", err)
 	}
 	for _, tc := range []struct {
@@ -58,16 +58,16 @@ func TestDownloadCacheIsolatesWindows(t *testing.T) {
 		{"window offset", func(*downloadReader) int64 { return tg.MaxReadLimit }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			changed := reader
+			changed := downloadReader{ctx: reader.ctx, storage: reader.storage, diskCache: reader.diskCache, owner: reader.owner, uid: reader.uid, headerHash: reader.headerHash}
 			changed.parts = append([]downloadPart(nil), reader.parts...)
 			offset := tc.change(&changed)
-			if data, err := changed.fetchWindow(0, offset); data != nil || !errors.Is(err, tg.ErrNotFound) {
+			if data, err := changed.fetchWindow(changed.ctx, 0, offset); data != nil || !errors.Is(err, tg.ErrNotFound) {
 				t.Fatalf("changed identity served cached data: %d bytes, %v", len(data), err)
 			}
 		})
 	}
 	reader.parts[0].readers = nil
-	if _, err := reader.fetchWindow(0, 0); !errors.Is(err, tg.ErrForbidden) {
+	if _, err := reader.fetchWindow(reader.ctx, 0, 0); !errors.Is(err, tg.ErrForbidden) {
 		t.Fatalf("cache bypassed channel access check: %v", err)
 	}
 }
@@ -87,19 +87,19 @@ func TestDownloadCacheRequiresSuccessfulCompleteReads(t *testing.T) {
 		}},
 	}
 	reader.storage = windowStorage{read: func() ([]byte, error) { return content[:1], nil }}
-	_, _ = reader.fetchWindow(0, 0)
+	_, _ = reader.fetchWindow(reader.ctx, 0, 0)
 	reader.storage = windowStorage{read: func() ([]byte, error) { return content, tg.ErrForbidden }}
-	_, _ = reader.fetchWindow(0, 0)
+	_, _ = reader.fetchWindow(reader.ctx, 0, 0)
 	ctx, cancel := context.WithCancel(t.Context())
 	reader.ctx = ctx
 	reader.storage = windowStorage{read: func() ([]byte, error) {
 		cancel()
 		return content, nil
 	}}
-	_, _ = reader.fetchWindow(0, 0)
+	_, _ = reader.fetchWindow(reader.ctx, 0, 0)
 	reader.ctx = t.Context()
 	reader.storage = windowStorage{read: func() ([]byte, error) { return nil, tg.ErrNotFound }}
-	if data, err := reader.fetchWindow(0, 0); data != nil || !errors.Is(err, tg.ErrNotFound) {
+	if data, err := reader.fetchWindow(reader.ctx, 0, 0); data != nil || !errors.Is(err, tg.ErrNotFound) {
 		t.Fatalf("incomplete, failed, or canceled fetch was cached: %q, %v", data, err)
 	}
 }

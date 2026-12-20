@@ -184,3 +184,49 @@ func TestTinyWindowsCountTowardDiskAllocationCap(t *testing.T) {
 		t.Fatalf("newest entry was not cached: %v", got)
 	}
 }
+
+func BenchmarkCacheConcurrent(b *testing.B) {
+	c, err := Open(filepath.Join(b.TempDir(), "cache"), 8<<20, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer c.Close()
+	data := make([]byte, maxWindow)
+	var keys [4][32]byte
+	for i := range keys {
+		keys[i] = chunkKey(fmt.Sprint(i))
+		c.Put(b.Context(), keys[i], data)
+	}
+	b.SetBytes(maxWindow)
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			if len(c.Get(b.Context(), keys[i%len(keys)], maxWindow)) != maxWindow {
+				b.Error("cache miss")
+				return
+			}
+			i++
+		}
+	})
+}
+
+func TestRestartReclaimsConcurrentPartials(t *testing.T) {
+	dir, block := testCacheDir(t)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{".partial-1", ".partial-202"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("aborted"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := Open(dir, block, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatal(files, err)
+	}
+}

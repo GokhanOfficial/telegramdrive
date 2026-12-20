@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/GokhanOfficial/telegramdrive/internal/accounts"
 	"github.com/GokhanOfficial/telegramdrive/internal/caption"
+	"github.com/GokhanOfficial/telegramdrive/internal/config"
 	"github.com/GokhanOfficial/telegramdrive/internal/contenthash"
 	tgcrypto "github.com/GokhanOfficial/telegramdrive/internal/crypto"
 	"github.com/GokhanOfficial/telegramdrive/internal/jobs"
@@ -61,7 +63,7 @@ func (s *server) partAccount(ctx context.Context, owner int64, p uploadPart) (*a
 }
 
 func (s *server) completedNode(ctx context.Context, u upload) (node, error) {
-	return scanNode(s.db.QueryRowContext(ctx, s.db.Rebind("SELECT "+nodeFields+" FROM nodes n WHERE n.uid = ? AND n.user_id = ?"), u.UID, u.Owner))
+	return scanNode(s.db.QueryRowContext(ctx, s.db.Rebind("SELECT "+s.nodeFields()+" FROM nodes n WHERE n.uid = ? AND n.user_id = ?"), u.UID, u.Owner))
 }
 
 func (s *server) uploadStatus(w http.ResponseWriter, r *http.Request, auth user, _ string) {
@@ -347,36 +349,142 @@ func (s *server) stageSegment(ctx context.Context, u upload, p *uploadPart, offs
 	return err
 }
 
-func (s *server) sendPiece(ctx context.Context, u upload, p *uploadPart, data []byte) error {
-	return s.sendPieces(ctx, u, p, [][]byte{data})
+const (
+	// uploadPiecesInFlight is how many SavePiece calls one part keeps running.
+	uploadPiecesInFlight = 4
+	// The durable pieces_confirmed checkpoint trails the confirmed prefix by
+	// at most 8 MiB or about a second while the producer is running.
+	piecePersistPieces   = 16
+	piecePersistInterval = time.Second
+)
+
+type pieceJob struct {
+	index int
+	data  []byte
+	owner *sync.WaitGroup
 }
 
-func (s *server) sendPieces(ctx context.Context, u upload, p *uploadPart, data [][]byte) error {
-	id := *p.Account
-	results := make([]error, len(data))
-	var active sync.WaitGroup
-	for index, piece := range data {
-		active.Go(func() {
-			results[index] = s.storage.SavePiece(ctx, tg.AccountID(id), p.FileID, p.ConfirmedPieces+index, p.Pieces, piece)
-		})
-	}
-	active.Wait()
-	start := p.ConfirmedPieces
-	var failed error
-	for _, err := range results {
-		if err != nil {
-			failed = err
-			break
-		}
-		p.ConfirmedPieces++
-	}
+// piecePipeline keeps up to uploadPiecesInFlight pieces of one part in flight
+// as a sliding window. Pieces may finish out of order; only the contiguous
+// prefix of successful pieces is ever recorded as confirmed, so a resume never
+// skips a piece Telegram did not acknowledge.
+type piecePipeline struct {
+	s       *server
+	ctx     context.Context
+	u       upload
+	p       *uploadPart
+	publish bool
+	account int64
+	fileID  int64
+	total   int
+	queue   chan pieceJob
+	workers sync.WaitGroup
 
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	mu        sync.Mutex
+	done      map[int]bool
+	confirmed int
+	failed    error
+
+	lastFlush time.Time
+}
+
+func (s *server) startPiecePipeline(ctx context.Context, u upload, p *uploadPart, publish bool) *piecePipeline {
+	pipe := &piecePipeline{s: s, ctx: ctx, u: u, p: p, publish: publish, account: *p.Account, fileID: p.FileID, total: p.Pieces,
+		queue: make(chan pieceJob, 2*uploadPiecesInFlight), done: make(map[int]bool), confirmed: p.ConfirmedPieces,
+		lastFlush: time.Now()}
+	for range uploadPiecesInFlight {
+		pipe.workers.Go(pipe.work)
+	}
+	return pipe
+}
+
+func (pipe *piecePipeline) work() {
+	for job := range pipe.queue {
+		// After a failure the prefix cannot advance past it: skip the rest.
+		if pipe.err() == nil {
+			err := pipe.s.storage.SavePiece(pipe.ctx, tg.AccountID(pipe.account), pipe.fileID, job.index, pipe.total, job.data)
+			pipe.complete(job.index, err)
+		}
+		job.owner.Done()
+	}
+}
+
+func (pipe *piecePipeline) complete(index int, err error) {
+	pipe.mu.Lock()
+	defer pipe.mu.Unlock()
+	if err != nil {
+		if pipe.failed == nil {
+			pipe.failed = err
+		}
+		return
+	}
+	pipe.done[index] = true
+	for pipe.done[pipe.confirmed] {
+		delete(pipe.done, pipe.confirmed)
+		pipe.confirmed++
+	}
+}
+
+func (pipe *piecePipeline) err() error {
+	pipe.mu.Lock()
+	defer pipe.mu.Unlock()
+	return pipe.failed
+}
+
+func (pipe *piecePipeline) prefix() int {
+	pipe.mu.Lock()
+	defer pipe.mu.Unlock()
+	return pipe.confirmed
+}
+
+// send queues one piece. Its bytes must stay unchanged until owner.Wait
+// returns. Only the producer goroutine calls send, checkpoint and finish.
+func (pipe *piecePipeline) send(index int, data []byte, owner *sync.WaitGroup) error {
+	if err := pipe.err(); err != nil {
+		return err
+	}
+	owner.Add(1)
+	select {
+	case pipe.queue <- pieceJob{index: index, data: data, owner: owner}:
+	case <-pipe.ctx.Done():
+		owner.Done()
+		return pipe.ctx.Err()
+	}
+	return pipe.checkpoint()
+}
+
+// checkpoint persists the confirmed prefix every piecePersistPieces pieces or
+// piecePersistInterval. Completing the part is left to finish, which enqueues
+// finalization in the same transaction.
+func (pipe *piecePipeline) checkpoint() error {
+	confirmed, p := pipe.prefix(), pipe.p
+	if confirmed == p.ConfirmedPieces || confirmed >= p.Pieces ||
+		(confirmed-p.ConfirmedPieces < piecePersistPieces && time.Since(pipe.lastFlush) < piecePersistInterval) {
+		return nil
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(pipe.ctx), 5*time.Second)
+	defer cancel()
+	if _, err := pipe.s.db.ExecContext(writeCtx, pipe.s.db.Rebind("UPDATE upload_parts SET pieces_confirmed = ? WHERE upload_id = ? AND part_no = ?"),
+		confirmed, pipe.u.ID, p.No); err != nil {
+		return err
+	}
+	p.ConfirmedPieces, pipe.lastFlush = confirmed, time.Now()
+	return nil
+}
+
+// finish waits for every queued piece and persists the confirmed prefix. It
+// returns the first piece failure or a database error.
+func (pipe *piecePipeline) finish() error {
+	close(pipe.queue)
+	pipe.workers.Wait()
+	s, u, p := pipe.s, pipe.u, pipe.p
+	confirmed, failed := pipe.prefix(), pipe.err()
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(pipe.ctx), 5*time.Second)
 	defer cancel()
 	if failed != nil {
-		_ = s.router.Report(writeCtx, id, failed)
+		_ = s.router.Report(writeCtx, pipe.account, failed)
 		var flood tg.FloodWait
-		if p.ConfirmedPieces == 0 && errors.As(failed, &flood) {
+		if confirmed == 0 && errors.As(failed, &flood) {
 			// Any successful out-of-order pieces belong to the old account.
 			_, err := s.db.ExecContext(writeCtx, s.db.Rebind(`UPDATE upload_parts SET account_id = NULL, channel_id = NULL, tg_file_id = ?
 				WHERE upload_id = ? AND part_no = ?`), s.storage.NewUploadID(), u.ID, p.No)
@@ -385,30 +493,113 @@ func (s *server) sendPieces(ctx context.Context, u upload, p *uploadPart, data [
 			}
 		}
 	}
-	if p.ConfirmedPieces == start {
+	if confirmed == p.ConfirmedPieces {
 		return failed
 	}
 	query := s.db.Rebind("UPDATE upload_parts SET pieces_confirmed = ? WHERE upload_id = ? AND part_no = ?")
-	// Imports have their own durable job. Only it can publish the node and
-	// attach it to the running item in the same transaction after a restart.
-	if p.ConfirmedPieces < p.Pieces || u.importItem != 0 {
-		_, err := s.db.ExecContext(writeCtx, query, p.ConfirmedPieces, u.ID, p.No)
-		if err != nil {
+	// Imports have their own durable job. Unverified streaming PUTs (publish=false)
+	// must never enqueue finalize_upload before their EOF digest check passes.
+	if confirmed < p.Pieces || u.importItem != 0 || !pipe.publish {
+		if _, err := s.db.ExecContext(writeCtx, query, confirmed, u.ID, p.No); err != nil {
 			return err
 		}
+		p.ConfirmedPieces = confirmed
 		return failed
 	}
-	return s.db.InTx(writeCtx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(writeCtx, query, p.ConfirmedPieces, u.ID, p.No); err != nil {
+	err := s.db.InTx(writeCtx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(writeCtx, query, confirmed, u.ID, p.No); err != nil {
 			return err
 		}
 		_, err := s.jobs.EnqueueTx(writeCtx, tx, finalizeUploadJob, copyPayload{u.ID, u.Owner},
 			jobs.Dedupe(finalizeUploadJob+":"+strconv.FormatInt(u.ID, 10)))
 		return err
 	})
+	if err == nil {
+		p.ConfirmedPieces = confirmed
+	}
+	return err
+}
+
+// pieceBuffers back one streaming part as two alternating sets, so segment
+// N+1 is read, hashed and encrypted while segment N's pieces are in flight.
+// Each set holds a segment's stored bytes and the piece that spans into it
+// from the previous segment. Encrypted streams share one plaintext buffer:
+// in-flight pieces only reference ciphertext. The worst case (encrypted) is
+// one plaintext segment, two ciphertext segments and two pieces, within
+// config.UploadSlotBytes.
+type pieceBuffers struct {
+	size   int64
+	plain  [2][]byte
+	stored [2][]byte
+	carry  [2][]byte
+}
+
+// Slots already account for the configured upload budget. Retain at most
+// one buffer group per slot and at most a quarter of the runtime memory limit.
+func newPiecePool(slots int) chan *pieceBuffers {
+	return make(chan *pieceBuffers, min(int64(slots), debug.SetMemoryLimit(-1)/4/config.UploadSlotBytes))
+}
+
+func (s *server) takePieceBuffers(size int64, encrypted bool) *pieceBuffers {
+	var b *pieceBuffers
+	if size == contenthash.SegmentSize {
+		select {
+		case b = <-s.pieceBuffers:
+		default:
+		}
+	}
+	if b == nil {
+		b = &pieceBuffers{size: size}
+	}
+	// Drop what this mode never uses so a retained group stays within budget.
+	if encrypted {
+		b.plain[1] = nil
+	} else {
+		b.stored = [2][]byte{}
+	}
+	return b
+}
+
+// set returns set k's plaintext buffer and its empty stored and carry slices,
+// allocating them on first use.
+func (b *pieceBuffers) set(k int, encrypted bool) (plain, stored, carry []byte) {
+	pk := k
+	if encrypted {
+		pk = 0
+		if b.stored[k] == nil {
+			b.stored[k] = make([]byte, 0, tgcrypto.StoredSize(b.size))
+		}
+	}
+	if b.plain[pk] == nil {
+		b.plain[pk] = make([]byte, b.size)
+	}
+	if b.carry[k] == nil {
+		b.carry[k] = make([]byte, 0, tg.PieceSize)
+	}
+	return b.plain[pk], b.stored[k][:0], b.carry[k][:0]
+}
+
+func (s *server) releasePieceBuffers(b *pieceBuffers) {
+	if b.size != contenthash.SegmentSize || cap(s.pieceBuffers) == 0 {
+		return
+	}
+	// The pipeline finished: no SavePiece call retains these bytes.
+	for k := range 2 {
+		clear(b.plain[k])
+		clear(b.stored[k][:cap(b.stored[k])])
+		clear(b.carry[k][:cap(b.carry[k])])
+	}
+	select {
+	case s.pieceBuffers <- b:
+	default:
+	}
 }
 
 func (s *server) streamPieces(ctx context.Context, u upload, p *uploadPart, start, end int64, body io.Reader, readDeadline func()) error {
+	return s.streamPiecesWithPublish(ctx, u, p, start, end, body, readDeadline, true)
+}
+
+func (s *server) streamPiecesWithPublish(ctx context.Context, u upload, p *uploadPart, start, end int64, body io.Reader, readDeadline func(), publish bool) error {
 	var encrypter *tgcrypto.BlockEncrypter
 	streamOffset := start
 	if u.Encrypted {
@@ -425,86 +616,114 @@ func (s *server) streamPieces(ctx context.Context, u upload, p *uploadPart, star
 			streamOffset += tgcrypto.HeaderSize
 		}
 	}
-	plain := make([]byte, min(end-start, contenthash.SegmentSize))
-	carry := make([]byte, 0, tg.PieceSize)
+	// pending holds stored bytes not yet sent because they do not fill a piece.
+	var pending []byte
 	if u.Encrypted && start > 0 && start == p.ChunkConfirmed {
 		// If no piece crossed the previous request boundary yet, join its
 		// persisted ciphertext suffix to the first segment in this request.
-		pending := streamOffset - int64(p.ConfirmedPieces)*tg.PieceSize
-		if pending > 0 {
+		missing := streamOffset - int64(p.ConfirmedPieces)*tg.PieceSize
+		if missing > 0 {
 			if err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT chunk_tail FROM upload_parts
-				WHERE upload_id = ? AND part_no = ?`), u.ID, p.No).Scan(&carry); err != nil {
+				WHERE upload_id = ? AND part_no = ?`), u.ID, p.No).Scan(&pending); err != nil {
 				return err
 			}
-			if pending >= tg.PieceSize || int64(len(carry)) != pending {
+			if missing >= tg.PieceSize || int64(len(pending)) != missing {
 				return errors.New("invalid encrypted chunk checkpoint")
 			}
 		}
 	}
-	var ciphertext []byte
-	if encrypter != nil {
-		ciphertext = make([]byte, 0, len(plain)+len(plain)/tgcrypto.BlockSize*tgcrypto.TagSize+tgcrypto.HeaderSize+tgcrypto.TagSize)
-	}
-	for at := start; at < end; {
-		segment := plain[:min(int64(len(plain)), end-at)]
-		readDeadline()
-		if _, err := io.ReadFull(body, segment); err != nil {
-			if u.importItem != 0 {
+	buffers := s.takePieceBuffers(min(end-start, contenthash.SegmentSize), u.Encrypted)
+	defer s.releasePieceBuffers(buffers)
+	// owners[k] counts the queued pieces referencing buffer set k.
+	var owners [2]sync.WaitGroup
+	pipe := s.startPiecePipeline(ctx, u, p, publish)
+	next := p.ConfirmedPieces // the next piece to queue
+	last := 0
+	produce := func() error {
+		for at, k := start, 0; at < end; k ^= 1 {
+			if err := pipe.err(); err != nil {
 				return err
 			}
-			return errChunkBody
-		}
-		stored := segment
-		if encrypter != nil {
-			prefix := ciphertext[:0]
-			if p.No == 1 && at == 0 {
-				prefix = append(prefix, u.Header...)
-			}
-			var err error
-			stored, err = encrypter.EncryptBlocks(prefix, segment, (p.Offset+at)/tgcrypto.BlockSize, u.Size)
-			if err != nil {
-				return err
-			}
-		}
-		if err := s.stageSegment(ctx, u, p, at, segment, stored); err != nil {
-			return err
-		}
-		skip := clamp(int64(p.ConfirmedPieces)*tg.PieceSize-streamOffset-int64(len(carry)), 0, int64(len(stored)))
-		streamOffset += int64(len(stored))
-		stored = stored[skip:]
-		if len(carry) > 0 {
-			take := min(tg.PieceSize-len(carry), len(stored))
-			carry = append(carry, stored[:take]...)
-			stored = stored[take:]
-			if len(carry) == tg.PieceSize {
-				if err := s.sendPiece(ctx, u, p, carry); err != nil {
+			// Set k last held segment N-2. Wait for its pieces before reuse.
+			owners[k].Wait()
+			last = k
+			plain, stored, carry := buffers.set(k, u.Encrypted)
+			segment := plain[:min(int64(len(plain)), end-at)]
+			readDeadline()
+			if _, err := io.ReadFull(body, segment); err != nil {
+				if u.importItem != 0 {
 					return err
 				}
-				carry = carry[:0]
+				return bodyReadError(err)
 			}
-		}
-		for len(stored) >= tg.PieceSize {
-			count := min(len(stored)/tg.PieceSize, 4)
-			var pieces [4][]byte
-			for i := range count {
-				pieces[i] = stored[i*tg.PieceSize : (i+1)*tg.PieceSize]
+			if encrypter != nil {
+				if p.No == 1 && at == 0 {
+					stored = append(stored, u.Header...)
+				}
+				var err error
+				stored, err = encrypter.EncryptBlocks(stored, segment, (p.Offset+at)/tgcrypto.BlockSize, u.Size)
+				if err != nil {
+					return err
+				}
+			} else {
+				stored = segment
 			}
-			if err := s.sendPieces(ctx, u, p, pieces[:count]); err != nil {
+			if err := s.stageSegment(ctx, u, p, at, segment, stored); err != nil {
 				return err
 			}
-			stored = stored[count*tg.PieceSize:]
+			skip := clamp(int64(next)*tg.PieceSize-streamOffset-int64(len(pending)), 0, int64(len(stored)))
+			streamOffset += int64(len(stored))
+			stored = stored[skip:]
+			if len(pending) > 0 {
+				take := min(tg.PieceSize-len(pending), len(stored))
+				carry = append(append(carry, pending...), stored[:take]...)
+				stored, pending = stored[take:], carry
+				if len(carry) == tg.PieceSize {
+					if err := pipe.send(next, carry, &owners[k]); err != nil {
+						return err
+					}
+					next, pending = next+1, nil
+				}
+			}
+			for len(stored) >= tg.PieceSize {
+				if err := pipe.send(next, stored[:tg.PieceSize], &owners[k]); err != nil {
+					return err
+				}
+				next, stored = next+1, stored[tg.PieceSize:]
+			}
+			if len(stored) > 0 {
+				pending = stored
+			}
+			at += int64(len(segment))
 		}
-		carry = append(carry, stored...)
-		at += int64(len(segment))
+		if end == p.Size && len(pending) > 0 {
+			if err := pipe.send(next, pending, &owners[last]); err != nil {
+				return err
+			}
+			next, pending = next+1, nil
+		}
+		return nil
 	}
-	if end == p.Size && len(carry) > 0 {
-		return s.sendPiece(ctx, u, p, carry)
+	err := produce()
+	finished := pipe.finish()
+	if err != nil {
+		// A Telegram failure is the root cause of a producer stop.
+		if finished != nil && pipe.err() != nil {
+			return finished
+		}
+		return err
+	}
+	if finished != nil {
+		return finished
 	}
 	if encrypter != nil && end < p.Size {
+		if int64(p.ConfirmedPieces)*tg.PieceSize+int64(len(pending)) != streamOffset {
+			return errors.New("invalid encrypted chunk checkpoint")
+		}
 		// Acknowledge the request only after its remaining ciphertext is
 		// durable. Piece progress and segment digests were persisted first.
 		_, err := s.db.ExecContext(ctx, s.db.Rebind(`UPDATE upload_parts SET chunk_confirmed = ?, chunk_tail = ?
-			WHERE upload_id = ? AND part_no = ?`), end, carry, u.ID, p.No)
+			WHERE upload_id = ? AND part_no = ?`), end, pending, u.ID, p.No)
 		if err == nil {
 			p.ChunkConfirmed = end
 		}
@@ -528,14 +747,24 @@ func (s *server) publishPart(ctx context.Context, u upload, p *uploadPart, parts
 		return err
 	}
 	ph := fmt.Sprintf("%x", blake3.Sum256(p.StoredDigests))
-	c, err := s.encodeUploadCaption(ctx, u, caption.Meta{Path: prefix + "/" + u.Name, User: username, ID: u.UID, Part: p.No, Parts: parts,
-		Offset: p.Offset, Size: u.Size, MTime: u.MTime.Unix(), PartHash: ph, Encrypted: u.Encrypted})
+	meta := caption.Meta{Path: prefix + "/" + u.Name, User: username, ID: u.UID, Part: p.No, Parts: parts,
+		Offset: p.Offset, Size: u.Size, MTime: u.MTime.Unix(), PartHash: ph, Encrypted: u.Encrypted}
+	if parts == 1 {
+		// A single part knows the file's content hash already: post the final
+		// caption, so finishing the upload needs no caption edit.
+		meta.ContentHash = fmt.Sprintf("%x", blake3.Sum256(p.PlainDigests))
+	}
+	meta, err = s.uploadCaptionMeta(ctx, u, meta)
+	if err != nil {
+		return err
+	}
+	c, digest, err := s.encodeCaptionDigest(ctx, meta)
 	if err != nil {
 		return err
 	}
 	ref := tg.Peer{ChannelID: telegram}
 	acct := tg.AccountID(*p.Account)
-	if err := s.markPartSending(ctx, u.ID, p); err != nil {
+	if err := s.markPartSendingCaption(ctx, u.ID, p, digest); err != nil {
 		return err
 	}
 	message, err := s.storage.SendDocument(ctx, acct, ref, p.FileID, p.Pieces, fmt.Sprintf("%s.p%02d", u.UID, p.No), c)
@@ -624,7 +853,7 @@ func (s *server) finishUpload(ctx context.Context, u upload) (*node, error) {
 		}
 		if state == "completed" {
 			var err error
-			result, err = scanNode(tx.QueryRowContext(ctx, s.db.Rebind("SELECT "+nodeFields+" FROM nodes n WHERE n.uid = ? AND n.user_id = ?"), u.UID, u.Owner))
+			result, err = scanNode(tx.QueryRowContext(ctx, s.db.Rebind("SELECT "+s.nodeFields()+" FROM nodes n WHERE n.uid = ? AND n.user_id = ?"), u.UID, u.Owner))
 			return err
 		}
 		if state != "uploading" {
@@ -634,7 +863,8 @@ func (s *server) finishUpload(ctx context.Context, u upload) (*node, error) {
 		if u.Parent != nil {
 			parent = *u.Parent
 		}
-		if _, _, err := s.ancestors(ctx, tx, u.Owner, parent); err != nil {
+		_, prefix, err := s.ancestors(ctx, tx, u.Owner, parent)
+		if err != nil {
 			return err
 		}
 		now := time.Now().UTC()
@@ -654,13 +884,48 @@ func (s *server) finishUpload(ctx context.Context, u upload) (*node, error) {
 			now, u.ID); err != nil {
 			return err
 		}
-		if _, err := s.jobs.EnqueueTx(ctx, tx, captionJob, nil, jobs.Dedupe(captionJob)); err != nil {
+		final, err := s.finalCaptionPosted(ctx, tx, u, parts, prefix, hash, id)
+		if err != nil {
+			return err
+		}
+		if final {
+			if _, err := tx.ExecContext(ctx, s.db.Rebind(`UPDATE file_parts SET caption_rev_applied =
+				(SELECT caption_rev FROM nodes WHERE id = ?) WHERE node_id = ?`), id, id); err != nil {
+				return err
+			}
+		} else if _, err := s.jobs.EnqueueTx(ctx, tx, captionJob, nil, jobs.Dedupe(captionJob)); err != nil {
 			return err
 		}
 		result, err = s.activeNode(ctx, tx, u.Owner, id)
 		return err
 	})
 	return &result, err
+}
+
+// finalCaptionPosted reports whether the caption posted with a single-part
+// upload already equals what caption sync would write for the new node id:
+// same mode, path, owner, flags and content hash. Anything else, including a
+// rename or a caption mode change since posting, leaves the edit to the job.
+func (s *server) finalCaptionPosted(ctx context.Context, tx *sql.Tx, u upload, parts []uploadPart, prefix, hash string, id int64) (bool, error) {
+	if len(parts) != 1 || parts[0].Hash == nil {
+		return false, nil
+	}
+	var posted []byte
+	if err := tx.QueryRowContext(ctx, s.db.Rebind("SELECT caption_digest FROM upload_parts WHERE upload_id = ? AND part_no = 1"),
+		u.ID).Scan(&posted); err != nil || len(posted) == 0 {
+		return false, err
+	}
+	defs, err := s.settingsFrom(ctx, tx)
+	if err != nil {
+		return false, err
+	}
+	meta := caption.Meta{Path: prefix + "/" + u.Name, ID: u.UID, Part: 1, Parts: 1, Offset: parts[0].Offset, Size: u.Size,
+		MTime: u.MTime.Unix(), PartHash: *parts[0].Hash, ContentHash: hash, Encrypted: u.Encrypted}
+	if err := tx.QueryRowContext(ctx, s.db.Rebind(`SELECT u.username, n.is_starred, n.is_archived, n.is_hidden
+		FROM nodes n JOIN users u ON u.id = n.user_id WHERE n.id = ?`), id).Scan(&meta.User, &meta.Starred, &meta.Archived, &meta.Hidden); err != nil {
+		return false, err
+	}
+	return bytes.Equal(posted, captionDigest(settingValue(defs, "caption-mode", "plain"), meta)), nil
 }
 
 func (s *server) putChunk(w http.ResponseWriter, r *http.Request, auth user, _ string) {
@@ -682,7 +947,7 @@ func (s *server) putChunk(w http.ResponseWriter, r *http.Request, auth user, _ s
 		return
 	}
 	defer partLock.Unlock()
-	if err := s.acquireUploadSlot(ctx); err != nil {
+	if err := s.acquireUploadSlot(ctx, owner); err != nil {
 		if errors.Is(err, errUploadBusy) {
 			w.Header().Set("Retry-After", "1")
 			problem(w, http.StatusTooManyRequests, "upload_busy", "Upload concurrency limit reached")
@@ -691,7 +956,7 @@ func (s *server) putChunk(w http.ResponseWriter, r *http.Request, auth user, _ s
 		}
 		return
 	}
-	defer s.releaseUploadSlot()
+	defer s.releaseUploadSlot(owner)
 	lock := &s.uploadLocks[uint64(id)%uint64(len(s.uploadLocks))]
 	lock.RLock()
 	defer lock.RUnlock()
@@ -783,25 +1048,95 @@ func (s *server) putChunk(w http.ResponseWriter, r *http.Request, auth user, _ s
 
 var errUploadBusy = errors.New("upload concurrency limit reached")
 
-func (s *server) acquireUploadSlot(ctx context.Context) error {
+const (
+	// uploadAutoMinConcurrency is the floor of the automatic upload limit.
+	uploadAutoMinConcurrency = 4
+	// uploadFairWindow is how long a refused user still counts as contending
+	// for upload slots. It covers the 1 s Retry-After plus client jitter.
+	uploadFairWindow = 10 * time.Second
+)
+
+// uploadConcurrency is the server-wide upload slot limit. An explicit setting
+// (config or admin) wins. Otherwise it follows the total part admission of
+// every enabled upload-capable account, at least uploadAutoMinConcurrency.
+// Both are capped by the slots the upload memory budget allows.
+func (s *server) uploadConcurrency(ctx context.Context, defs []setting) (int64, error) {
+	budget := int64(cap(s.uploadWork))
+	for _, d := range defs {
+		if d.Key == "upload-concurrency" && d.explicit {
+			return min(budget, d.Value.(int64)), nil
+		}
+	}
+	var parts int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(max_concurrent_parts), 0) FROM accounts
+		WHERE enabled = TRUE AND (kind = 'bot' OR is_premium = TRUE)`).Scan(&parts); err != nil {
+		return 0, err
+	}
+	return min(budget, max(uploadAutoMinConcurrency, parts)), nil
+}
+
+// acquireUploadSlot takes one of the server-wide upload slots for owner.
+// A lone user may use every slot. While several users hold slots or were
+// recently refused one, each is limited to an equal share, so a heavy sync
+// client cannot keep another user at 429 indefinitely: its released slots go
+// to the waiting user's next retry.
+func (s *server) acquireUploadSlot(ctx context.Context, owner int64) error {
 	defs, err := s.settings(ctx)
 	if err != nil {
 		return err
 	}
-	limit := min(int64(cap(s.uploadWork)), settingValue(defs, "upload-concurrency", int64(3)))
+	limit, err := s.uploadConcurrency(ctx, defs)
+	if err != nil {
+		return err
+	}
 	s.uploadSlots.Lock()
 	defer s.uploadSlots.Unlock()
-	if int64(len(s.uploadWork)) >= limit {
+	if s.uploadUsers == nil {
+		s.uploadUsers, s.uploadWaiting = make(map[int64]int), make(map[int64]time.Time)
+	}
+	now := time.Now()
+	contenders := int64(len(s.uploadUsers))
+	for id, at := range s.uploadWaiting {
+		if now.Sub(at) > uploadFairWindow {
+			delete(s.uploadWaiting, id)
+		} else if s.uploadUsers[id] == 0 && id != owner {
+			contenders++
+		}
+	}
+	if s.uploadUsers[owner] == 0 {
+		contenders++
+	}
+	share := (limit + contenders - 1) / contenders
+	if int64(len(s.uploadWork)) >= limit || int64(s.uploadUsers[owner]) >= share {
+		s.uploadWaiting[owner] = now
 		return errUploadBusy
 	}
+	delete(s.uploadWaiting, owner)
+	s.uploadUsers[owner]++
 	s.uploadWork <- struct{}{}
 	return nil
 }
 
-func (s *server) releaseUploadSlot() { <-s.uploadWork }
+func (s *server) releaseUploadSlot(owner int64) {
+	s.uploadSlots.Lock()
+	defer s.uploadSlots.Unlock()
+	if s.uploadUsers[owner] <= 1 {
+		delete(s.uploadUsers, owner)
+	} else {
+		s.uploadUsers[owner]--
+	}
+	<-s.uploadWork
+}
 
 func (s *server) storeChunk(ctx context.Context, u upload, part *uploadPart, count int, username string,
 	start, end int64, body io.Reader, readDeadline func()) error {
+	return s.streamChunk(ctx, u, part, count, username, start, end, body, readDeadline, true)
+}
+
+// streamChunk stores [start, end) of part. Unless publish is set, a completed
+// part waits for publishStreamedPart.
+func (s *server) streamChunk(ctx context.Context, u upload, part *uploadPart, count int, username string,
+	start, end int64, body io.Reader, readDeadline func(), publish bool) error {
 	telegram, err := s.selectUploadRoute(ctx, u, part)
 	if err != nil {
 		return err
@@ -817,14 +1152,24 @@ func (s *server) storeChunk(ctx context.Context, u upload, part *uploadPart, cou
 		return err
 	}
 	defer done()
-	err = s.streamPieces(ctx, u, part, start, end, body, readDeadline)
+	err = s.streamPiecesWithPublish(ctx, u, part, start, end, body, readDeadline, publish)
 	if err != nil {
 		return err
 	}
-	if end == part.Size {
+	if end == part.Size && publish {
 		return s.publishPart(ctx, u, part, count, telegram, username)
 	}
 	return nil
+}
+
+// publishStreamedPart posts a part whose pieces streamChunk saved without
+// publishing. Posting is one call, so it needs no part admission slot.
+func (s *server) publishStreamedPart(ctx context.Context, u upload, part *uploadPart, count int, username string) error {
+	telegram, err := s.selectUploadRoute(ctx, u, part)
+	if err != nil || part.Message != nil {
+		return err
+	}
+	return s.publishPart(ctx, u, part, count, telegram, username)
 }
 
 func chunkError(w http.ResponseWriter, r *http.Request, err error) {
@@ -844,6 +1189,11 @@ func chunkError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, tg.ErrOutcomeUnknown):
 		w.Header().Set("Retry-After", "2")
 		problem(w, http.StatusServiceUnavailable, "upload_outcome_pending", "Waiting to reconcile a Telegram post")
+	case clientReadTimeout(err):
+		problem(w, http.StatusRequestTimeout, "request_timeout", "The chunk body stopped arriving")
+	case telegramTransient(err):
+		w.Header().Set("Retry-After", "2")
+		problem(w, http.StatusServiceUnavailable, "telegram_unavailable", "Telegram is temporarily unreachable")
 	case errors.Is(err, errUploadReplan):
 		problem(w, http.StatusConflict, "upload_replan_required", "Cancel this upload and create a new upload with smaller parts")
 	case errors.Is(err, errChangedSegment):

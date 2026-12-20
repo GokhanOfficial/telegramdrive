@@ -142,7 +142,17 @@ func (d protocolDrive) s3Put(w http.ResponseWriter, r *http.Request, body *s3aut
 		if err != nil {
 			return err
 		}
+	} else if r.ContentLength > 0 {
+		etag, checksums, err := d.s3StreamPut(r, body, req, deadline)
+		if err != nil {
+			return err
+		}
+		req.s3ETag = etag
+		for name, checksum := range checksums {
+			w.Header().Set(name, checksum)
+		}
 	} else {
+		// Unknown length: stage the body to learn its size.
 		part, err := d.s.s3Stage(r, d.owner, body, maxUploadSize, "", deadline)
 		if err != nil {
 			return err
@@ -226,7 +236,11 @@ func (d protocolDrive) s3Content(w http.ResponseWriter, r *http.Request, path s3
 		if err != nil {
 			return err
 		}
-		if r.Header.Get("Range") == "" {
+		defer func() {
+			cancel()
+			_ = download.Close()
+		}()
+		if prefetchDownloadRange(r.Header.Get("Range"), n.Size) {
 			if err := d.s.enablePrefetch(ctx, download); err != nil {
 				return err
 			}

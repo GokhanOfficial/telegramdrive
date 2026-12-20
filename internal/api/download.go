@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/GokhanOfficial/telegramdrive/internal/chunkcache"
@@ -30,6 +31,10 @@ type downloadPart struct {
 }
 
 type downloadReader struct {
+	// ServeContent may still be reading a multipart response on another
+	// goroutine when the client disconnects and the handler calls Close.
+	mu          sync.Mutex
+	closed      bool
 	ctx         context.Context
 	storage     tg.Storage
 	diskCache   *chunkcache.Cache
@@ -44,10 +49,20 @@ type downloadReader struct {
 	cacheOffset int64
 	cache       []byte
 	prefetch    int
-	ahead       map[windowKey]chan readResult
+	ahead       map[windowKey]*pendingWindow
+	workers     sync.WaitGroup
+	scratch     tgcrypto.BlockBuffer
+	blockStart  int64
+	plain       []byte
+	split       []byte
 }
 
 func (f *downloadReader) Seek(offset int64, whence int) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return f.offset, io.ErrClosedPipe
+	}
 	switch whence {
 	case io.SeekStart:
 	case io.SeekCurrent:
@@ -60,52 +75,111 @@ func (f *downloadReader) Seek(offset int64, whence int) (int64, error) {
 	if offset < 0 || offset > f.size {
 		return f.offset, errors.New("seek outside file")
 	}
+	if offset != f.offset {
+		f.cancelAhead()
+	}
 	f.offset = offset
 	return offset, nil
 }
 
 func (f *downloadReader) Read(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return 0, io.ErrClosedPipe
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
 	if f.offset >= f.size {
 		return 0, io.EOF
 	}
+	start := f.offset
+	limit := min(int64(len(p)), f.size-start, int64(tg.MaxReadLimit))
+	var n int
+	for int64(n) < limit {
+		data, err := f.chunk(limit - int64(n))
+		if err != nil {
+			// A later block failed authentication. Never expose a partial range.
+			clear(p[:n])
+			f.offset = start
+			return 0, err
+		}
+		n += copy(p[n:], data)
+		f.offset += int64(len(data))
+	}
+	return n, nil
+}
+
+// WriteTo passes verified blocks or cached Telegram windows directly to the
+// destination. Always go through its Write method (including bandwidth meters).
+func (f *downloadReader) WriteTo(w io.Writer) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return 0, io.ErrClosedPipe
+	}
+	start := f.offset
+	for f.offset < f.size {
+		data, err := f.chunk(f.size - f.offset)
+		if err != nil {
+			return f.offset - start, err
+		}
+		n, err := w.Write(data)
+		if n < 0 || n > len(data) {
+			return f.offset - start, io.ErrShortWrite
+		}
+		f.offset += int64(n)
+		if err != nil {
+			return f.offset - start, err
+		}
+		if n != len(data) {
+			return f.offset - start, io.ErrShortWrite
+		}
+	}
+	return f.offset - start, nil
+}
+
+// chunk borrows bytes at the current position until the next read. The
+// plaintext cache is keyed by absolute position, including after a seek.
+func (f *downloadReader) chunk(limit int64) ([]byte, error) {
+	if off := f.offset - f.blockStart; off >= 0 && off < int64(len(f.plain)) {
+		return f.plain[off : off+min(limit, int64(len(f.plain))-off)], nil
+	}
 	index := sort.Search(len(f.parts), func(i int) bool {
 		return f.parts[i].offset+f.parts[i].size > f.offset
 	})
 	if index >= len(f.parts) || f.parts[index].offset > f.offset {
-		return 0, io.ErrUnexpectedEOF
+		return nil, io.ErrUnexpectedEOF
 	}
 	part := f.parts[index]
-	offset := f.offset - part.offset
-	length := min(int64(len(p)), part.size-offset, int64(tg.MaxReadLimit))
-	storedOffset, storedLength := offset, length
-	if f.decrypt != nil {
-		partStart := part.offset / tgcrypto.BlockSize * (tgcrypto.BlockSize + tgcrypto.TagSize)
-		if index != 0 {
-			partStart += tgcrypto.HeaderSize
-		}
-		storedOffset, storedLength = f.decrypt.StoredRange(f.offset, length)
-		storedOffset -= partStart
-		storedLength = min(storedLength, part.stored-storedOffset)
+	off := f.offset - part.offset
+	limit = min(limit, part.size-off)
+	if f.decrypt == nil {
+		return f.readStored(index, off, min(limit, tg.MaxReadLimit-off%tg.MaxReadLimit))
 	}
-	if storedOffset < 0 || storedLength <= 0 || storedLength > part.stored-storedOffset {
-		return 0, io.ErrUnexpectedEOF
+	const block = tgcrypto.BlockSize
+	start := f.offset / block * block
+	length := min(int64(block), f.size-start)
+	if start < part.offset || start+length > part.offset+part.size {
+		return nil, io.ErrUnexpectedEOF
 	}
-	raw, err := f.readStored(index, storedOffset, storedLength)
+	stored := (start - part.offset) / block * (block + tgcrypto.TagSize)
+	if index == 0 {
+		stored += tgcrypto.HeaderSize
+	}
+	raw, err := f.readStored(index, stored, length+tgcrypto.TagSize)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	if f.decrypt != nil {
-		raw, err = f.decrypt.OpenBlocks(raw, f.offset/tgcrypto.BlockSize, f.offset, length, f.size)
-		if err != nil {
-			return 0, err
-		}
+	// Invalidate before opening: an authentication error clears the scratch.
+	f.plain, err = f.decrypt.OpenBlocksInto(&f.scratch, raw, start/block, start, length, f.size)
+	if err != nil {
+		return nil, err
 	}
-	n := copy(p, raw)
-	f.offset += int64(n)
-	return n, nil
+	f.blockStart = start
+	offset := f.offset - start
+	return f.plain[offset : offset+min(limit, length-offset)], nil
 }
 
 func (f *downloadReader) readStored(index int, offset, length int64) ([]byte, error) {
@@ -113,7 +187,10 @@ func (f *downloadReader) readStored(index int, offset, length int64) ([]byte, er
 	if len(part.readers) == 0 {
 		return nil, tg.ErrForbidden
 	}
-	out := make([]byte, 0, length)
+	if offset < 0 || length <= 0 || length > part.stored-offset {
+		return nil, io.ErrUnexpectedEOF
+	}
+	var out []byte
 	for int64(len(out)) < length {
 		window := offset / tg.MaxReadLimit * tg.MaxReadLimit
 		if f.cachePart != index || f.cacheOffset != window || f.cache == nil {
@@ -129,10 +206,44 @@ func (f *downloadReader) readStored(index int, offset, length int64) ([]byte, er
 			return nil, io.ErrUnexpectedEOF
 		}
 		count := min(length-int64(len(out)), int64(len(f.cache))-start)
+		if count == length {
+			return f.cache[start : start+count], nil
+		}
+		// Only a sealed block straddling a Telegram window needs assembly.
+		if out == nil {
+			if int64(cap(f.split)) < length {
+				f.split = make([]byte, 0, tgcrypto.BlockSize+tgcrypto.TagSize)
+			}
+			out = f.split[:0]
+		}
 		out = append(out, f.cache[start:start+count]...)
 		offset += count
 	}
 	return out, nil
+}
+
+type pendingWindow struct {
+	cancel context.CancelFunc
+	result chan readResult
+}
+
+func (f *downloadReader) cancelAhead() {
+	for key, p := range f.ahead {
+		p.cancel()
+		delete(f.ahead, key)
+	}
+}
+
+func (f *downloadReader) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+	f.cancelAhead()
+	f.workers.Wait()
+	clear(f.plain)
+	f.plain = nil
+	f.scratch.Clear()
+	return nil
 }
 
 type windowKey struct {
@@ -144,9 +255,9 @@ type readResult struct {
 	err   error
 }
 
-func (f *downloadReader) fetchWindow(index int, offset int64) ([]byte, error) {
+func (f *downloadReader) fetchWindow(ctx context.Context, index int, offset int64) ([]byte, error) {
 	p := f.parts[index]
-	if err := f.ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if len(p.readers) == 0 {
@@ -159,20 +270,20 @@ func (f *downloadReader) fetchWindow(index int, offset int64) ([]byte, error) {
 		// and representation. Names, paths and caption revisions can change.
 		key = sha256.Sum256(fmt.Appendf(nil, "download-v1/%d/%q/%x/%d/%d/%q/%d/%d/%d/%d",
 			f.owner, f.uid, f.headerHash, p.ref.Channel, p.ref.MessageID, p.hash, p.offset, p.size, p.stored, offset))
-		if data := f.diskCache.Get(f.ctx, key, int(size)); data != nil {
+		if data := f.diskCache.Get(ctx, key, int(size)); data != nil {
 			return data, nil
 		}
 	}
 	var data []byte
 	var err error
 	for _, id := range p.readers {
-		data, err = f.storage.ReadRange(f.ctx, id, p.ref, offset, tg.MaxReadLimit)
-		if err == nil || f.ctx.Err() != nil {
+		data, err = f.storage.ReadRange(ctx, id, p.ref, offset, tg.MaxReadLimit)
+		if err == nil || ctx.Err() != nil {
 			break
 		}
 	}
 	if err == nil && int64(len(data)) == size {
-		f.diskCache.Put(f.ctx, key, data)
+		f.diskCache.Put(ctx, key, data)
 	}
 	return data, err
 }
@@ -181,14 +292,15 @@ func (f *downloadReader) window(index int, offset int64) ([]byte, error) {
 	key := windowKey{index, offset}
 	if pending := f.ahead[key]; pending != nil {
 		delete(f.ahead, key)
+		defer pending.cancel()
 		select {
 		case <-f.ctx.Done():
 			return nil, f.ctx.Err()
-		case result := <-pending:
+		case result := <-pending.result:
 			return result.bytes, result.err
 		}
 	}
-	return f.fetchWindow(index, offset)
+	return f.fetchWindow(f.ctx, index, offset)
 }
 
 func (f *downloadReader) prefetchWindows(index int, offset int64) {
@@ -196,7 +308,8 @@ func (f *downloadReader) prefetchWindows(index int, offset int64) {
 		return
 	}
 	for key := range f.ahead {
-		if key.part != index || key.offset <= offset {
+		if key.part != index || key.offset <= offset || key.offset > offset+int64(f.prefetch)*tg.MaxReadLimit {
+			f.ahead[key].cancel()
 			delete(f.ahead, key)
 		}
 	}
@@ -209,23 +322,27 @@ func (f *downloadReader) prefetchWindows(index int, offset int64) {
 		if f.ahead[key] != nil {
 			continue
 		}
-		result := make(chan readResult, 1)
-		f.ahead[key] = result
-		go func() {
-			data, err := f.fetchWindow(index, next)
-			result <- readResult{data, err}
-		}()
+		ctx, cancel := context.WithCancel(f.ctx)
+		pending := &pendingWindow{cancel: cancel, result: make(chan readResult, 1)}
+		f.ahead[key] = pending
+		f.workers.Go(func() {
+			data, err := f.fetchWindow(ctx, index, next)
+			pending.result <- readResult{data, err}
+		})
 	}
 }
 
 func (s *server) enablePrefetch(ctx context.Context, r *downloadReader) error {
+	if r.size <= tg.MaxReadLimit && (r.decrypt == nil || tgcrypto.StoredSize(r.size) <= tg.MaxReadLimit) {
+		return nil
+	}
 	settings, err := s.settings(ctx)
 	if err != nil {
 		return err
 	}
 	r.prefetch = int(settingValue(settings, "download-prefetch", int64(2)))
 	if r.prefetch > 0 {
-		r.ahead = make(map[windowKey]chan readResult, r.prefetch)
+		r.ahead = make(map[windowKey]*pendingWindow, r.prefetch)
 	}
 	return nil
 }
@@ -513,6 +630,7 @@ func (s *server) content(w http.ResponseWriter, r *http.Request, u user, _ strin
 		failed(w, r, err)
 		return
 	}
+	defer func() { cancel(); reader.Close() }()
 	if r.Method == http.MethodGet && prefetchDownloadRange(r.Header.Get("Range"), n.Size) {
 		if err := s.enablePrefetch(ctx, reader); err != nil {
 			failed(w, r, err)

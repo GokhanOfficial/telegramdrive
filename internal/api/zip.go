@@ -71,22 +71,31 @@ func (s *server) zipNodes(w http.ResponseWriter, r *http.Request, auth user, _ s
 			}
 			continue
 		}
-		n, stream, err := s.openDownload(ctx, owner, entry.ID)
-		if err != nil {
-			panic(http.ErrAbortHandler)
-		}
-		header := &zip.FileHeader{Name: entry.Name, Method: zip.Store, Modified: n.Modified}
-		part, err := output.CreateHeader(header)
-		if err != nil {
-			panic(http.ErrAbortHandler)
-		}
-		if _, err := io.Copy(part, stream); err != nil {
+		if err := s.zipFile(ctx, owner, entry, output); err != nil {
 			panic(http.ErrAbortHandler)
 		}
 	}
 	if err := output.Close(); err != nil {
 		panic(http.ErrAbortHandler)
 	}
+}
+
+func (s *server) zipFile(ctx context.Context, owner int64, entry zipItem, output *zip.Writer) error {
+	n, stream, err := s.openDownload(ctx, owner, entry.ID)
+	if err != nil {
+		return err
+	}
+	defer stream.Close()
+	if err = s.enablePrefetch(ctx, stream); err != nil {
+		return err
+	}
+	header := &zip.FileHeader{Name: entry.Name, Method: zip.Store, Modified: n.Modified}
+	part, err := output.CreateHeader(header)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(part, stream)
+	return err
 }
 
 func (s *server) zipTree(ctx context.Context, owner, id int64, root string) ([]zipItem, error) {

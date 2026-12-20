@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/GokhanOfficial/telegramdrive/internal/caption"
+	"github.com/GokhanOfficial/telegramdrive/internal/db"
 	"github.com/GokhanOfficial/telegramdrive/internal/textfold"
 )
 
@@ -44,11 +45,23 @@ type queryer interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-const nodeFields = `n.id, n.uid, n.parent_id, n.name, n.kind, n.size, COALESCE(n.mime, ''),
+// SQLite only matches partial indexes when the predicate uses the same
+// literal as the index definition (0 and FALSE are distinct to the planner).
+func (s *server) visiblePredicate() string {
+	if s.db.Dialect == db.SQLite {
+		return "is_hidden = 0"
+	}
+	return "is_hidden = FALSE"
+}
+
+func (s *server) nodeFields() string {
+	return `n.id, n.uid, n.parent_id, n.name, n.kind, n.size, COALESCE(n.mime, ''),
 	n.encrypted, n.is_starred, n.is_archived, n.is_hidden, n.created_at, n.modified_at, n.content_hash, COALESCE(n.s3_etag, ''),
 	(SELECT COUNT(*) FROM file_parts p WHERE p.node_id = n.id),
 	EXISTS (SELECT 1 FROM file_parts p WHERE p.node_id = n.id AND p.caption_rev_applied < n.caption_rev),
-	EXISTS (SELECT 1 FROM nodes c WHERE c.parent_id = n.id AND c.kind = 'dir' AND c.trashed_at IS NULL AND c.is_hidden = FALSE)`
+	CASE WHEN n.kind = 'dir' THEN EXISTS (SELECT 1 FROM nodes c
+		WHERE c.parent_id = n.id AND c.kind = 'dir' AND c.trashed_at IS NULL AND c.` + s.visiblePredicate() + `) ELSE FALSE END`
+}
 
 func scanNode(row interface{ Scan(...any) error }) (node, error) {
 	var n node
@@ -71,7 +84,7 @@ func scanNode(row interface{ Scan(...any) error }) (node, error) {
 }
 
 func (s *server) activeNode(ctx context.Context, q queryer, owner, id int64) (node, error) {
-	return scanNode(q.QueryRowContext(ctx, s.db.Rebind(`SELECT `+nodeFields+`
+	return scanNode(q.QueryRowContext(ctx, s.db.Rebind(`SELECT `+s.nodeFields()+`
 		FROM nodes n WHERE n.user_id = ? AND n.id = ? AND n.trashed_at IS NULL`), owner, id))
 }
 
@@ -116,7 +129,7 @@ func (s *server) getNode(w http.ResponseWriter, r *http.Request, u user, _ strin
 	ctx := r.Context()
 	if id == 0 {
 		err = s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT created_at,
-			EXISTS (SELECT 1 FROM nodes WHERE user_id = users.id AND parent_id IS NULL AND kind = 'dir' AND trashed_at IS NULL AND is_hidden = FALSE)
+			EXISTS (SELECT 1 FROM nodes WHERE user_id = users.id AND parent_id IS NULL AND kind = 'dir' AND trashed_at IS NULL AND `+s.visiblePredicate()+`)
 			FROM users WHERE id = ?`), owner).Scan(&n.Created, &n.HasSubdirs)
 		n.Modified = n.Created
 	} else {
@@ -207,7 +220,7 @@ func (s *server) makeDirectory(ctx context.Context, tx *sql.Tx, owner, parent in
 		if !existOK {
 			return node{}, false, errNameConflict
 		}
-		query := `SELECT ` + nodeFields + ` FROM nodes n WHERE n.user_id = ? AND n.name = ? AND n.trashed_at IS NULL AND `
+		query := `SELECT ` + s.nodeFields() + ` FROM nodes n WHERE n.user_id = ? AND n.name = ? AND n.trashed_at IS NULL AND `
 		args := []any{owner, name}
 		if parentID == nil {
 			query += "n.parent_id IS NULL"
@@ -282,7 +295,7 @@ func (s *server) children(w http.ResponseWriter, r *http.Request, u user, _ stri
 		failed(w, r, err)
 		return
 	}
-	query := "SELECT " + nodeFields + where + " ORDER BY " + orderColumn + direction + ", n.id" + direction + " LIMIT ? OFFSET ?"
+	query := "SELECT " + s.nodeFields() + where + " ORDER BY " + orderColumn + direction + ", n.id" + direction + " LIMIT ? OFFSET ?"
 	rows, err := s.db.QueryContext(ctx, s.db.Rebind(query), append(args, limit+1, offset)...)
 	if err != nil {
 		failed(w, r, err)

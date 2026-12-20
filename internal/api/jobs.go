@@ -25,6 +25,28 @@ const (
 	accountHealthJob = "account_health"
 )
 
+// maintenanceEvery is how often each maintenance job is scheduled. Requests
+// enqueue the work they need promptly (a cancelled upload, a new channel's
+// vault, a rename's captions); these runs catch expiry, retention and
+// retries. caption_sync is only scheduled while a caption is out of date.
+var maintenanceEvery = map[string]time.Duration{
+	captionJob:         5 * time.Minute,
+	expiredUploadJob:   5 * time.Minute,
+	vaultPublishJob:    5 * time.Minute,
+	channelRolloverJob: 5 * time.Minute,
+	trashPurgeJob:      15 * time.Minute,
+	accountHealthJob:   time.Minute, // deduplicated against a run an hour ahead
+}
+
+// captionsDirty reports whether caption sync has a part to edit.
+func (s *server) captionsDirty(ctx context.Context) (bool, error) {
+	var dirty bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM file_parts p JOIN nodes n ON p.node_id = n.id
+		JOIN channels c ON c.id = p.channel_id AND c.owner_user_id = n.user_id
+		WHERE p.caption_rev_applied < n.caption_rev AND n.trashed_at IS NULL)`).Scan(&dirty)
+	return dirty, err
+}
+
 func (s *server) startJobs(logger *slog.Logger) func() {
 	if logger == nil {
 		logger = slog.Default()
@@ -48,6 +70,7 @@ func (s *server) startJobs(logger *slog.Logger) func() {
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 		var nextBackupCheck, nextPrune time.Time
+		next := make(map[string]time.Time)
 		for {
 			now := time.Now()
 			if !now.Before(nextPrune) {
@@ -56,7 +79,22 @@ func (s *server) startJobs(logger *slog.Logger) func() {
 				}
 				nextPrune = now.Add(time.Hour)
 			}
-			kinds := []string{captionJob, expiredUploadJob, accountHealthJob, trashPurgeJob, vaultPublishJob, channelRolloverJob}
+			var kinds []string
+			for _, kind := range []string{captionJob, expiredUploadJob, accountHealthJob, trashPurgeJob, vaultPublishJob, channelRolloverJob} {
+				if now.Before(next[kind]) {
+					continue
+				}
+				next[kind] = now.Add(maintenanceEvery[kind])
+				if kind == captionJob {
+					if dirty, err := s.captionsDirty(ctx); err != nil || !dirty {
+						if err != nil && ctx.Err() == nil {
+							logger.Error("check caption sync", "error", err)
+						}
+						continue
+					}
+				}
+				kinds = append(kinds, kind)
+			}
 			if time.Now().After(nextBackupCheck) && s.config.DataDir != "" && (s.db.Dialect == db.SQLite || s.config.Database.DSN != "") {
 				kinds = append(kinds, dbBackupJob)
 				nextBackupCheck = time.Now().Add(time.Hour)
@@ -91,15 +129,17 @@ type captionTarget struct {
 	meta          caption.Meta
 }
 
-func (s *server) nextCaption(ctx context.Context) (captionTarget, error) {
-	var target captionTarget
-	err := s.db.QueryRowContext(ctx, `SELECT n.id, p.channel_id, c.telegram_id, p.message_id, p.account_id,
+const nextCaptionQuery = `SELECT n.id, p.channel_id, c.telegram_id, p.message_id, p.account_id,
 		n.caption_rev, u.username, n.uid, p.part_no, (SELECT COUNT(*) FROM file_parts p2 WHERE p2.node_id = n.id),
 		p.plain_offset, n.size, n.modified_at, p.part_hash, COALESCE(n.content_hash, ''), n.encrypted,
 		n.is_starred, n.is_archived, n.is_hidden
 		FROM file_parts p JOIN nodes n ON p.node_id = n.id JOIN users u ON u.id = n.user_id
 		JOIN channels c ON c.id = p.channel_id AND c.owner_user_id = n.user_id
-		WHERE p.caption_rev_applied < n.caption_rev AND n.trashed_at IS NULL ORDER BY n.id, p.part_no LIMIT 1`).
+		WHERE p.caption_rev_applied < n.caption_rev AND n.trashed_at IS NULL ORDER BY p.node_id, p.part_no LIMIT 1`
+
+func (s *server) nextCaption(ctx context.Context) (captionTarget, error) {
+	var target captionTarget
+	err := s.db.QueryRowContext(ctx, nextCaptionQuery).
 		Scan(&target.node, &target.channel, &target.ref.Channel, &target.ref.MessageID, &target.account,
 			&target.revision, &target.meta.User, &target.meta.ID, &target.meta.Part, &target.meta.Parts,
 			&target.meta.Offset, &target.meta.Size, newTimeUnix(&target.meta.MTime), &target.meta.PartHash,

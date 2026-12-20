@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -275,11 +276,11 @@ func TestNegativeDownloadCacheLimitIsRejected(t *testing.T) {
 }
 
 func TestUploadBufferBudgetMustFitOneSlot(t *testing.T) {
-	t.Setenv("TELEGRAMDRIVE_MEMORY_UPLOAD_BUFFER_BYTES", "20971519")
+	t.Setenv("TELEGRAMDRIVE_MEMORY_UPLOAD_BUFFER_BYTES", strconv.Itoa(UploadSlotBytes-1))
 	if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "memory.upload-buffer-bytes") {
 		t.Fatalf("expected upload budget validation error, got %v", err)
 	}
-	t.Setenv("TELEGRAMDRIVE_MEMORY_UPLOAD_BUFFER_BYTES", "20971520")
+	t.Setenv("TELEGRAMDRIVE_MEMORY_UPLOAD_BUFFER_BYTES", strconv.Itoa(UploadSlotBytes))
 	if _, err := Load(""); err != nil {
 		t.Fatalf("one-slot budget rejected: %v", err)
 	}

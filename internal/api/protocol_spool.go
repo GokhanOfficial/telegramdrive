@@ -147,7 +147,7 @@ func (s *uploadSpool) stage(ctx context.Context, body io.Reader, limit int64, ho
 		}
 		if readErr != nil {
 			f.release()
-			return nil, readErr
+			return nil, bodyReadError(readErr)
 		}
 	}
 }

@@ -463,17 +463,98 @@ func (d protocolDrive) s3Complete(w http.ResponseWriter, r *http.Request, body *
 	req := u.req
 	req.size = total
 	req.s3ETag = hex.EncodeToString(md.Sum(nil)) + "-" + strconv.Itoa(len(parts))
-	if _, err := d.put(r.Context(), req, s3PartsReader(parts), func() {}); err != nil {
+	return s3KeepaliveRespond(w, r, func() error {
+		_, err := d.put(r.Context(), req, s3PartsReader(parts), func() {})
+		published = err == nil
+		return err
+	}, func() any {
+		return struct {
+			XMLName                     xml.Name `xml:"CompleteMultipartUploadResult"`
+			XMLNS                       string   `xml:"xmlns,attr"`
+			Location, Bucket, Key, ETag string
+		}{XMLNS: s3Namespace, Location: s3Root + "/" + s3Bucket + "/" + s3URLEncodedPath(path.key),
+			Bucket: s3Bucket, Key: path.key, ETag: s3QuoteETag(req.s3ETag)}
+	})
+}
+
+// s3KeepaliveRespond runs a long operation under a keepalive and writes
+// result() on success. Once the 200 status is sent, a failure is reported as
+// S3 error XML in the body, as S3 does for a CompleteMultipartUpload that
+// fails after it started. It returns run's error only while the response is
+// still uncommitted, for the caller's normal error path.
+func s3KeepaliveRespond(w http.ResponseWriter, r *http.Request, run func() error, result func() any) error {
+	keepalive := startS3Keepalive(w, s3KeepaliveInterval)
+	defer keepalive.stop()
+	err := run()
+	committed := keepalive.stop()
+	if err != nil && !committed {
 		return err
 	}
-	published = true
-	s3XML(w, http.StatusOK, struct {
-		XMLName                     xml.Name `xml:"CompleteMultipartUploadResult"`
-		XMLNS                       string   `xml:"xmlns,attr"`
-		Location, Bucket, Key, ETag string
-	}{XMLNS: s3Namespace, Location: s3Root + "/" + s3Bucket + "/" + s3URLEncodedPath(path.key),
-		Bucket: s3Bucket, Key: path.key, ETag: s3QuoteETag(req.s3ETag)})
+	var body any
+	if err != nil {
+		fault, _ := s3FaultFor(r, err)
+		body = s3ErrorBody(fault)
+	} else {
+		body = result()
+	}
+	if committed {
+		_ = xml.NewEncoder(w).Encode(body)
+	} else {
+		s3XML(w, http.StatusOK, body)
+	}
 	return nil
+}
+
+// s3KeepaliveInterval is how long CompleteMultipartUpload stays silent before
+// committing its response and between whitespace keepalives. Clients such as
+// rclone and the AWS SDKs abort requests idle for about five minutes, while
+// posting a multi-GB object can take longer.
+var s3KeepaliveInterval = 15 * time.Second
+
+// s3Keepalive sends, after an interval of silence, a 200 status with the XML
+// prolog and then a space every interval until stopped, as S3 does during a
+// long CompleteMultipartUpload. A request that finishes within the first
+// interval keeps its normal status code.
+type s3Keepalive struct {
+	done, exited chan struct{}
+	stopOnce     sync.Once
+	committed    bool // written by the goroutine; read after exited
+}
+
+func startS3Keepalive(w http.ResponseWriter, interval time.Duration) *s3Keepalive {
+	k := &s3Keepalive{done: make(chan struct{}), exited: make(chan struct{})}
+	go func() {
+		defer close(k.exited)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		flush := http.NewResponseController(w)
+		for {
+			select {
+			case <-k.done:
+				return
+			case <-ticker.C:
+			}
+			if !k.committed {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, xml.Header)
+				k.committed = true
+			} else {
+				_, _ = io.WriteString(w, " ")
+			}
+			_ = flush.Flush()
+		}
+	}()
+	return k
+}
+
+// stop ends the keepalive and reports whether the response was committed.
+func (k *s3Keepalive) stop() bool {
+	k.stopOnce.Do(func() {
+		close(k.done)
+	})
+	<-k.exited
+	return k.committed
 }
 
 func s3PartsReader(parts []s3StagedPart) io.Reader {

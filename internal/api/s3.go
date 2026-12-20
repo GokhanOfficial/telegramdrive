@@ -52,13 +52,39 @@ func s3XML(w http.ResponseWriter, status int, value any) {
 }
 
 func s3Error(w http.ResponseWriter, r *http.Request, err error) {
+	fault, retry := s3FaultFor(r, err)
+	if retry != "" {
+		w.Header().Set("Retry-After", retry)
+	}
+	w.Header().Set("X-Amz-Error-Code", fault.code)
+	if r.Method == http.MethodHead {
+		w.WriteHeader(fault.status)
+		return
+	}
+	s3XML(w, fault.status, s3ErrorBody(fault))
+}
+
+func s3ErrorBody(fault s3Fault) any {
+	return struct {
+		XMLName xml.Name `xml:"Error"`
+		Code    string
+		Message string
+	}{Code: fault.code, Message: fault.message}
+}
+
+// s3FaultFor maps err to an S3 error and a Retry-After value, and logs the
+// failures an operator should see.
+func s3FaultFor(r *http.Request, err error) (s3Fault, string) {
 	var fault s3Fault
 	var noAccount accounts.ErrNoAccount
 	var flood tg.FloodWait
+	retry := ""
 	switch {
 	case errors.As(err, &fault):
 	case errors.Is(err, sql.ErrNoRows):
 		fault = s3NoKey
+	case clientReadTimeout(err):
+		fault = s3Fault{http.StatusRequestTimeout, "RequestTimeout", "The request body stopped arriving within the timeout"}
 	case errors.Is(err, errStageSize), errors.Is(err, s3auth.ErrBodyTooLarge):
 		fault = s3TooLarge
 	case errors.Is(err, s3auth.ErrPayloadDigest):
@@ -79,20 +105,23 @@ func s3Error(w http.ResponseWriter, r *http.Request, err error) {
 		fault = s3Busy
 	case errors.Is(err, errKeyLocked), errors.Is(err, errSetupRequired), errors.Is(err, errCopyUnavailable):
 		fault = s3Fault{503, "ServiceUnavailable", "Object storage is unavailable"}
+	case telegramTransient(err):
+		fault, retry = s3Fault{503, "ServiceUnavailable", "Telegram is temporarily unavailable"}, "2"
+	case errors.Is(err, errChunkBody):
+		fault = s3Invalid
 	default:
-		slog.ErrorContext(r.Context(), "S3 operation failed", "method", r.Method)
 		fault = s3Fault{500, "InternalError", "Unable to complete S3 request"}
 	}
-	w.Header().Set("X-Amz-Error-Code", fault.code)
-	if r.Method == http.MethodHead {
-		w.WriteHeader(fault.status)
-		return
+	if fault != s3Busy && (fault.status == http.StatusRequestTimeout || fault.status >= http.StatusInternalServerError) {
+		// Method, status and error class only: never keys, names or credentials.
+		attrs := append([]any{"method", r.Method, "status", fault.status, "code", fault.code}, errorAttrs(err)...)
+		if fault.status == http.StatusInternalServerError {
+			slog.ErrorContext(r.Context(), "S3 operation failed", attrs...)
+		} else {
+			slog.WarnContext(r.Context(), "S3 operation failed", attrs...)
+		}
 	}
-	s3XML(w, fault.status, struct {
-		XMLName xml.Name `xml:"Error"`
-		Code    string
-		Message string
-	}{Code: fault.code, Message: fault.message})
+	return fault, retry
 }
 
 func (s *server) serveS3(w http.ResponseWriter, r *http.Request) {

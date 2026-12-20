@@ -207,7 +207,7 @@ func (s *server) serveSearchPage(w http.ResponseWriter, r *http.Request, owner i
 }
 
 func (s *server) locatedSearchItems(ctx context.Context, owner int64, base string, args []any, limit int) ([]browseItem, error) {
-	rows, err := s.db.QueryContext(ctx, s.db.Rebind("SELECT "+nodeFields+base), args...)
+	rows, err := s.db.QueryContext(ctx, s.db.Rebind("SELECT "+s.nodeFields()+base), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -226,8 +226,9 @@ func (s *server) locatedSearchItems(ctx context.Context, owner int64, base strin
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
+	paths := make(pagePaths)
 	for i := range items {
-		if err := s.locateBrowseItem(ctx, owner, &items[i]); err != nil {
+		if err := s.locateBrowseItem(ctx, owner, &items[i], paths); err != nil {
 			return nil, err
 		}
 	}

@@ -184,11 +184,16 @@ function Quota({ onNavigate }: { onNavigate?: () => void }) {
   );
 }
 
-function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
+function TransfersBadge() {
+  const active = useUploads().filter(isActive).length;
+  return active > 0 ? (
+    <span className="rounded-full bg-accent px-1.5 text-2xs font-semibold text-accent-ink tabular">{active}</span>
+  ) : null;
+}
+
+export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const { t } = useTranslation();
   const user = useUser();
-  const uploads = useUploads();
-  const active = uploads.filter(isActive).length;
   const filesMatch = useMatch("/files/:id");
   const filesRoot = useMatch("/files");
   const activeId = filesMatch?.params.id ?? (filesRoot ? "0" : null);
@@ -207,11 +212,7 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
           icon={<ArrowUpDown />}
           label={t("nav.transfers")}
           onNavigate={onNavigate}
-          badge={
-            active > 0 ? (
-              <span className="rounded-full bg-accent px-1.5 text-2xs font-semibold text-accent-ink tabular">{active}</span>
-            ) : null
-          }
+          badge={<TransfersBadge />}
         />
         <NavItem to="/archived" icon={<Archive />} label={t("nav.archived")} onNavigate={onNavigate} />
         <NavItem to="/hidden" icon={<EyeOff />} label={t("nav.hidden")} onNavigate={onNavigate} />

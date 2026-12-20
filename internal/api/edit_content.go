@@ -41,7 +41,7 @@ func (s *server) editContent(w http.ResponseWriter, r *http.Request, auth user, 
 			return
 		}
 	}
-	if err := s.acquireUploadSlot(ctx); err != nil {
+	if err := s.acquireUploadSlot(ctx, owner); err != nil {
 		if errors.Is(err, errUploadBusy) {
 			w.Header().Set("Retry-After", "1")
 			problem(w, http.StatusTooManyRequests, "upload_busy", "Upload concurrency limit reached")
@@ -50,7 +50,7 @@ func (s *server) editContent(w http.ResponseWriter, r *http.Request, auth user, 
 		}
 		return
 	}
-	defer s.releaseUploadSlot()
+	defer s.releaseUploadSlot(owner)
 	controller := http.NewResponseController(w)
 	_ = controller.SetReadDeadline(time.Now().Add(time.Minute))
 	body, err := io.ReadAll(io.LimitReader(r.Body, editorLimit+1))

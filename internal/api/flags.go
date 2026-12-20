@@ -137,7 +137,7 @@ func (s *server) applyFlags(ctx context.Context, tx *sql.Tx, owner int64, ids []
 
 	// Read after all writes so a selected parent's has_subdirs reflects
 	// visibility changes to any selected children. Missing IDs abort the tx.
-	rows, err := tx.QueryContext(ctx, s.db.Rebind("SELECT "+nodeFields+" FROM nodes n WHERE "+selection), args...)
+	rows, err := tx.QueryContext(ctx, s.db.Rebind("SELECT "+s.nodeFields()+" FROM nodes n WHERE "+selection), args...)
 	if err != nil {
 		return nil, err
 	}

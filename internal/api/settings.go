@@ -8,7 +8,10 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/zeebo/blake3"
+
 	"github.com/GokhanOfficial/telegramdrive/internal/caption"
+	tgcrypto "github.com/GokhanOfficial/telegramdrive/internal/crypto"
 	"github.com/GokhanOfficial/telegramdrive/internal/jobs"
 )
 
@@ -23,6 +26,8 @@ type setting struct {
 	Options []string `json:"options,omitempty"`
 	Min     int64    `json:"min,omitempty"`
 	Max     int64    `json:"max,omitempty"`
+	// explicit is set when the config or an admin chose the value.
+	explicit bool
 }
 
 func (s *server) settingDefinitions() []setting {
@@ -42,7 +47,7 @@ func (s *server) settingDefinitions() []setting {
 	for i := range defs {
 		d := &defs[i]
 		if source := s.config.Source("runtime." + d.Key); source != "" {
-			d.Locked, d.Source = true, &source
+			d.Locked, d.Source, d.explicit = true, &source, true
 		} else {
 			d.Value = d.Default
 		}
@@ -104,6 +109,7 @@ func (s *server) settingsFrom(ctx context.Context, q interface {
 			if err != nil {
 				return nil, err
 			}
+			d.explicit = true
 		}
 	}
 	return defs, nil
@@ -114,6 +120,17 @@ func (s *server) listSettings(w http.ResponseWriter, r *http.Request, _ user, _ 
 	if err != nil {
 		failed(w, r, err)
 		return
+	}
+	for i := range v {
+		if v[i].Key == "upload-concurrency" && !v[i].explicit {
+			// Report the automatic limit until an admin pins a value.
+			auto, err := s.uploadConcurrency(r.Context(), v)
+			if err != nil {
+				failed(w, r, err)
+				return
+			}
+			v[i].Value, v[i].Default = auto, auto
+		}
 	}
 	respond(w, http.StatusOK, map[string]any{"settings": v})
 }
@@ -195,16 +212,39 @@ func settingValue[T any](defs []setting, key string, defaultValue T) T {
 }
 
 func (s *server) encodeCaption(ctx context.Context, m caption.Meta) (string, error) {
+	text, _, err := s.encodeCaptionDigest(ctx, m)
+	return text, err
+}
+
+// encodeCaptionDigest encodes m in the configured caption mode and returns a
+// digest of the mode and metadata. Equal digests mean caption sync would post
+// the same caption; encrypted captions differ byte-wise on every encoding.
+func (s *server) encodeCaptionDigest(ctx context.Context, m caption.Meta) (string, []byte, error) {
 	defs, err := s.settings(ctx)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	if settingValue(defs, "caption-mode", "plain") == "plain" {
-		return caption.EncodeStored(m, caption.Plain, nil)
+	mode := settingValue(defs, "caption-mode", "plain")
+	var text string
+	if mode == "plain" {
+		text, err = caption.EncodeStored(m, caption.Plain, nil)
+	} else {
+		var key tgcrypto.MasterKey
+		if key, err = s.masterKey(); err == nil {
+			text, err = caption.EncodeStored(m, caption.Encrypted, &key)
+		}
 	}
-	key, err := s.masterKey()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return caption.EncodeStored(m, caption.Encrypted, &key)
+	return text, captionDigest(mode, m), nil
+}
+
+func captionDigest(mode string, m caption.Meta) []byte {
+	encoded, _ := json.Marshal(struct {
+		Mode string
+		Meta caption.Meta
+	}{mode, m})
+	sum := blake3.Sum256(encoded)
+	return sum[:]
 }

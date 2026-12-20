@@ -83,6 +83,11 @@ func TestStorageSummary(t *testing.T) {
 		phase1SQL(t, database, "UPDATE users SET quota_bytes = ? WHERE id = ?", 2000, 1)
 		storageNode(t, database, 2, nil, "private.png", "file", "", 5000, true, now)
 
+		me := phase1Request(t, h, owner, "GET", "/api/auth/me", "", 200, "")
+		var session struct{ User user }
+		if err := json.Unmarshal(me.Body.Bytes(), &session); err != nil || session.User.Used != 966 {
+			t.Fatalf("session storage including trash = %d, err=%v", session.User.Used, err)
+		}
 		var got struct {
 			GeneratedAt time.Time `json:"generated_at"`
 			Used        int64     `json:"used_bytes"`

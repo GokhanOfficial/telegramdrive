@@ -1,6 +1,7 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Archive, ArrowDown, ArrowUp, CloudCheck, CloudCog, EyeOff, Lock, MoreVertical, Star } from "lucide-react";
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -108,7 +109,7 @@ function SortHeader({
 }
 
 interface RowCtx<T extends BrowserNode> {
-  props: NodeBrowserProps<T>;
+  props: Pick<NodeBrowserProps<T>, "selection" | "onSelection" | "onOpen" | "menuFor" | "dnd" | "showLocation" | "onLocation">;
   selectedItems: T[];
   focused: boolean;
   coarse: boolean;
@@ -125,7 +126,7 @@ function useRowHandlers<T extends BrowserNode>(n: T, ctx: RowCtx<T>) {
   return {
     selected,
     drop,
-    targets,
+    entries: () => props.menuFor(targets),
     rowProps: {
       "data-id": n.id,
       role: "option" as const,
@@ -141,10 +142,10 @@ function useRowHandlers<T extends BrowserNode>(n: T, ctx: RowCtx<T>) {
   };
 }
 
-function ListRow<T extends BrowserNode>({ n, ctx, mobile }: { n: T; ctx: RowCtx<T>; mobile: boolean }) {
+function ListRowView<T extends BrowserNode>({ n, ctx, mobile }: { n: T; ctx: RowCtx<T>; mobile: boolean }) {
   const { t, i18n } = useTranslation();
   const { props } = ctx;
-  const { selected, drop, targets, rowProps } = useRowHandlers(n, ctx);
+  const { selected, drop, entries, rowProps } = useRowHandlers(n, ctx);
   const isFocus = ctx.focused && props.selection.focus === n.id;
   const anySelected = props.selection.selected.size > 0;
   const meta = (
@@ -155,7 +156,7 @@ function ListRow<T extends BrowserNode>({ n, ctx, mobile }: { n: T; ctx: RowCtx<
     </>
   );
   return (
-    <ContextMenu entries={props.menuFor(targets)}>
+    <ContextMenu entries={entries}>
       <div
         {...rowProps}
         className={cn(
@@ -231,7 +232,7 @@ function ListRow<T extends BrowserNode>({ n, ctx, mobile }: { n: T; ctx: RowCtx<
             {n.kind === "file" ? formatBytes(n.size, i18n.language) : "—"}
           </span>
         )}
-        <RowMenuButton entries={props.menuFor(targets)} name={n.name} />
+        <RowMenuButton entries={entries} name={n.name} />
       </div>
     </ContextMenu>
   );
@@ -250,7 +251,7 @@ function FlagMarks({ node }: { node: DriveNode }) {
   );
 }
 
-function RowMenuButton({ entries, name }: { entries: MenuEntry[]; name: string }) {
+function RowMenuButton({ entries, name }: { entries: () => MenuEntry[]; name: string }) {
   const { t } = useTranslation();
   return (
     <DropdownMenu
@@ -272,12 +273,12 @@ function RowMenuButton({ entries, name }: { entries: MenuEntry[]; name: string }
   );
 }
 
-function FolderChip<T extends BrowserNode>({ n, ctx }: { n: T; ctx: RowCtx<T> }) {
+function FolderChipView<T extends BrowserNode>({ n, ctx }: { n: T; ctx: RowCtx<T> }) {
   const { props } = ctx;
-  const { selected, drop, targets, rowProps } = useRowHandlers(n, ctx);
+  const { selected, drop, entries, rowProps } = useRowHandlers(n, ctx);
   const isFocus = ctx.focused && props.selection.focus === n.id;
   return (
-    <ContextMenu entries={props.menuFor(targets)}>
+    <ContextMenu entries={entries}>
       <div
         {...rowProps}
         className={cn(
@@ -292,19 +293,19 @@ function FolderChip<T extends BrowserNode>({ n, ctx }: { n: T; ctx: RowCtx<T> })
           {n.name}
         </span>
         <FlagMarks node={n} />
-        <RowMenuButton entries={props.menuFor(targets)} name={n.name} />
+        <RowMenuButton entries={entries} name={n.name} />
       </div>
     </ContextMenu>
   );
 }
 
-function FileCard<T extends BrowserNode>({ n, ctx }: { n: T; ctx: RowCtx<T> }) {
+function FileCardView<T extends BrowserNode>({ n, ctx }: { n: T; ctx: RowCtx<T> }) {
   const { i18n } = useTranslation();
   const { props } = ctx;
-  const { selected, targets, rowProps } = useRowHandlers(n, ctx);
+  const { selected, entries, rowProps } = useRowHandlers(n, ctx);
   const isFocus = ctx.focused && props.selection.focus === n.id;
   return (
-    <ContextMenu entries={props.menuFor(targets)}>
+    <ContextMenu entries={entries}>
       <div
         {...rowProps}
         className={cn(
@@ -332,12 +333,16 @@ function FileCard<T extends BrowserNode>({ n, ctx }: { n: T; ctx: RowCtx<T> }) {
               {formatBytes(n.size, i18n.language)}
             </div>
           </div>
-          <RowMenuButton entries={props.menuFor(targets)} name={n.name} />
+          <RowMenuButton entries={entries} name={n.name} />
         </div>
       </div>
     </ContextMenu>
   );
 }
+
+const ListRow = memo(ListRowView) as typeof ListRowView;
+const FolderChip = memo(FolderChipView) as typeof FolderChipView;
+const FileCard = memo(FileCardView) as typeof FileCardView;
 
 type GridRow<T> =
   | { type: "section"; label: string; key: string }
@@ -347,7 +352,7 @@ type GridRow<T> =
 /** Virtualized list/grid with Drive-style selection, keyboard and context menus. */
 export function NodeBrowser<T extends BrowserNode>(props: NodeBrowserProps<T>) {
   const { t, i18n } = useTranslation();
-  const { items, view, selection, onSelection } = props;
+  const { items, view, selection, onSelection, onOpen, menuFor, dnd, showLocation, onLocation } = props;
   const scrollRef = useRef<HTMLDivElement>(null);
   const [focused, setFocused] = useState(false);
   const [width, setWidth] = useState(800);
@@ -428,12 +433,12 @@ export function NodeBrowser<T extends BrowserNode>(props: NodeBrowserProps<T>) {
       if (coarse && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
         // Touch: tap opens; once something is selected, taps toggle.
         if (selection.selected.size > 0) onSelection(toggle(selection, n.id));
-        else props.onOpen(n);
+        else onOpen(n);
         return;
       }
       onSelection(select(selection, order, n.id, { shift: e.shiftKey, toggle: e.ctrlKey || e.metaKey }));
     },
-    [coarse, selection, onSelection, order, props],
+    [coarse, selection, onSelection, order, onOpen],
   );
 
   const onRowContext = useCallback(
@@ -451,7 +456,14 @@ export function NodeBrowser<T extends BrowserNode>(props: NodeBrowserProps<T>) {
     [selection.selected, t, i18n.language],
   );
 
-  const ctx: RowCtx<T> = { props, selectedItems, focused, coarse, onRowClick, onRowContext, dragLabel };
+  const ctx = useMemo<RowCtx<T>>(
+    () => ({
+      props: { selection, onSelection, onOpen, menuFor, dnd, showLocation, onLocation },
+      selectedItems, focused, coarse, onRowClick, onRowContext, dragLabel,
+    }),
+    [selection, onSelection, onOpen, menuFor, dnd, showLocation, onLocation,
+      selectedItems, focused, coarse, onRowClick, onRowContext, dragLabel],
+  );
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest("input,textarea")) return;

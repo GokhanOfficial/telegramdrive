@@ -1,10 +1,12 @@
 package api
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"net/http/httptest"
@@ -345,27 +347,112 @@ func TestDownloadMediaRangePrefetchesWindows(t *testing.T) {
 		correctnessSQL(t, s, "INSERT INTO settings (key,value_json,updated_at) VALUES ('runtime.download-prefetch','2',?)", time.Now().UTC())
 
 		start := tg.MaxReadLimit + 19
-		for _, end := range []int{0, len(payload) - 2} {
-			t.Run(fmt.Sprint(end), func(t *testing.T) {
-				// Serving the range requires fetching both windows concurrently.
-				s.storage = concurrentPreviewStorage{
-					Storage: storage, first: 2 * tg.MaxReadLimit, second: 3 * tg.MaxReadLimit, ready: make(chan struct{}),
-				}
+		d := protocolDrive{s: s, owner: 1}
+		for _, protocol := range []string{"http", "dav", "s3"} {
+			for _, end := range []int{0, len(payload) - 2} {
+				t.Run(fmt.Sprint(protocol, end), func(t *testing.T) {
+					// Serving the range requires fetching both windows concurrently.
+					s.storage = concurrentPreviewStorage{
+						Storage: storage, first: 2 * tg.MaxReadLimit, second: 3 * tg.MaxReadLimit, ready: make(chan struct{}),
+					}
+					ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+					defer cancel()
+					req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/nodes/"+n.ID+"/content", nil)
+					req.SetPathValue("id", n.ID)
+					rangeHeader, limit := fmt.Sprintf("bytes=%d-", start), len(payload)
+					if end != 0 {
+						rangeHeader, limit = fmt.Sprintf("bytes=%d-%d", start, end), end+1
+					}
+					req.Header.Set("Range", rangeHeader)
+					out := httptest.NewRecorder()
+					switch protocol {
+					case "dav":
+						d.davContent(out, req, []string{n.Name})
+					case "s3":
+						if err := d.s3Content(out, req, s3Path{names: []string{n.Name}}); err != nil {
+							t.Fatal(err)
+						}
+					default:
+						s.content(out, req, user{ID: "1"}, "")
+					}
+					if out.Code != http.StatusPartialContent || !bytes.Equal(out.Body.Bytes(), payload[start:limit]) {
+						t.Errorf("GET %s returned %d and %d bytes, want 206 and %d bytes", rangeHeader, out.Code, out.Body.Len(), limit-start)
+					}
+				})
+			}
+		}
+		for _, mode := range []string{"zip", "compress"} {
+			t.Run(mode, func(t *testing.T) {
+				s.storage = concurrentPreviewStorage{Storage: storage, first: tg.MaxReadLimit, second: 2 * tg.MaxReadLimit, ready: make(chan struct{})}
 				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 				defer cancel()
-				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/nodes/"+n.ID+"/content", nil)
-				req.SetPathValue("id", n.ID)
-				rangeHeader, limit := fmt.Sprintf("bytes=%d-", start), len(payload)
-				if end != 0 {
-					rangeHeader, limit = fmt.Sprintf("bytes=%d-%d", start, end), end+1
+				output := zip.NewWriter(io.Discard)
+				if mode == "zip" {
+					if err := s.zipFile(ctx, 1, zipItem{ID: nodeID(*n), Name: n.Name}, output); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					meter := &archiveStorage{Storage: s.storage}
+					if err := d.addArchiveFile(ctx, output, archiveItem{n: *n, name: n.Name}, meter); err != nil {
+						t.Fatal(err)
+					}
+					if got := meter.bytes.Load(); got != int64(len(payload)) {
+						t.Fatalf("archive storage meter=%d", got)
+					}
 				}
-				req.Header.Set("Range", rangeHeader)
-				out := httptest.NewRecorder()
-				s.content(out, req, user{ID: "1"}, "")
-				if out.Code != http.StatusPartialContent || !bytes.Equal(out.Body.Bytes(), payload[start:limit]) {
-					t.Errorf("GET %s returned %d and %d bytes, want 206 and %d bytes", rangeHeader, out.Code, out.Body.Len(), limit-start)
+				if err := output.Close(); err != nil {
+					t.Fatal(err)
 				}
 			})
 		}
+		correctnessSQL(t, s, "UPDATE accounts SET enabled=FALSE")
+		head := httptest.NewRequest("HEAD", "/", nil)
+		head.Header.Set("Range", "bytes=1-9")
+		out := httptest.NewRecorder()
+		d.davContent(out, head, []string{n.Name})
+		if out.Code != 206 || out.Header().Get("Content-Length") != "9" || out.Body.Len() != 0 {
+			t.Errorf("HEAD with unavailable storage: %d %v", out.Code, out.Header())
+		}
 	})
+}
+
+type canceledWindowStorage struct {
+	tg.Storage
+	started chan context.Context
+}
+
+func (s canceledWindowStorage) ReadRange(ctx context.Context, _ tg.AccountID, _ tg.MessageRef, _ int64, _ int) ([]byte, error) {
+	s.started <- ctx
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestDownloadSeekAndCloseCancelPrefetch(t *testing.T) {
+	d, _ := performanceDrive(t)
+	d.s.config = &config.Config{}
+	started := make(chan context.Context, 4)
+	const size = 2 * tg.MaxReadLimit
+	r := &downloadReader{ctx: t.Context(), storage: canceledWindowStorage{started: started}, size: size, parts: []downloadPart{{stored: size, size: size, readers: []tg.AccountID{1}}}}
+	if err := d.s.enablePrefetch(t.Context(), r); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		r.prefetchWindows(0, 0)
+		var ctx context.Context
+		select {
+		case ctx = <-started:
+		case <-time.After(time.Second):
+			t.Fatal("prefetch did not start")
+		}
+		if i == 0 {
+			r.Seek(size, io.SeekStart)
+		} else {
+			r.Close()
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+			t.Fatal("prefetch was not canceled")
+		}
+	}
 }

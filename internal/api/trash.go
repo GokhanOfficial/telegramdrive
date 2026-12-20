@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/GokhanOfficial/telegramdrive/internal/db"
 	"github.com/GokhanOfficial/telegramdrive/internal/jobs"
 	"github.com/GokhanOfficial/telegramdrive/internal/tg"
 )
@@ -209,6 +211,13 @@ func (s *server) schedulePurge(w http.ResponseWriter, r *http.Request, auth user
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *server) purgingQuery() string {
+	if s.db.Dialect == db.SQLite {
+		return "SELECT id, user_id FROM nodes WHERE purging = 1 ORDER BY id LIMIT 1"
+	}
+	return "SELECT id, user_id FROM nodes WHERE purging = TRUE ORDER BY id LIMIT 1"
+}
+
 func (s *server) purgeTrash(ctx context.Context, _ *jobs.Job) error {
 	defs, err := s.settings(ctx)
 	if err != nil {
@@ -221,7 +230,7 @@ func (s *server) purgeTrash(ctx context.Context, _ *jobs.Job) error {
 	}
 	for {
 		var id, owner int64
-		err := s.db.QueryRowContext(ctx, "SELECT id, user_id FROM nodes WHERE purging = TRUE ORDER BY id LIMIT 1").Scan(&id, &owner)
+		err := s.db.QueryRowContext(ctx, s.purgingQuery()).Scan(&id, &owner)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -260,26 +269,55 @@ func (s *server) purgeTree(ctx context.Context, owner, root int64) error {
 		ids      []int
 	}
 	groups := make(map[int64]*deletion)
-	for _, id := range ids {
+	// Keep parameter counts bounded. The subtree order puts descendants
+	// before their parents even across transaction boundaries.
+	const batch = 200
+	for start := 0; start < len(ids); start += batch {
+		in, args := purgeBatch(ids[start:min(start+batch, len(ids))])
 		var copying bool
 		if err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT EXISTS (SELECT 1 FROM upload_sessions
-			WHERE copy_source_id = ? AND state = 'uploading' AND expires_at > ?)`), id, time.Now().UTC()).Scan(&copying); err != nil {
+			WHERE copy_source_id IN `+in+` AND state = 'uploading' AND expires_at > ?)`), append(args, time.Now().UTC())...).Scan(&copying); err != nil {
 			return err
 		}
 		if copying {
 			return jobs.RetryAfter{At: time.Now().Add(time.Minute), Cause: errors.New("copy of trashed file is still pending")}
 		}
-		parts, err := s.downloadParts(ctx, id)
+		// Resolve an eligible account once per deletion group below. Validate
+		// channel ownership before making any Telegram calls.
+		parts, err := s.db.QueryContext(ctx, s.db.Rebind(`SELECT p.channel_id, c.telegram_id, p.message_id, a.id,
+			COALESCE(c.owner_user_id = ?, FALSE)
+			FROM file_parts p JOIN channels c ON c.id = p.channel_id
+			LEFT JOIN accounts a ON a.id = p.account_id AND a.owner_user_id = c.owner_user_id
+			WHERE p.node_id IN `+in+` ORDER BY p.node_id, p.part_no`), append([]any{owner}, args...)...)
 		if err != nil {
 			return err
 		}
-		for _, p := range parts {
-			g := groups[p.channelID]
-			if g == nil {
-				g = &deletion{telegram: p.ref.Channel, account: p.account}
-				groups[p.channelID] = g
+		for parts.Next() {
+			var channel, telegram int64
+			var message int
+			var account *int64
+			var owned bool
+			if err := parts.Scan(&channel, &telegram, &message, &account, &owned); err != nil {
+				parts.Close()
+				return err
 			}
-			g.ids = append(g.ids, p.ref.MessageID)
+			if !owned {
+				parts.Close()
+				return tg.ErrForbidden
+			}
+			g := groups[channel]
+			if g == nil {
+				g = &deletion{telegram: telegram, account: account}
+				groups[channel] = g
+			}
+			g.ids = append(g.ids, message)
+		}
+		if err := parts.Err(); err != nil {
+			parts.Close()
+			return err
+		}
+		if err := parts.Close(); err != nil {
+			return err
 		}
 	}
 	for channel, g := range groups {
@@ -292,20 +330,28 @@ func (s *server) purgeTree(ctx context.Context, owner, root int64) error {
 			}
 		}
 	}
-	for _, id := range ids {
+	for start := 0; start < len(ids); start += batch {
+		in, args := purgeBatch(ids[start:min(len(ids), start+batch)])
 		if err := s.db.InTx(ctx, func(tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, s.db.Rebind("DELETE FROM file_parts WHERE node_id = ?"), id); err != nil {
+			if _, err := tx.ExecContext(ctx, s.db.Rebind("DELETE FROM file_parts WHERE node_id IN "+in), args...); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, s.db.Rebind(`UPDATE upload_sessions SET state = 'cancelled'
-				WHERE parent_id = ? AND state = 'uploading'`), id); err != nil {
+			if _, err := tx.ExecContext(ctx, s.db.Rebind("UPDATE upload_sessions SET state = 'cancelled' WHERE state = 'uploading' AND parent_id IN "+in), args...); err != nil {
 				return err
 			}
-			_, err := tx.ExecContext(ctx, s.db.Rebind("DELETE FROM nodes WHERE user_id = ? AND id = ?"), owner, id)
+			_, err := tx.ExecContext(ctx, s.db.Rebind("DELETE FROM nodes WHERE id IN "+in+" AND user_id = ?"), append(args, owner)...)
 			return err
 		}); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func purgeBatch(ids []int64) (string, []any) {
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	return "(?" + strings.Repeat(",?", len(ids)-1) + ")", args
 }

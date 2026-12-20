@@ -373,3 +373,53 @@ func TestPlanRejectsLimitsTelegramCannotHonour(t *testing.T) {
 		t.Error("PremiumMaxStored below BotMaxStored accepted")
 	}
 }
+
+func TestPlanParallelSplitsLargeFilesAcrossAccounts(t *testing.T) {
+	l := DefaultLimits()
+	const mib = int64(1 << 20)
+	for _, tc := range []struct {
+		name  string
+		size  int64
+		enc   bool
+		ways  int
+		parts int
+	}{
+		{"single account keeps one part", 1900 * mib, false, 1, 1},
+		{"below threshold keeps one part", ParallelMinSize - 1, true, 4, 1},
+		{"threshold splits in two", ParallelMinSize, false, 4, 2},
+		{"one GiB across four bots", 1024 * mib, true, 4, 4},
+		{"parts stay at least 256 MiB", 900 * mib, false, 8, 3},
+		{"bot count caps the split", 1900*mib + 5, true, 2, 2},
+		{"already split by size", 5000 * mib, true, 2, 3},
+		{"more parts than the size split", 5000 * mib, false, 4, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parts, err := PlanParallel(tc.size, tc.enc, false, l, tc.ways)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkInvariants(t, parts, tc.size, tc.enc, l)
+			if len(parts) != tc.parts {
+				t.Fatalf("%d parts, want %d", len(parts), tc.parts)
+			}
+			if tc.parts == 1 {
+				if parts[0].Class != ClassBot {
+					t.Fatalf("single part class %v", parts[0].Class)
+				}
+				return
+			}
+			for _, p := range parts[:len(parts)-1] {
+				if p.PlainSize < ParallelPartMin && len(parts) > len(mustPlan(t, tc.size, tc.enc, false, l)) {
+					t.Fatalf("part %d holds %d bytes, below %d", p.No, p.PlainSize, int64(ParallelPartMin))
+				}
+				if p.Class != ClassBot {
+					t.Fatalf("part %d class %v", p.No, p.Class)
+				}
+			}
+		})
+	}
+	parts, err := PlanParallel(1024*mib, false, true, l, 4)
+	if err != nil || len(parts) != 4 || parts[0].Class != ClassAny {
+		t.Fatalf("premium split = %+v, %v", parts, err)
+	}
+}

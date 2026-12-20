@@ -13,6 +13,13 @@
 // is never tracked, and SIGKILL skips the cleanup. The clean experiment
 // detects leftovers but does not delete them. A FLOOD_WAIT longer than two
 // minutes stops the experiment.
+//
+// The opt-in upload-conns experiment benchmarks bot upload.saveBigFilePart
+// throughput over 0 (the main connection), 1, 2 or 4 connections of the home
+// DC file pool (gotd.Config.UploadConnections) with 4 or 8 pieces in flight;
+// it saves pieces only and posts no messages:
+//
+//	tgspike -run upload-conns -upload-conns 0,1,2,4 -upload-inflight 4,8 -out report.md
 package main
 
 import (
@@ -27,6 +34,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -52,10 +60,20 @@ func main() {
 	tpMiB := flag.Int("throughput-mib", 128, "MiB uploaded per throughput configuration")
 	cleanFrom := flag.Int("clean-from", 1, "clean: first message id to check besides 1 and 2 (ids below it were checked before)")
 	wait := flag.Duration("retention-wait", 15*time.Minute, "partial-retention: wait between the two halves")
+	connList := flag.String("upload-conns", "0,1,2,4", "upload-conns: home DC upload connections per run (0 = main connection)")
+	inflightList := flag.String("upload-inflight", "4,8", "upload-conns: pieces in flight per run")
 	flag.Parse()
 	if *runList == "" || *out == "" {
 		flag.Usage()
 		os.Exit(2)
+	}
+	conns, err := parseCounts(*connList, 0, 16)
+	if err != nil {
+		log.Fatalf("-upload-conns: %v", err)
+	}
+	inflight, err := parseCounts(*inflightList, 1, 16)
+	if err != nil {
+		log.Fatalf("-upload-inflight: %v", err)
 	}
 	var todo []experiment
 	for _, n := range strings.Split(*runList, ",") {
@@ -83,6 +101,7 @@ func main() {
 	r := &runner{
 		s: env.Storage, bot: env.Bot, user: env.User, peer: env.Peer,
 		seed: *seed, throughputMiB: *tpMiB, retentionWait: *wait, cleanFrom: *cleanFrom,
+		uploadConns: conns, uploadInflight: inflight, openUploadEnv: liveUploadEnv,
 		created: make(map[tg.AccountID][]int),
 	}
 	failed := false
@@ -114,6 +133,7 @@ var experiments = []experiment{
 	{"small-files", (*runner).smallFiles},
 	{"partial-retention", (*runner).partialRetention},
 	{"clean", (*runner).clean},
+	{"upload-conns", (*runner).uploadConnections},
 }
 
 func names() []string {
@@ -148,6 +168,10 @@ type runner struct {
 	throughputMiB int
 	retentionWait time.Duration
 	cleanFrom     int
+	// upload-conns: connection counts, pieces in flight, and how to open a
+	// storage whose bot uploads through n home DC connections.
+	uploadConns, uploadInflight []int
+	openUploadEnv               func(ctx context.Context, conns int) (tg.Storage, tg.AccountID, func() error, error)
 
 	mu      sync.Mutex
 	created map[tg.AccountID][]int // messages to delete, by creating account
@@ -926,6 +950,82 @@ func (r *runner) clean(ctx context.Context, sec *section) error {
 		top, max(3, r.cleanFrom), top, left)
 	if !slices.Equal(left, []int{1, 2}) {
 		return fmt.Errorf("channel not clean: messages %v remain (want [1 2])", left)
+	}
+	return nil
+}
+
+// parseCounts parses a comma-separated list of integers within [lo, hi].
+func parseCounts(list string, lo, hi int) ([]int, error) {
+	var out []int
+	for _, field := range strings.Split(list, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(field))
+		if err != nil || n < lo || n > hi {
+			return nil, fmt.Errorf("%q is not a number in %d..%d", field, lo, hi)
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+// liveUploadEnv opens a separate live storage whose bot saves pieces through
+// conns home DC file connections (0: the main connection).
+func liveUploadEnv(ctx context.Context, conns int) (tg.Storage, tg.AccountID, func() error, error) {
+	env, err := gotd.LoadLiveEnv(ctx, func(c *gotd.Config) {
+		c.FloodWaitAbsorb = time.Nanosecond
+		c.MaxConcurrentPiecesBot = 16
+		c.MaxConcurrentPiecesUser = 16
+		if conns > 0 {
+			// The pool has max(reads, upload connections) connections.
+			c.MaxConcurrentReads = conns
+		}
+		c.UploadConnections = conns
+	})
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	return env.Storage, env.Bot, env.Storage.Close, nil
+}
+
+// uploadConnections measures bot upload throughput per connection count and
+// pieces in flight. Each connection count gets its own client, so its pool
+// starts empty. Pieces are saved but never sent: nothing needs cleanup.
+func (r *runner) uploadConnections(ctx context.Context, sec *section) error {
+	size := int64(r.throughputMiB) * mib
+	d := doc{r.seed + 900, size}
+	sec.printf("Bot upload: %d MiB (%d pieces) per run of upload.saveBigFilePart, through the main connection "+
+		"(0) or N connections of the home DC file pool, with P pieces in flight. Pieces are not sent.\n\n",
+		r.throughputMiB, d.pieces())
+	sec.printf("| connections | in flight | time | MiB/s | FLOOD_WAITs | result |\n|---|---|---|---|---|---|\n")
+	main := r.s
+	defer func() { r.s = main }()
+	for _, conns := range r.uploadConns {
+		s, bot, closeStorage, err := r.openUploadEnv(ctx, conns)
+		if err != nil {
+			return fmt.Errorf("open storage with %d upload connections: %w", conns, err)
+		}
+		r.s = s
+		for _, inflight := range r.uploadInflight {
+			r.mu.Lock()
+			before := len(r.floods)
+			r.mu.Unlock()
+			t0 := time.Now()
+			err = r.uploadPieces(ctx, bot, d, s.NewUploadID(), allPieces(d), inflight)
+			took := time.Since(t0)
+			r.mu.Lock()
+			fw := len(r.floods) - before
+			r.mu.Unlock()
+			sec.printf("| %d | %d | %s | %.2f | %d | %s |\n", conns, inflight, took.Round(100*time.Millisecond), mibps(size, took), fw, errText(err))
+			if err != nil {
+				break
+			}
+		}
+		r.s = main
+		if closeErr := closeStorage(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return fmt.Errorf("upload with %d connections: %w", conns, err)
+		}
 	}
 	return nil
 }

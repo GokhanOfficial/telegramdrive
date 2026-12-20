@@ -56,20 +56,19 @@ type loginWindow struct {
 
 type sessionHandler func(http.ResponseWriter, *http.Request, user, string)
 
-const userFields = `u.id, u.username, u.role, u.locale, u.quota_bytes, u.totp_secret_enc IS NOT NULL, u.password_hash <> '',
-	COALESCE((SELECT SUM(n.size) FROM nodes n WHERE n.user_id = u.id), 0)`
+const sessionUserFields = `u.id, u.username, u.role, u.locale, u.quota_bytes, u.totp_secret_enc IS NOT NULL, u.password_hash <> ''`
 
 func scanUser(row *sql.Row) (user, error) {
 	var u user
 	var id int64
-	err := row.Scan(&id, &u.Username, &u.Role, &u.Locale, &u.Quota, &u.TOTPEnabled, &u.HasPassword, &u.Used)
+	err := row.Scan(&id, &u.Username, &u.Role, &u.Locale, &u.Quota, &u.TOTPEnabled, &u.HasPassword)
 	u.ID = strconv.FormatInt(id, 10)
 	u.Root = "0"
 	return u, err
 }
 
 func (s *server) userByID(ctx context.Context, id int64) (user, error) {
-	return scanUser(s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT `+userFields+`
+	return scanUser(s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT `+sessionUserFields+`
 		FROM users u WHERE u.id = ? AND u.disabled_at IS NULL`), id))
 }
 
@@ -131,6 +130,10 @@ func tokenHash(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+const sessionUserQuery = `SELECT ` + sessionUserFields + `
+	FROM users u JOIN sessions s ON s.user_id = u.id
+	WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled_at IS NULL`
+
 func (s *server) authenticated(next sessionHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cookie, err := r.Cookie(sessionCookie)
@@ -140,9 +143,7 @@ func (s *server) authenticated(next sessionHandler) http.HandlerFunc {
 		}
 		key := tokenHash(cookie.Value)
 		now := time.Now().UTC()
-		u, err := scanUser(s.db.QueryRowContext(r.Context(), s.db.Rebind(`SELECT `+userFields+`
-			FROM users u JOIN sessions s ON s.user_id = u.id
-			WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled_at IS NULL`), key, now))
+		u, err := scanUser(s.db.QueryRowContext(r.Context(), s.db.Rebind(sessionUserQuery), key, now))
 		if errors.Is(err, sql.ErrNoRows) {
 			problem(w, http.StatusUnauthorized, "unauthenticated", "Sign in required")
 			return
@@ -198,9 +199,15 @@ func (s *server) writeMe(w http.ResponseWriter, r *http.Request, status int, u u
 			JOIN accounts a ON a.id = ac.account_id AND a.owner_user_id = c.owner_user_id
 			WHERE c.owner_user_id = ? AND c.active = TRUE AND ac.is_admin = TRUE AND a.enabled = TRUE
 			AND (a.kind = 'bot' OR a.is_premium = TRUE)),
-		COALESCE(b.uploaded_bytes, 0), COALESCE(b.downloaded_bytes, 0)
+		COALESCE(b.uploaded_bytes, 0), COALESCE(b.downloaded_bytes, 0),
+		COALESCE((SELECT SUM(n.size) FROM nodes n WHERE n.user_id = u.id), 0)
 		FROM users u LEFT JOIN user_bandwidth b ON b.user_id = u.id WHERE u.id = ?`),
-		owner, owner, owner, owner).Scan(&accountCount, &channelCount, &ready, &u.UploadedBytes, &u.DownloadedBytes)
+		owner, owner, owner, owner).Scan(&accountCount, &channelCount, &ready, &u.UploadedBytes, &u.DownloadedBytes, &u.Used)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	concurrency, err := s.uploadConcurrency(r.Context(), defs)
 	if err != nil {
 		failed(w, r, err)
 		return
@@ -208,7 +215,7 @@ func (s *server) writeMe(w http.ResponseWriter, r *http.Request, status int, u u
 	respond(w, status, map[string]any{"user": u, "encryption_enabled": enabled, "key_locked": locked,
 		"storage_ready": ready, "own_accounts_count": accountCount, "own_channels_count": channelCount, "config": map[string]int64{
 			"dedup_min_bytes":      settingValue(defs, "dedup-min-bytes", int64(50_000_000)),
-			"upload_concurrency":   min(int64(cap(s.uploadWork)), settingValue(defs, "upload-concurrency", int64(3))),
+			"upload_concurrency":   concurrency,
 			"trash_retention_days": settingValue(defs, "trash-days", int64(30)), "max_path_bytes": int64(caption.MaxPathLen()),
 		}})
 }

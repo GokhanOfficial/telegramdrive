@@ -10,6 +10,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	arc "github.com/GokhanOfficial/telegramdrive/internal/archive"
@@ -34,10 +35,10 @@ func (d protocolDrive) publish(ctx context.Context, f *stagedUpload, parent int6
 	if modified.IsZero() {
 		modified = time.Now().UTC()
 	}
-	if e := d.s.acquireUploadSlot(ctx); e != nil {
+	if e := d.s.acquireUploadSlot(ctx, d.owner); e != nil {
 		return nil, e
 	}
-	defer d.s.releaseUploadSlot()
+	defer d.s.releaseUploadSlot(d.owner)
 	req := uploadRequest{name: name, size: f.size, parent: parent, mtime: modified, conflict: "keep_both"}
 	for attempt := 0; ; attempt++ {
 		n, _, e := d.uploadWhole(ctx, req, f.reader(), func() {})
@@ -68,6 +69,7 @@ func (d protocolDrive) folder(ctx context.Context, parent int64, name string) (n
 }
 
 type volumeReader struct {
+	mu      sync.Mutex
 	ctx     context.Context
 	drive   protocolDrive
 	meter   *archiveStorage
@@ -83,6 +85,8 @@ func (f readAtFunc) ReadAt(p []byte, o int64) (int, error) { return f(p, o) }
 // Retain just one download window even when a split archive has many parts.
 func (v *volumeReader) reader(id int64) io.ReaderAt {
 	return readAtFunc(func(p []byte, o int64) (int, error) {
+		v.mu.Lock()
+		defer v.mu.Unlock()
 		if v.ctx.Err() != nil {
 			return 0, context.Cause(v.ctx)
 		}
@@ -97,7 +101,8 @@ func (v *volumeReader) reader(id int64) io.ReaderAt {
 			v.id = id
 		}
 		n, e := v.current.ReadAt(p, o)
-		if e != nil {
+		eofAtEnd := errors.Is(e, io.EOF) || (errors.Is(e, io.ErrUnexpectedEOF) && o+int64(n) >= v.current.reader.size)
+		if e != nil && !eofAtEnd {
 			v.err = unavailable
 		}
 		return n, e
@@ -142,7 +147,7 @@ func (d protocolDrive) extract(ctx context.Context, req archiveRequest, j *archi
 		return arc.Info{}, e
 	}
 	meter := &archiveStorage{Storage: d.s.storage}
-	defer func() { d.s.recordBandwidth(context.WithoutCancel(ctx), d.owner, 0, meter.bytes) }()
+	defer func() { d.s.recordBandwidth(context.WithoutCancel(ctx), d.owner, 0, meter.bytes.Load()) }()
 	vr := volumeReader{ctx: ctx, drive: d, meter: meter}
 	base, vols, e := d.archiveVolumes(ctx, n)
 	if e != nil {
@@ -220,6 +225,8 @@ func (d protocolDrive) extract(ctx context.Context, req archiveRequest, j *archi
 		}
 	}
 	info, e := arc.Walk(ctx, vols, d.limits(), req.Password, begin, visit)
+	vr.mu.Lock()
+	defer vr.mu.Unlock()
 	if vr.err != nil {
 		return info, vr.err
 	}
@@ -336,33 +343,39 @@ func (d protocolDrive) compress(ctx context.Context, req archiveRequest, j *arch
 func (d protocolDrive) writeArchive(ctx context.Context, w io.Writer, items []archiveItem, j *archiveJob) error {
 	z := zip.NewWriter(w)
 	meter := &archiveStorage{Storage: d.s.storage}
-	defer func() { d.s.recordBandwidth(context.WithoutCancel(ctx), d.owner, 0, meter.bytes) }()
+	defer func() { d.s.recordBandwidth(context.WithoutCancel(ctx), d.owner, 0, meter.bytes.Load()) }()
 	for _, item := range items {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
-		var src io.Reader
 		if item.n.Kind == "file" {
-			n, r, e := d.s.openDownload(ctx, d.owner, nodeID(item.n))
-			if e != nil {
+			if e := d.addArchiveFile(ctx, z, item, meter); e != nil {
 				return archiveError(e)
 			}
-			if n.Size != item.n.Size {
-				return unavailable
-			}
-			r.storage = meter
-			src = r
-		}
-		if e := arc.Add(z, item.name, item.n.Modified, src); e != nil {
-			return archiveError(e)
-		}
-		if src != nil {
 			j.Done++
 			j.Bytes += item.n.Size
 			if e := d.saveArchive(j); e != nil {
 				return e
 			}
+		} else if e := arc.Add(z, item.name, item.n.Modified, nil); e != nil {
+			return archiveError(e)
 		}
 	}
 	return z.Close()
+}
+
+func (d protocolDrive) addArchiveFile(ctx context.Context, z *zip.Writer, item archiveItem, meter *archiveStorage) error {
+	n, r, e := d.s.openDownload(ctx, d.owner, nodeID(item.n))
+	if e != nil {
+		return e
+	}
+	defer r.Close()
+	if n.Size != item.n.Size {
+		return unavailable
+	}
+	r.storage = meter
+	if e = d.s.enablePrefetch(ctx, r); e != nil {
+		return e
+	}
+	return arc.Add(z, item.name, item.n.Modified, r)
 }

@@ -111,7 +111,6 @@ func (s *server) storageSummary(w http.ResponseWriter, r *http.Request, auth use
 	owner, _ := strconv.ParseInt(auth.ID, 10, 64)
 	result := storageSummaryResponse{
 		GeneratedAt: now,
-		UsedBytes:   auth.Used,
 		QuotaBytes:  auth.Quota,
 		Categories:  make([]storageCategory, len(storageKinds)),
 		TopFolders:  []storageFolder{},
@@ -164,6 +163,7 @@ func (s *server) storageSummary(w http.ResponseWriter, r *http.Request, auth use
 			failed(w, r, err)
 			return
 		}
+		result.UsedBytes += size
 		if trashed {
 			if kind == "file" {
 				result.Trash.Bytes += size

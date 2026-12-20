@@ -217,6 +217,23 @@ function ItemBody({ a }: { a: MenuAction }) {
   );
 }
 
+type MenuEntries = MenuEntry[] | (() => MenuEntry[]);
+
+// Radix mounts portal content only while the menu is open.
+function MenuItems({ entries, context }: { entries: MenuEntries; context?: boolean }) {
+  const Menu = context ? ContextMenuPrimitive : DropdownPrimitive;
+  const items = typeof entries === "function" ? entries() : entries;
+  return items.map((e, i) =>
+    e === "separator" ? (
+      <Menu.Separator key={`s${i}`} className="mx-2 my-1 h-px bg-line" />
+    ) : (
+      <Menu.Item key={e.key} disabled={e.disabled} onSelect={e.onSelect} className={itemClass}>
+        <ItemBody a={e} />
+      </Menu.Item>
+    ),
+  );
+}
+
 export function DropdownMenu({
   trigger,
   entries,
@@ -224,7 +241,7 @@ export function DropdownMenu({
   side = "bottom",
 }: {
   trigger: ReactNode;
-  entries: MenuEntry[];
+  entries: MenuEntries;
   align?: "start" | "end" | "center";
   side?: "bottom" | "top" | "right";
 }) {
@@ -233,15 +250,7 @@ export function DropdownMenu({
       <DropdownPrimitive.Trigger asChild>{trigger}</DropdownPrimitive.Trigger>
       <DropdownPrimitive.Portal>
         <DropdownPrimitive.Content align={align} side={side} sideOffset={6} className={menuContentClass}>
-          {entries.map((e, i) =>
-            e === "separator" ? (
-              <DropdownPrimitive.Separator key={`s${i}`} className="mx-2 my-1 h-px bg-line" />
-            ) : (
-              <DropdownPrimitive.Item key={e.key} disabled={e.disabled} onSelect={e.onSelect} className={itemClass}>
-                <ItemBody a={e} />
-              </DropdownPrimitive.Item>
-            ),
-          )}
+          <MenuItems entries={entries} />
         </DropdownPrimitive.Content>
       </DropdownPrimitive.Portal>
     </DropdownPrimitive.Root>
@@ -254,7 +263,7 @@ export function ContextMenu({
   onOpenChange,
 }: {
   children: ReactNode;
-  entries: MenuEntry[];
+  entries: MenuEntries;
   onOpenChange?: (open: boolean) => void;
 }) {
   return (
@@ -262,15 +271,7 @@ export function ContextMenu({
       <ContextMenuPrimitive.Trigger asChild>{children}</ContextMenuPrimitive.Trigger>
       <ContextMenuPrimitive.Portal>
         <ContextMenuPrimitive.Content className={menuContentClass} collisionPadding={8}>
-          {entries.map((e, i) =>
-            e === "separator" ? (
-              <ContextMenuPrimitive.Separator key={`s${i}`} className="mx-2 my-1 h-px bg-line" />
-            ) : (
-              <ContextMenuPrimitive.Item key={e.key} disabled={e.disabled} onSelect={e.onSelect} className={itemClass}>
-                <ItemBody a={e} />
-              </ContextMenuPrimitive.Item>
-            ),
-          )}
+          <MenuItems entries={entries} context />
         </ContextMenuPrimitive.Content>
       </ContextMenuPrimitive.Portal>
     </ContextMenuPrimitive.Root>

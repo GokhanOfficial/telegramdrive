@@ -1,0 +1,100 @@
+# Bundled Ory Kratos. Everything that depends on the public address is set from
+# TD_PUBLIC_URL by start.sh; the localhost values below are only for development.
+version: v1.3.1
+
+serve:
+  public:
+    host: 0.0.0.0
+    port: 4433
+    base_url: http://localhost:8080/_auth/
+  admin:
+    # Never expose this port: whoever reaches it controls every account.
+    host: 127.0.0.1
+    port: 4434
+
+session:
+  lifespan: 720h
+  whoami:
+    required_aal: highest_available
+  cookie:
+    name: ory_kratos_session
+    path: /
+    same_site: Lax
+    persistent: true
+
+cookies:
+  path: /
+  same_site: Lax
+
+selfservice:
+  default_browser_return_url: http://localhost:8080/
+  methods:
+    password:
+      enabled: true
+      config:
+        haveibeenpwned_enabled: false
+        min_password_length: 8
+        identifier_similarity_check_enabled: true
+    passkey:
+      enabled: true
+      config:
+        rp:
+          display_name: TelegramDrive
+          id: localhost
+          origins:
+            - http://localhost:8080
+    totp:
+      enabled: true
+      config:
+        issuer: TelegramDrive
+    lookup_secret:
+      enabled: true
+    link:
+      enabled: false
+    code:
+      enabled: false
+  flows:
+    login:
+      ui_url: http://localhost:8080/login
+      lifespan: 30m
+    registration:
+      # Only the app can reach this flow: it registers people who open an
+      # invitation link and never forwards registration from browsers.
+      enabled: true
+      ui_url: http://localhost:8080/login
+    settings:
+      ui_url: http://localhost:8080/settings
+      privileged_session_max_age: 15m
+      after:
+        password:
+          hooks:
+            # A new password signs out every other device.
+            - hook: revoke_active_sessions
+    logout:
+      after:
+        default_browser_return_url: http://localhost:8080/login
+
+identity:
+  default_schema_id: default
+  schemas:
+    - id: default
+      url: file:///etc/kratos/identity.schema.json
+
+hashers:
+  algorithm: argon2
+  argon2:
+    memory: 64MB
+    iterations: 3
+    parallelism: 1
+
+ciphers:
+  algorithm: xchacha20-poly1305
+
+courier:
+  smtp:
+    connection_uri: smtp://127.0.0.1:1025/?disable_starttls=true
+
+log:
+  level: info
+  format: json
+  leak_sensitive_values: false

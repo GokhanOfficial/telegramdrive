@@ -116,6 +116,7 @@ type RuntimeConfig struct {
 	ChunkBytes         int64  `koanf:"chunk-bytes"`
 	DedupMinBytes      int64  `koanf:"dedup-min-bytes"`
 	UploadConcurrency  int    `koanf:"upload-concurrency"`
+	FolderSizeMinutes  int    `koanf:"folder-size-minutes"`
 	TrashDays          int    `koanf:"trash-days"`
 	CaptionMode        string `koanf:"caption-mode"`
 	BackupHours        int    `koanf:"backup-hours"`
@@ -175,6 +176,7 @@ func defaults() map[string]any {
 		"runtime.chunk-bytes":          int64(16 << 20),
 		"runtime.dedup-min-bytes":      int64(50_000_000),
 		"runtime.upload-concurrency":   3,
+		"runtime.folder-size-minutes":  60,
 		"runtime.trash-days":           30,
 		"runtime.caption-mode":         "plain",
 		"runtime.backup-hours":         24,
@@ -480,6 +482,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Runtime.UploadConcurrency < 1 || c.Runtime.UploadConcurrency > 8 {
 		bad("runtime.upload-concurrency", "must be within 1–8")
+	}
+	if c.Runtime.FolderSizeMinutes < 0 || c.Runtime.FolderSizeMinutes > 10080 {
+		bad("runtime.folder-size-minutes", "must be within 0–10080")
 	}
 	if c.Runtime.TrashDays < 1 || c.Runtime.TrashDays > 365 {
 		bad("runtime.trash-days", "must be within 1–365")

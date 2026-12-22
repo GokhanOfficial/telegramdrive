@@ -20,6 +20,7 @@ import (
 )
 
 const (
+	folderSizeJob    = "folder_sizes"
 	captionJob       = "caption_sync"
 	expiredUploadJob = "expired_uploads"
 	accountHealthJob = "account_health"
@@ -62,14 +63,15 @@ func (s *server) startJobs(logger *slog.Logger) func() {
 	go func() {
 		defer running.Done()
 		jobs.Run(ctx, s.jobs, map[string]jobs.Handler{
-			captionJob: s.syncCaptions, expiredUploadJob: s.expireUploads, accountHealthJob: s.checkAccounts, trashPurgeJob: s.purgeTrash, vaultPublishJob: s.publishVaults, copyJob: s.runCopy, dbBackupJob: s.backup, finalizeUploadJob: s.finalizeReadyUpload, channelRolloverJob: s.rolloverChannels,
+			folderSizeJob: s.refreshFolderSizes,
+			captionJob:    s.syncCaptions, expiredUploadJob: s.expireUploads, accountHealthJob: s.checkAccounts, trashPurgeJob: s.purgeTrash, vaultPublishJob: s.publishVaults, copyJob: s.runCopy, dbBackupJob: s.backup, finalizeUploadJob: s.finalizeReadyUpload, channelRolloverJob: s.rolloverChannels,
 		}, jobs.WorkerOpts{Concurrency: 2, Logger: logger})
 	}()
 	go func() {
 		defer running.Done()
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
-		var nextBackupCheck, nextPrune time.Time
+		var lastFolderSize, nextBackupCheck, nextPrune time.Time
 		next := make(map[string]time.Time)
 		for {
 			now := time.Now()
@@ -80,6 +82,15 @@ func (s *server) startJobs(logger *slog.Logger) func() {
 				nextPrune = now.Add(time.Hour)
 			}
 			var kinds []string
+			if interval, err := s.folderSizeInterval(ctx); err != nil {
+				if ctx.Err() == nil {
+					logger.Error("check folder size interval", "error", err)
+				}
+			} else if interval == 0 {
+				lastFolderSize = time.Time{}
+			} else if now.Sub(lastFolderSize) >= interval {
+				kinds = append(kinds, folderSizeJob)
+			}
 			for _, kind := range []string{captionJob, expiredUploadJob, accountHealthJob, trashPurgeJob, vaultPublishJob, channelRolloverJob} {
 				if now.Before(next[kind]) {
 					continue
@@ -104,8 +115,12 @@ func (s *server) startJobs(logger *slog.Logger) func() {
 				if kind == accountHealthJob {
 					runAt = runAt.Add(time.Hour)
 				}
-				if _, err := s.jobs.Enqueue(ctx, kind, nil, jobs.At(runAt), jobs.Dedupe(kind)); err != nil && ctx.Err() == nil {
-					logger.Error("schedule maintenance job", "kind", kind)
+				if _, err := s.jobs.Enqueue(ctx, kind, nil, jobs.At(runAt), jobs.Dedupe(kind)); err != nil {
+					if ctx.Err() == nil {
+						logger.Error("schedule maintenance job", "kind", kind)
+					}
+				} else if kind == folderSizeJob {
+					lastFolderSize = now
 				}
 			}
 			select {

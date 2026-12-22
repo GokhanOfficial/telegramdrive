@@ -16,24 +16,26 @@ import (
 )
 
 type node struct {
-	ID         string    `json:"id"`
-	UID        string    `json:"uid"`
-	Parent     *string   `json:"parent_id"`
-	Name       string    `json:"name"`
-	Kind       string    `json:"kind"`
-	Size       int64     `json:"size"`
-	MIME       string    `json:"mime"`
-	Encrypted  bool      `json:"encrypted"`
-	IsStarred  bool      `json:"is_starred"`
-	IsArchived bool      `json:"is_archived"`
-	IsHidden   bool      `json:"is_hidden"`
-	Status     string    `json:"status"`
-	PartCount  int       `json:"part_count"`
-	Created    time.Time `json:"created_at"`
-	Modified   time.Time `json:"modified_at"`
-	HasSubdirs bool      `json:"has_subdirs"`
-	S3ETag     string    `json:"-"`
-	Hash       *string   `json:"content_hash,omitempty"`
+	ID           string     `json:"id"`
+	UID          string     `json:"uid"`
+	Parent       *string    `json:"parent_id"`
+	Name         string     `json:"name"`
+	Kind         string     `json:"kind"`
+	Size         int64      `json:"size"`
+	FolderSize   *int64     `json:"folder_size"`
+	FolderSizeAt *time.Time `json:"folder_size_at"`
+	MIME         string     `json:"mime"`
+	Encrypted    bool       `json:"encrypted"`
+	IsStarred    bool       `json:"is_starred"`
+	IsArchived   bool       `json:"is_archived"`
+	IsHidden     bool       `json:"is_hidden"`
+	Status       string     `json:"status"`
+	PartCount    int        `json:"part_count"`
+	Created      time.Time  `json:"created_at"`
+	Modified     time.Time  `json:"modified_at"`
+	HasSubdirs   bool       `json:"has_subdirs"`
+	S3ETag       string     `json:"-"`
+	Hash         *string    `json:"content_hash,omitempty"`
 }
 
 type pathEntry struct {
@@ -54,22 +56,33 @@ func (s *server) visiblePredicate() string {
 	return "is_hidden = FALSE"
 }
 
+const folderBytesSQL = `(SELECT total_bytes FROM folder_stats WHERE node_id = n.id)`
+
 func (s *server) nodeFields() string {
 	return `n.id, n.uid, n.parent_id, n.name, n.kind, n.size, COALESCE(n.mime, ''),
 	n.encrypted, n.is_starred, n.is_archived, n.is_hidden, n.created_at, n.modified_at, n.content_hash, COALESCE(n.s3_etag, ''),
 	(SELECT COUNT(*) FROM file_parts p WHERE p.node_id = n.id),
 	EXISTS (SELECT 1 FROM file_parts p WHERE p.node_id = n.id AND p.caption_rev_applied < n.caption_rev),
 	CASE WHEN n.kind = 'dir' THEN EXISTS (SELECT 1 FROM nodes c
-		WHERE c.parent_id = n.id AND c.kind = 'dir' AND c.trashed_at IS NULL AND c.` + s.visiblePredicate() + `) ELSE FALSE END`
+		WHERE c.parent_id = n.id AND c.kind = 'dir' AND c.trashed_at IS NULL AND c.` + s.visiblePredicate() + `) ELSE FALSE END,
+	CASE WHEN n.kind = 'dir' THEN ` + folderBytesSQL + ` END,
+	CASE WHEN n.kind = 'dir' THEN (SELECT CASE WHEN NOT f.frozen AND r.computed_at > f.computed_at
+		THEN r.computed_at ELSE f.computed_at END FROM folder_stats f
+		LEFT JOIN folder_size_runs r ON r.user_id = n.user_id WHERE f.node_id = n.id) END`
 }
 
 func scanNode(row interface{ Scan(...any) error }) (node, error) {
 	var n node
 	var id int64
 	var parent *int64
+	var computedAt *int64
 	var pending bool
 	err := row.Scan(&id, &n.UID, &parent, &n.Name, &n.Kind, &n.Size, &n.MIME,
-		&n.Encrypted, &n.IsStarred, &n.IsArchived, &n.IsHidden, &n.Created, &n.Modified, &n.Hash, &n.S3ETag, &n.PartCount, &pending, &n.HasSubdirs)
+		&n.Encrypted, &n.IsStarred, &n.IsArchived, &n.IsHidden, &n.Created, &n.Modified, &n.Hash, &n.S3ETag, &n.PartCount, &pending, &n.HasSubdirs, &n.FolderSize, &computedAt)
+	if computedAt != nil {
+		at := time.UnixMicro(*computedAt).UTC()
+		n.FolderSizeAt = &at
+	}
 	n.ID = strconv.FormatInt(id, 10)
 	parentID := "0"
 	if parent != nil {
@@ -270,6 +283,9 @@ func (s *server) children(w http.ResponseWriter, r *http.Request, u user, _ stri
 		validSort = validSort && err == nil && offset >= 0 && offset <= 1_000_000
 	}
 	kind := params.Get("kind")
+	if params.Get("sort") == "size" && kind != "file" {
+		orderColumn = "CASE WHEN n.kind = 'dir' THEN COALESCE(" + folderBytesSQL + ", 0) ELSE n.size END"
+	}
 	if !validSort || (kind != "" && kind != "file" && kind != "dir") {
 		problem(w, http.StatusBadRequest, "invalid_query", "Invalid listing parameters")
 		return

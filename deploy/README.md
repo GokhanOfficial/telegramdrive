@@ -50,6 +50,18 @@ tmpfs, no capabilities, `no-new-privileges`, 1536 MiB memory limit. Anything
 the app writes goes to `/data` (= `./data`). If you enable the upload spool,
 point `TELEGRAMDRIVE_SPOOL_DIR` at a directory under `/data`.
 
+## Folder sizes
+
+The background worker refreshes recursive folder sizes at startup and every
+60 minutes by default. Change `folder-size-minutes` under Storage in the admin
+panel to adjust the interval without restarting. The scheduler checks for
+changes once a minute. Set it to 0 to stop refreshes and keep cached values.
+The maximum is 10080 minutes (one week). Setting `runtime.folder-size-minutes`
+in YAML or `TELEGRAMDRIVE_RUNTIME_FOLDER_SIZE_MINUTES` in the environment
+sets the initial and reset default, including 0. A saved admin value takes
+precedence across restarts. Leave the environment line commented out to use
+the built-in default. An empty value prevents startup.
+
 ## Upgrading
 
 ```sh

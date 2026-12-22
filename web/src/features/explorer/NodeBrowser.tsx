@@ -20,6 +20,7 @@ import { ContextMenu, DropdownMenu, type MenuEntry } from "@/components/ui/overl
 import { cn } from "@/lib/cn";
 import { formatBytes, formatDate, formatNumber } from "@/lib/format";
 import { useMediaQuery } from "@/lib/media";
+import { folderSizeNote, formatNodeSize, nodeSize } from "@/lib/nodeSize";
 import { moveFocus, select, selectAll, toggle, type Selection } from "@/lib/selection";
 import { endNodeDrag, startNodeDrag, useFolderDrop } from "./dnd";
 import type { SortPref, ViewMode } from "./useListing";
@@ -150,8 +151,12 @@ function ListRowView<T extends BrowserNode>({ n, ctx, mobile }: { n: T; ctx: Row
   const anySelected = props.selection.selected.size > 0;
   const meta = (
     <>
-      {n.kind === "file" && <span className="tabular">{formatBytes(n.size, i18n.language)}</span>}
-      {n.kind === "file" && <span aria-hidden>·</span>}
+      {nodeSize(n) !== null && (
+        <>
+          <span className="tabular">{formatNodeSize(n, i18n.language)}</span>
+          <span aria-hidden>·</span>
+        </>
+      )}
       <span className="tabular">{formatDate(n.modified_at, i18n.language)}</span>
     </>
   );
@@ -228,8 +233,8 @@ function ListRowView<T extends BrowserNode>({ n, ctx, mobile }: { n: T; ctx: Row
         {!mobile && !props.showLocation && <StatusIcon node={n} />}
         {!mobile && <span className="text-xs text-ink-2 tabular">{formatDate(n.modified_at, i18n.language)}</span>}
         {!mobile && (
-          <span className="text-right text-xs text-ink-2 tabular">
-            {n.kind === "file" ? formatBytes(n.size, i18n.language) : "—"}
+          <span className="text-right text-xs text-ink-2 tabular" title={folderSizeNote(n, t, i18n.language)}>
+            {formatNodeSize(n, i18n.language)}
           </span>
         )}
         <RowMenuButton entries={entries} name={n.name} />
@@ -274,6 +279,7 @@ function RowMenuButton({ entries, name }: { entries: () => MenuEntry[]; name: st
 }
 
 function FolderChipView<T extends BrowserNode>({ n, ctx }: { n: T; ctx: RowCtx<T> }) {
+  const { i18n } = useTranslation();
   const { props } = ctx;
   const { selected, drop, entries, rowProps } = useRowHandlers(n, ctx);
   const isFocus = ctx.focused && props.selection.focus === n.id;
@@ -289,9 +295,14 @@ function FolderChipView<T extends BrowserNode>({ n, ctx }: { n: T; ctx: RowCtx<T
         )}
       >
         <FileIcon node={n} />
-        <span className="min-w-0 flex-1 truncate" title={n.name}>
-          {n.name}
-        </span>
+        <div className="min-w-0 flex-1">
+          <div className="truncate" title={n.name}>
+            {n.name}
+          </div>
+          {nodeSize(n) !== null && (
+            <div className="text-2xs font-normal text-ink-2 tabular">{formatNodeSize(n, i18n.language)}</div>
+          )}
+        </div>
         <FlagMarks node={n} />
         <RowMenuButton entries={entries} name={n.name} />
       </div>

@@ -14,8 +14,9 @@ import { toast } from "@/components/ui/toast";
 import { useNodeActions } from "@/features/explorer/actions";
 import { ListSkeleton } from "@/features/explorer/NodeBrowser";
 import { cn } from "@/lib/cn";
-import { formatBytes, formatNumber, formatRelative } from "@/lib/format";
+import { formatNumber, formatRelative } from "@/lib/format";
 import { useIsMobile } from "@/lib/media";
+import { folderSizeNote, formatNodeSize } from "@/lib/nodeSize";
 import { emptySelection, prune, select, selectAll, toggle, type Selection } from "@/lib/selection";
 
 export function TrashPage() {
@@ -221,7 +222,7 @@ export function TrashPage() {
                           </span>
                           <span className="text-xs text-ink-2 tabular">{formatRelative(n.trashed_at, lang)}</span>
                           <span className="text-xs text-ink-2 tabular">{formatRelative(n.purge_at, lang)}</span>
-                          <span className="text-right text-xs text-ink-2 tabular">{n.kind === "file" ? formatBytes(n.size, lang) : "—"}</span>
+                          <span className="text-right text-xs text-ink-2 tabular" title={folderSizeNote(n, t, lang)}>{formatNodeSize(n, lang)}</span>
                         </>
                       )}
                     </div>

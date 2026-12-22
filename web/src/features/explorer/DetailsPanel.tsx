@@ -11,6 +11,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/overla
 import { cn } from "@/lib/cn";
 import { formatBytes, formatDateTime, formatNumber } from "@/lib/format";
 import { fileKind } from "@/lib/fileKind";
+import { folderSizeNote, nodeSize, type SelectionSize } from "@/lib/nodeSize";
 import { useNodeActions } from "./actions";
 
 function Row({ label, children }: { label: string; children: ReactNode }) {
@@ -66,13 +67,22 @@ function StatusLine({ node }: { node: DriveNode }) {
 function DetailsTab({ node, location, childCount }: { node: DriveNode; location: string; childCount?: number }) {
   const { t, i18n } = useTranslation();
   const lang = i18n.language;
+  const size = nodeSize(node);
+  const sizeNote = folderSizeNote(node, t, lang);
+  // The virtual root may never get a size, so leave the row out there.
+  const showSize = size !== null || node.id !== "0";
   return (
     <dl className="divide-y divide-line">
       <Row label={t("details.type")}>{t(`kinds.${fileKind(node)}`)}</Row>
-      {node.kind === "file" && (
+      {showSize && (
         <Row label={t("details.size")}>
-          <span className="tabular">{formatBytes(node.size, lang)}</span>
-          <span className="ml-1.5 text-xs text-ink-3 tabular">({formatNumber(node.size, lang)} B)</span>
+          {size !== null && (
+            <>
+              <span className="tabular">{formatBytes(size, lang)}</span>
+              <span className="ml-1.5 text-xs text-ink-3 tabular">({formatNumber(size, lang)} B)</span>
+            </>
+          )}
+          {sizeNote && <p className={size === null ? "text-ink-2" : "mt-0.5 text-xs text-ink-2"}>{sizeNote}</p>}
         </Row>
       )}
       {node.kind === "dir" && childCount !== undefined && (
@@ -235,18 +245,18 @@ function TelegramTab({ node }: { node: DriveNode }) {
   );
 }
 
-export interface DetailsTarget {
+export interface DetailsTarget extends SelectionSize {
   node: DriveNode | null;
   location: string;
   childCount?: number;
   selectionCount: number;
-  selectionBytes: number;
 }
 
 export function DetailsBody({ target, onClose }: { target: DetailsTarget; onClose?: () => void }) {
   const { t, i18n } = useTranslation();
   const [tab, setTab] = useState("details");
   const { node } = target;
+  const selectionTotal = formatBytes(target.selectionBytes, i18n.language);
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex items-start gap-3 px-4 pt-4 pb-3">
@@ -257,8 +267,10 @@ export function DetailsBody({ target, onClose }: { target: DetailsTarget; onClos
               ? t("details.selected", { count: target.selectionCount })
               : (node?.name ?? t("nav.myFiles"))}
           </h2>
-          {target.selectionCount > 1 && (
-            <p className="mt-0.5 text-xs text-ink-2 tabular">{formatBytes(target.selectionBytes, i18n.language)}</p>
+          {target.selectionCount > 1 && (target.selectionBytes > 0 || !target.selectionPartial) && (
+            <p className="mt-0.5 text-xs text-ink-2 tabular">
+              {target.selectionPartial ? t("details.atLeast", { size: selectionTotal }) : selectionTotal}
+            </p>
           )}
         </div>
         {onClose && (

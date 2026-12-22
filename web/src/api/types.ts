@@ -103,7 +103,15 @@ export interface DriveNode {
   parent_id: Id | null;
   name: string;
   kind: NodeKind;
+  /** Always 0 for folders; see `folder_size`. */
   size: number;
+  /**
+   * Recursive size of a folder, refreshed by a periodic server job. Null for
+   * files and folders not calculated yet; absent on older servers.
+   */
+  folder_size?: number | null;
+  /** When `folder_size` was last confirmed. */
+  folder_size_at?: Timestamp | null;
   mime: string;
   encrypted: boolean;
   status: NodeStatus;

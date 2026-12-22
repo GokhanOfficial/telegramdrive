@@ -12,6 +12,7 @@ import { mediaKind } from "@/features/preview/media";
 import { useMediaPreview } from "@/features/preview/useMediaPreview";
 import { formatNumber } from "@/lib/format";
 import { useIsMobile } from "@/lib/media";
+import { selectionSize } from "@/lib/nodeSize";
 import { prune } from "@/lib/selection";
 import { downloadNodes } from "./actions";
 import { useBrowserController } from "./controller";
@@ -90,7 +91,7 @@ function FlatList({
     node: selected.length === 1 ? selected[0]! : null,
     location: selected[0]?.parent_path ?? "/",
     selectionCount: selected.length,
-    selectionBytes: selected.reduce((s, n) => s + (n.kind === "file" ? n.size : 0), 0),
+    ...selectionSize(selected),
   };
 
   let content: ReactNode;

@@ -238,7 +238,7 @@ export default function MediaPreviewModal({
           {info && (
             <aside className="tgd-info" aria-label={t("details.title")}>
               <DetailsBody
-                target={{ node, location: locationOf(node), selectionCount: 1, selectionBytes: node.size }}
+                target={{ node, location: locationOf(node), selectionCount: 1, selectionBytes: node.size, selectionPartial: false }}
                 onClose={() => setInfo(false)}
               />
             </aside>

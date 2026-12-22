@@ -35,6 +35,7 @@ import { useMediaPreview } from "@/features/preview/useMediaPreview";
 import { cn } from "@/lib/cn";
 import { formatNumber } from "@/lib/format";
 import { useIsMobile } from "@/lib/media";
+import { selectionSize } from "@/lib/nodeSize";
 import { prune } from "@/lib/selection";
 import { readPref, writePref } from "@/lib/storage";
 import { downloadNodes } from "./actions";
@@ -189,7 +190,7 @@ export function ExplorerPage() {
     location: selectedItems.length === 1 ? locationText : path.length > 1 ? "/" + path.slice(1, -1).map((p) => p.name).join("/") : "/",
     childCount: selectedItems.length === 0 ? listing.total : undefined,
     selectionCount: selectedItems.length,
-    selectionBytes: selectedItems.reduce((s, n) => s + (n.kind === "file" ? n.size : 0), 0),
+    ...selectionSize(selectedItems),
   };
   if (selectedItems.length === 0 && folderId === "0" && nodeQuery.data) {
     detailsTarget.node = { ...nodeQuery.data, name: t("nav.myFiles") };

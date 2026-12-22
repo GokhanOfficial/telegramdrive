@@ -9,7 +9,8 @@ import { emptySelection, selectAll } from "@/lib/selection";
 import { NodeBrowser } from "./NodeBrowser";
 
 vi.mock("./dnd", () => ({ endNodeDrag: vi.fn(), useFolderDrop: () => ({ props: {} }) }));
-vi.mock("@/lib/media", () => ({ useMediaQuery: () => false }));
+const media = vi.hoisted(() => ({ wide: false }));
+vi.mock("@/lib/media", () => ({ useMediaQuery: () => media.wide }));
 vi.mock("@/components/FileIcon", () => ({ FileIcon: vi.fn(() => null) }));
 vi.mock("@tanstack/react-virtual", () => ({
   useVirtualizer: ({ count }: { count: number }) => ({
@@ -22,6 +23,7 @@ vi.mock("@tanstack/react-virtual", () => ({
 await i18n.changeLanguage("en");
 afterEach(() => {
   cleanup();
+  media.wide = false;
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
@@ -51,4 +53,40 @@ it.each(["list", "grid"] as const)("reuses %s rows and builds menus only for the
   fireEvent.contextMenu(screen.getByText("one.txt"));
   expect(await screen.findByText("Open 2")).toBeTruthy();
   expect(menuFor).toHaveBeenCalledWith(items);
+});
+
+it("shows the stored size of folders, and never 0 B for an unknown one", () => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  const folder = (id: string, extra: Partial<DriveNode>): DriveNode => ({ ...items[0]!, id, uid: id, name: id, size: 0, ...extra });
+  const folders = [
+    folder("known", { folder_size: 2048, folder_size_at: "2025-03-01T12:00:00Z" }),
+    folder("empty", { folder_size: 0, folder_size_at: "2025-03-01T12:00:00Z" }),
+    folder("pending", { folder_size: null, folder_size_at: null }),
+    folder("old-server", {}),
+  ];
+  const props = { items: folders, selection: emptySelection, menuFor: () => [], onOpen: vi.fn(), onSelection: vi.fn(), label: "Files" };
+  const page = (view: "list" | "grid") => <TooltipProvider><NodeBrowser {...props} view={view} /></TooltipProvider>;
+  const texts = () => screen.getAllByRole("option").map((r) => r.textContent ?? "");
+
+  const { unmount } = render(page("list"));
+  let rows = texts();
+  expect(rows[0]).toContain("2 KB·");
+  expect(rows[1]).toContain("0 B·");
+  for (const row of rows.slice(2)) expect(row).not.toMatch(/—|·|0 B/);
+  unmount();
+
+  media.wide = true;
+  const { rerender } = render(page("list"));
+  rows = texts();
+  expect(rows[0]).toContain("2 KB");
+  expect(rows[1]).toContain("0 B");
+  for (const row of rows.slice(2)) {
+    expect(row).toContain("—");
+    expect(row).not.toContain("0 B");
+  }
+  expect(screen.getAllByTitle("Not calculated")).toHaveLength(2);
+
+  rerender(page("grid"));
+  rows = texts();
+  expect(rows).toEqual(["known2 KB", "empty0 B", "pending", "old-server"]);
 });

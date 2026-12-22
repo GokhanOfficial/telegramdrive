@@ -37,11 +37,12 @@ func do(h http.Handler, method, target string) *httptest.ResponseRecorder {
 }
 
 func TestReservedPathsReachTheAPI(t *testing.T) {
-	h := Handler(api(), app())
+	h := Handler(api(), app(), "/_auth")
 	for _, target := range []string{
 		"/api", "/api/", "/api/auth/me", "/api/nodes/0/children?limit=1",
 		"/healthz", "/webdav", "/webdav/", "/webdav/a/b.txt",
 		"/s3", "/s3/", "/s3/drive/file.bin", "/s3/drive?list-type=2",
+		"/_auth/self-service/login/browser", "/_auth/",
 	} {
 		for _, method := range []string{http.MethodGet, http.MethodHead, "PROPFIND", http.MethodPut} {
 			if rec := do(h, method, target); rec.Header().Get("X-From") != "api" {
@@ -52,7 +53,7 @@ func TestReservedPathsReachTheAPI(t *testing.T) {
 }
 
 func TestNonGetMethodsReachTheAPI(t *testing.T) {
-	h := Handler(api(), app())
+	h := Handler(api(), app(), "/_auth")
 	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch, http.MethodOptions} {
 		if rec := do(h, method, "/files/12"); rec.Header().Get("X-From") != "api" {
 			t.Errorf("%s /files/12 served by the UI", method)
@@ -69,7 +70,7 @@ func TestLookalikePathsAreNotReserved(t *testing.T) {
 }
 
 func TestClientRoutesFallBackToIndex(t *testing.T) {
-	h := Handler(api(), app())
+	h := Handler(api(), app(), "/_auth")
 	for _, target := range []string{"/", "/files", "/files/42", "/search?q=x", "/settings/security", "/invite/AbC_-9", "/index.html"} {
 		rec := do(h, http.MethodGet, target)
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "id=root") {
@@ -92,7 +93,7 @@ func TestClientRoutesFallBackToIndex(t *testing.T) {
 }
 
 func TestAssetsAreLongCachedWithCorrectTypes(t *testing.T) {
-	h := Handler(api(), app())
+	h := Handler(api(), app(), "/_auth")
 	cases := map[string]string{
 		"/assets/index-abc.js":   "text/javascript; charset=utf-8",
 		"/assets/hash.worker.js": "text/javascript; charset=utf-8",
@@ -124,7 +125,7 @@ func TestAssetsAreLongCachedWithCorrectTypes(t *testing.T) {
 }
 
 func TestMissingAssetsAre404NotHTML(t *testing.T) {
-	h := Handler(api(), app())
+	h := Handler(api(), app(), "/_auth")
 	for _, target := range []string{"/assets/index-old.js", "/assets/", "/robots.txt", "/README.md"} {
 		rec := do(h, http.MethodGet, target)
 		if target == "/README.md" {
@@ -141,7 +142,7 @@ func TestMissingAssetsAre404NotHTML(t *testing.T) {
 }
 
 func TestTraversalStaysInsideAssets(t *testing.T) {
-	h := Handler(api(), app())
+	h := Handler(api(), app(), "/_auth")
 	rec := do(h, http.MethodGet, "/assets/../../etc/passwd")
 	if rec.Code == http.StatusOK && !strings.Contains(rec.Body.String(), "id=root") {
 		t.Fatalf("traversal served %q", rec.Body.String())
@@ -149,7 +150,7 @@ func TestTraversalStaysInsideAssets(t *testing.T) {
 }
 
 func TestHeadServesHeadersOnly(t *testing.T) {
-	h := Handler(api(), app())
+	h := Handler(api(), app(), "/_auth")
 	rec := do(h, http.MethodHead, "/files/1")
 	if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
 		t.Fatalf("HEAD: %d body %d bytes", rec.Code, rec.Body.Len())
@@ -157,7 +158,7 @@ func TestHeadServesHeadersOnly(t *testing.T) {
 }
 
 func TestNotBuiltPage(t *testing.T) {
-	h := Handler(api(), fstest.MapFS{"README.md": {Data: []byte("placeholder")}})
+	h := Handler(api(), fstest.MapFS{"README.md": {Data: []byte("placeholder")}}, "/_auth")
 	rec := do(h, http.MethodGet, "/files/1")
 	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "Web UI not built") {
 		t.Fatalf("not-built page: %d %q", rec.Code, rec.Body.String())
@@ -167,5 +168,22 @@ func TestNotBuiltPage(t *testing.T) {
 	}
 	if rec := do(h, http.MethodGet, "/api/auth/me"); rec.Header().Get("X-From") != "api" {
 		t.Errorf("API unavailable without a built UI")
+	}
+}
+
+func TestContentSecurityPolicyAllowsOnlyTheConfiguredKratos(t *testing.T) {
+	for kratosURL, want := range map[string]string{
+		"/_auth":                     "connect-src 'self';",
+		"https://id.example.com":     "connect-src 'self' https://id.example.com;",
+		"https://id.example.com/sso": "connect-src 'self' https://id.example.com;",
+	} {
+		csp := do(Handler(api(), app(), kratosURL), http.MethodGet, "/login").Header().Get("Content-Security-Policy") + ";"
+		if !strings.Contains(csp, want) {
+			t.Errorf("%s: CSP %q lacks %q", kratosURL, csp, want)
+		}
+	}
+	// A central Kratos leaves /_auth to the client-side router.
+	if rec := do(Handler(api(), app(), "https://id.example.com"), http.MethodGet, "/_auth/x"); rec.Header().Get("X-From") == "api" {
+		t.Error("/_auth reached the API although Kratos is central")
 	}
 }

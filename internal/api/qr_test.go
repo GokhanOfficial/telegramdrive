@@ -54,7 +54,7 @@ func testAdminQRLogin(t *testing.T, database *db.DB) {
 			}
 		}
 	}
-	handler, closeAPI := newAPI(database, &config.Config{DataDir: dir, Telegram: config.TelegramConfig{Backend: "fake"}}, nil, run)
+	handler, closeAPI := newAPI(database, &config.Config{Kratos: testKratos(), DataDir: dir, Telegram: config.TelegramConfig{Backend: "fake"}}, nil, run)
 	t.Cleanup(func() { _ = closeAPI() })
 	call := func(method, path, body string, cookie *http.Cookie, want int) *httptest.ResponseRecorder {
 		t.Helper()
@@ -70,11 +70,9 @@ func testAdminQRLogin(t *testing.T, database *db.DB) {
 		}
 		return out
 	}
-	const credentials = `{"username":"owner","password":"long-test-password"}`
-	owner := call("POST", "/api/setup/admin", credentials, nil, 201).Result().Cookies()[0]
-	other := call("POST", "/api/auth/login", credentials, nil, 200).Result().Cookies()[0]
-	call("POST", "/api/admin/users", `{"username":"friend","password":"other-long-password","role":"user"}`, owner, 201)
-	friend := call("POST", "/api/auth/login", `{"username":"friend","password":"other-long-password"}`, nil, 200).Result().Cookies()[0]
+	owner := signIn(t, handler, "owner", "admin")
+	other := signIn(t, handler, "owner", "admin")
+	friend := signIn(t, handler, "friend", "user")
 	const adminPath = "/api/admin/accounts/qr"
 	const selfPath = "/api/me/accounts/qr"
 	call("POST", adminPath, "{}", nil, 401)

@@ -5,12 +5,10 @@ import (
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/sha256"
-	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -69,7 +67,7 @@ func (k s3TestKey) sign(r *http.Request, payload string) {
 
 func TestS3Credentials(t *testing.T) {
 	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
-		handler, closeAPI := New(database, &config.Config{DataDir: t.TempDir(), Telegram: config.TelegramConfig{Backend: "fake"}}, nil)
+		handler, closeAPI := New(database, &config.Config{Kratos: testKratos(), DataDir: t.TempDir(), Telegram: config.TelegramConfig{Backend: "fake"}}, nil)
 		t.Cleanup(func() { _ = closeAPI() })
 		call := func(method, path, body string, cookie *http.Cookie, want int) *httptest.ResponseRecorder {
 			t.Helper()
@@ -80,11 +78,9 @@ func TestS3Credentials(t *testing.T) {
 			}
 			return s3Expect(t, handler, req, want)
 		}
-		admin := call("POST", "/api/setup/admin", `{"username":"owner","password":"long-test-password"}`, nil, 201).Result().Cookies()[0]
-		call("POST", "/api/admin/users", `{"username":"other","password":"other-test-password","role":"user"}`, admin, 201)
-		other := call("POST", "/api/auth/login", `{"username":"other","password":"other-test-password"}`, nil, 200).Result().Cookies()[0]
-		call("POST", "/api/auth/s3-credentials", `{"label":"rclone","password":"invalid"}`, admin, 403)
-		out := call("POST", "/api/auth/s3-credentials", `{"label":"rclone","password":"long-test-password"}`, admin, 201)
+		admin := signIn(t, handler, "owner", "admin")
+		other := signIn(t, handler, "other", "user")
+		out := call("POST", "/api/auth/s3-credentials", `{"label":"rclone"}`, admin, 201)
 		var key s3TestKey
 		if err := json.Unmarshal(out.Body.Bytes(), &key); err != nil || key.ID == "" || key.Secret == "" {
 			t.Fatalf("credential response missing fields: %v", err)
@@ -110,22 +106,6 @@ func TestS3Credentials(t *testing.T) {
 		}
 		call("DELETE", "/api/auth/s3-credentials/"+key.ID, "", admin, 204)
 		s3Expect(t, handler, req, 403)
-
-		out = call("POST", "/api/auth/s3-credentials", `{"label":"pre-totp","password":"long-test-password"}`, admin, 201)
-		if err := json.Unmarshal(out.Body.Bytes(), &key); err != nil {
-			t.Fatal(err)
-		}
-		key.sign(req, "")
-		now := time.Now()
-		secret := []byte("s3-test-totp-phrase!!")
-		encoded := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(secret)
-		call("POST", "/api/auth/totp", fmt.Sprintf(`{"password":"long-test-password","secret":%q,"code":%q}`,
-			encoded, webDAVTestCode(secret, now)), admin, 204)
-		s3Expect(t, handler, req, 403)
-		call("POST", "/api/auth/s3-credentials", `{"label":"totp","password":"long-test-password"}`, admin, 403)
-		withCode := fmt.Sprintf(`{"label":"totp","password":"long-test-password","totp_code":%q}`, webDAVTestCode(secret, now.Add(30*time.Second)))
-		call("POST", "/api/auth/s3-credentials", withCode, admin, 201)
-		call("POST", "/api/auth/app-passwords", withCode, admin, 403)
 	})
 }
 
@@ -154,7 +134,7 @@ func newS3Fixture(t *testing.T, database *db.DB) s3Fixture {
 func newS3FixtureSpool(t *testing.T, database *db.DB, spool bool) s3Fixture {
 	t.Helper()
 	dir := t.TempDir()
-	cfg := &config.Config{DataDir: dir, Telegram: config.TelegramConfig{Backend: "fake"},
+	cfg := &config.Config{Kratos: testKratos(), DataDir: dir, Telegram: config.TelegramConfig{Backend: "fake"},
 		Crypto: config.CryptoConfig{KeyFile: filepath.Join(dir, "master.key")},
 		Spool:  config.SpoolConfig{Enabled: spool, Dir: dir, MaxBytes: 24 << 20}}
 	handler, stop := New(database, cfg, nil)
@@ -168,7 +148,7 @@ func newS3FixtureSpool(t *testing.T, database *db.DB, spool bool) s3Fixture {
 		}
 		return s3Expect(t, handler, r, want)
 	}
-	cookie = call("/api/setup/admin", `{"username":"owner","password":"long-test-password"}`, 201).Result().Cookies()[0]
+	cookie = signIn(t, handler, "owner", "admin")
 	call("/api/setup/encryption", `{"passphrase":"test-only-vault-passphrase"}`, 200)
 	call("/api/admin/accounts", `{"kind":"bot","token":"offline-test-token","label":"Dev"}`, 201)
 	call("/api/admin/channels", `{"owner_user_id":"1","telegram_id":100}`, 201)
@@ -185,7 +165,7 @@ func newS3FixtureSpool(t *testing.T, database *db.DB, spool bool) s3Fixture {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	out := call("/api/auth/s3-credentials", `{"label":"rclone","password":"long-test-password"}`, 201)
+	out := call("/api/auth/s3-credentials", `{"label":"rclone"}`, 201)
 	var key s3TestKey
 	if err := json.Unmarshal(out.Body.Bytes(), &key); err != nil {
 		t.Fatal(err)

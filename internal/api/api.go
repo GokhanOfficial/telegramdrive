@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	tgcrypto "github.com/GokhanOfficial/telegramdrive/internal/crypto"
 	"github.com/GokhanOfficial/telegramdrive/internal/db"
 	"github.com/GokhanOfficial/telegramdrive/internal/jobs"
+	"github.com/GokhanOfficial/telegramdrive/internal/kratos"
 	"github.com/GokhanOfficial/telegramdrive/internal/tg"
 	"github.com/GokhanOfficial/telegramdrive/internal/tg/gotd"
 )
@@ -48,7 +50,6 @@ type server struct {
 	qrRun         qrRunner
 	vaultMu       sync.Mutex
 	config        *config.Config
-	totpKeyFile   string
 	jobs          *jobs.Queue
 	db            *db.DB
 	crypto        config.CryptoConfig
@@ -69,7 +70,8 @@ type server struct {
 	spool         uploadSpool
 	s3Requests    chan struct{}
 	multipart     s3Multipart
-	oidc          *oidcManager
+	sessions      *kratos.Sessions
+	inviteMu      sync.Mutex
 
 	downloadCache *chunkcache.Cache
 	pieceBuffers  chan *pieceBuffers
@@ -80,14 +82,13 @@ func New(database *db.DB, cfg *config.Config, logger *slog.Logger) (http.Handler
 }
 
 func newAPI(database *db.DB, cfg *config.Config, logger *slog.Logger, runQR qrRunner) (http.Handler, func() error) {
-	s := &server{db: database, qrRun: runQR, qrLogins: make(map[string]*qrLogin), activeParts: make(map[int64]int), phoneLogins: make(map[string]*phoneLogin), config: cfg, crypto: cfg.Crypto, logins: make(map[string]loginWindow), passwordWork: make(chan struct{}, 2), oidc: newOIDCManager(),
+	s := &server{db: database, qrRun: runQR, qrLogins: make(map[string]*qrLogin), activeParts: make(map[int64]int), phoneLogins: make(map[string]*phoneLogin), config: cfg, crypto: cfg.Crypto, logins: make(map[string]loginWindow), passwordWork: make(chan struct{}, 2), sessions: kratos.NewSessions(kratos.NewClient(cfg.Kratos.InternalURL), nil),
 		forget: func(tg.AccountID) {}, closeStorage: func() error { return nil }}
 	var streamID [16]byte
 	rand.Read(streamID[:])
 	s.streamOwner = "protocol:" + hex.EncodeToString(streamID[:])
 	s.spool.config = cfg.Spool
 	s.s3Requests = make(chan struct{}, 16)
-	s.totpKeyFile = filepath.Join(cfg.DataDir, "totp.key")
 	if cfg.DownloadCache.MaxBytes > 0 {
 		cache, err := chunkcache.Open(filepath.Join(cfg.DataDir, "download-cache"),
 			cfg.DownloadCache.MaxBytes, cfg.DownloadCache.MinFreeBytes)
@@ -126,16 +127,10 @@ func newAPI(database *db.DB, cfg *config.Config, logger *slog.Logger, runQR qrRu
 		_, _ = io.WriteString(w, "ok")
 	})
 	mux.HandleFunc("GET /api/setup", s.setupStatus)
-	mux.HandleFunc("POST /api/setup/admin", s.bootstrap)
-	mux.HandleFunc("GET /api/setup/oidc-pending", s.oidcPendingSetupStatus)
-	mux.HandleFunc("POST /api/setup/oidc-admin", s.bootstrapOIDC)
 	mux.HandleFunc("POST /api/setup/encryption", s.authenticated(administrator(s.configureEncryption)))
 	mux.HandleFunc("POST /api/admin/unlock", s.authenticated(administrator(s.unlock)))
 	mux.HandleFunc("PATCH /api/admin/vault", s.authenticated(administrator(s.rewrapVault)))
-	mux.HandleFunc("GET /api/auth/providers", s.authProviders)
-	mux.HandleFunc("GET /api/auth/oidc/login", s.oidcLogin)
-	mux.HandleFunc("GET /api/auth/oidc/callback", s.oidcCallback)
-	mux.HandleFunc("POST /api/auth/login", s.login)
+	mux.HandleFunc("GET /api/auth/config", s.authConfig)
 	mux.HandleFunc("GET /api/invites/{token}", s.inspectInvite)
 	mux.HandleFunc("POST /api/invites/{token}/accept", s.acceptInvite)
 	mux.HandleFunc("GET /api/admin/invites", s.authenticated(administrator(s.adminInvites)))
@@ -146,8 +141,6 @@ func newAPI(database *db.DB, cfg *config.Config, logger *slog.Logger, runQR qrRu
 	mux.HandleFunc("GET /api/me/storage/files", s.authenticated(s.storageFiles))
 	mux.HandleFunc("GET /api/me/storage/bandwidth", s.authenticated(s.storageBandwidth))
 	mux.HandleFunc("PATCH /api/auth/me", s.authenticated(s.updateMe))
-	mux.HandleFunc("POST /api/auth/password", s.authenticated(s.changePassword))
-	mux.HandleFunc("POST /api/auth/totp", s.authenticated(s.updateTOTP))
 	mux.HandleFunc("POST /api/auth/logout", s.authenticated(s.logout))
 	s.credentialRoutes(mux, "/api/auth/app-passwords", webDAVPassword)
 	s.credentialRoutes(mux, "/api/auth/s3-credentials", s3AccessKey)
@@ -224,9 +217,16 @@ func newAPI(database *db.DB, cfg *config.Config, logger *slog.Logger, runQR qrRu
 	mux.HandleFunc("PATCH /api/me/channels/{id}", s.authenticated(s.updateChannel))
 	mux.HandleFunc("DELETE /api/me/channels/{id}", s.authenticated(s.deleteChannel))
 	mux.HandleFunc("GET /api/admin/users", s.authenticated(administrator(s.listUsers)))
-	mux.HandleFunc("POST /api/admin/users", s.authenticated(administrator(s.createUser)))
 	mux.HandleFunc("PATCH /api/admin/users/{id}", s.authenticated(administrator(s.updateUser)))
 	mux.HandleFunc("DELETE /api/admin/users/{id}", s.authenticated(administrator(s.deleteUser)))
+	// The session cookie is shared with sibling subdomains when Kratos is
+	// central, and SameSite treats those as same-site. Compare origins instead.
+	crossOrigin := http.NewCrossOriginProtection()
+	authPath := cfg.Kratos.ProxyPath()
+	var authProxy http.Handler
+	if authPath != "" {
+		authProxy = s.kratosProxy(authPath)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -236,6 +236,14 @@ func newAPI(database *db.DB, cfg *config.Config, logger *slog.Logger, runQR qrRu
 			}
 			if isS3Path(r.URL.EscapedPath()) {
 				s.serveS3(w, r)
+				return
+			}
+			if err := crossOrigin.Check(r); err != nil {
+				problem(w, http.StatusForbidden, "csrf", "Cross-origin request refused")
+				return
+			}
+			if authProxy != nil && strings.HasPrefix(r.URL.Path, authPath+"/") {
+				authProxy.ServeHTTP(w, r)
 				return
 			}
 			switch r.Method {

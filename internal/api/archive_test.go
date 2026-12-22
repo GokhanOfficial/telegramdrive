@@ -125,7 +125,7 @@ func TestArchiveHTTP(t *testing.T) {
 		} {
 			phase1Request(t, h, c, "GET", target+"/entry"+tc.query, "", tc.status, tc.code)
 		}
-		other := storageOtherUser(t, h, c)
+		other := signIn(t, h, "other", "user")
 		nonZIP := strings.TrimSuffix(uploadPreviewFile(t, database, h, c, "bad.zip", "", []byte("not zip")), "/content") + "/archive"
 		dir := storageNode(t, database, 1, nil, "folder", "dir", "", 0, false, time.Now().UTC())
 		empty := storageNode(t, database, 1, nil, "empty.zip", "file", "", 0, false, time.Now().UTC())

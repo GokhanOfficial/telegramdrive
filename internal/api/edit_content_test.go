@@ -77,7 +77,7 @@ func TestEditContentFailures(t *testing.T) {
 			phase1Request(t, h, c, "PUT", "/api/nodes/"+id+"/content", "", 400, "invalid_id")
 		}
 		phase1Request(t, h, nil, "PUT", path, "", 401, "unauthenticated")
-		phase1Request(t, h, storageOtherUser(t, h, c), "PUT", path, "", 404, "not_found")
+		phase1Request(t, h, signIn(t, h, "other", "user"), "PUT", path, "", 404, "not_found")
 		phase1Request(t, h, c, "PUT", "/api/nodes/99999/content", "", 404, "not_found")
 		dir := storageNode(t, database, 1, nil, "folder", "dir", "", 0, false, time.Now().UTC())
 		phase1Request(t, h, c, "PUT", fmt.Sprintf("/api/nodes/%d/content", dir), "", 400, "invalid_request")

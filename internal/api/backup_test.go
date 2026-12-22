@@ -77,8 +77,8 @@ func testPostgresBackupJobRestores(t *testing.T, admin *pgx.Conn, baseDSN, sslMo
 		t.Fatalf("open backup source: %v", err)
 	}
 	t.Cleanup(func() { _ = source.Close() })
-	if _, err := source.ExecContext(ctx, `INSERT INTO users (username, password_hash, role, created_at)
-		VALUES ('backup-owner', 'fixture-hash', 'admin', CURRENT_TIMESTAMP)`); err != nil {
+	if _, err := source.ExecContext(ctx, `INSERT INTO users (username, role, created_at)
+		VALUES ('backup-owner', 'admin', CURRENT_TIMESTAMP)`); err != nil {
 		t.Fatalf("seed backup source: %v", err)
 	}
 

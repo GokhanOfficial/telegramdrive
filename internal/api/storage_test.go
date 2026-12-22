@@ -27,14 +27,6 @@ func storageGet(t *testing.T, handler http.Handler, cookie *http.Cookie, path st
 	}
 }
 
-func storageOtherUser(t *testing.T, h http.Handler, owner *http.Cookie) *http.Cookie {
-	t.Helper()
-	phase1Request(t, h, owner, "POST", "/api/admin/users",
-		`{"username":"other","password":"other-test-password","role":"user"}`, 201, "")
-	return phase1Request(t, h, nil, "POST", "/api/auth/login",
-		`{"username":"other","password":"other-test-password"}`, 200, "").Result().Cookies()[0]
-}
-
 func storageNode(t *testing.T, database *db.DB, owner int, parent *int64, name, kind, mime string, size int64, encrypted bool, created time.Time) int64 {
 	t.Helper()
 	var uid [16]byte
@@ -58,7 +50,7 @@ type testStorageUsage struct {
 func TestStorageSummary(t *testing.T) {
 	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
 		h, owner := phase1API(t, database, &config.Config{})
-		other := storageOtherUser(t, h, owner)
+		other := signIn(t, h, "other", "user")
 		now := time.Now().UTC()
 		month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
 		add := func(parent *int64, name, kind, mime string, size int64, encrypted bool, created time.Time) int64 {
@@ -159,7 +151,7 @@ func TestStorageSummary(t *testing.T) {
 func TestStorageFiles(t *testing.T) {
 	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
 		h, owner := phase1API(t, database, &config.Config{})
-		other := storageOtherUser(t, h, owner)
+		other := signIn(t, h, "other", "user")
 		now := time.Now().UTC()
 		add := func(parent *int64, name, kind, mime string, size int64) int64 {
 			return storageNode(t, database, 1, parent, name, kind, mime, size, false, now)
@@ -300,7 +292,7 @@ func TestStorageBandwidthRollsBackOnDailyWriteFailure(t *testing.T) {
 func TestStorageBandwidth(t *testing.T) {
 	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
 		h, owner := previewAPI(t, database)
-		other := storageOtherUser(t, h, owner)
+		other := signIn(t, h, "other", "user")
 		now := time.Now().UTC()
 		today := now.Format(time.DateOnly)
 		// Existing totals can predate the daily migration.

@@ -154,10 +154,7 @@ func TestWebBandwidth(t *testing.T) {
 		wantDownloaded += 2 * parallelDownloads
 		meBandwidth(t, handler, admin).check(t, 13, wantDownloaded)
 
-		phase1Request(t, handler, admin, "POST", "/api/admin/users",
-			`{"username":"other","password":"other-test-password","role":"user"}`, 201, "")
-		other := phase1Request(t, handler, nil, "POST", "/api/auth/login",
-			`{"username":"other","password":"other-test-password"}`, 200, "").Result().Cookies()[0]
+		other := signIn(t, handler, "other", "user")
 		meBandwidth(t, handler, other).check(t, 0, 0)
 		phase1Request(t, handler, other, "GET", "/api/admin/users", "", 403, "")
 		out := phase1Request(t, handler, admin, "GET", "/api/admin/users", "", 200, "")
@@ -180,10 +177,9 @@ func TestProtocolBandwidth(t *testing.T) {
 	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
 		f := newS3Fixture(t, database)
 		t.Cleanup(func() { _ = f.stop() })
-		admin := phase1Request(t, f.handler, nil, "POST", "/api/auth/login",
-			`{"username":"owner","password":"long-test-password"}`, 200, "").Result().Cookies()[0]
+		admin := signIn(t, f.handler, "owner", "admin")
 		out := phase1Request(t, f.handler, admin, "POST", "/api/auth/app-passwords",
-			`{"label":"bandwidth-test","password":"long-test-password"}`, 201, "")
+			`{"label":"bandwidth-test"}`, 201, "")
 		var credential struct{ Password string }
 		if err := json.Unmarshal(out.Body.Bytes(), &credential); err != nil || credential.Password == "" {
 			t.Fatalf("invalid app-password response: %v", err)

@@ -154,7 +154,7 @@ func TestCheckConflicts(t *testing.T) {
 		innerID := storageNode(t, database, 1, &dirID, "inner.txt", "file", "text/plain", 7, false, now)
 		trashedID := storageNode(t, database, 1, nil, "old.txt", "file", "", 3, false, now)
 		phase1SQL(t, database, "UPDATE nodes SET trashed_at = ? WHERE id = ?", now, trashedID)
-		storageOtherUser(t, h, owner)
+		signIn(t, h, "other", "user")
 		storageNode(t, database, 2, nil, "mine.txt", "file", "", 9, false, now)
 
 		// Matching files and dirs at the root, sorted by name.
@@ -533,7 +533,7 @@ func TestConflictMigrationPurgeReplaced(t *testing.T) {
 		now := time.Now().UTC()
 		uid := strings.Repeat("ab", 16)
 		if _, err := d.ExecContext(ctx, d.Rebind(
-			`INSERT INTO users (username, password_hash, created_at) VALUES ('purge-check', 'x', ?)`), now); err != nil {
+			`INSERT INTO users (username, created_at) VALUES ('purge-check', ?)`), now); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := d.ExecContext(ctx, d.Rebind(`INSERT INTO upload_sessions

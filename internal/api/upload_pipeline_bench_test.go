@@ -67,7 +67,7 @@ func BenchmarkUploadStreamPieces(b *testing.B) {
 				s.crypto.RequireUnlock, s.unlockedKey = true, &key
 			}
 			for _, q := range []string{
-				"INSERT INTO users (username,password_hash,created_at) VALUES ('owner','unused',?)",
+				"INSERT INTO users (username,created_at) VALUES ('owner',?)",
 				"INSERT INTO accounts (kind,owner_user_id,created_at) VALUES ('bot',1,?)",
 				"INSERT INTO channels (telegram_id,owner_user_id,is_vault_published,created_at) VALUES (100,1,TRUE,?)",
 			} {

@@ -1,9 +1,7 @@
 package main
 
 import (
-	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -14,34 +12,33 @@ import (
 
 func newAdminCmd() *cobra.Command {
 	admin := &cobra.Command{Use: "admin", Short: "Manage an existing drive database locally"}
-	var configPath, passwordFile string
-	reset := &cobra.Command{Use: "reset-password USERNAME", Short: "Reset a drive user's password and revoke sessions", Args: cobra.ExactArgs(1)}
-	reset.RunE = func(cmd *cobra.Command, args []string) error {
-		if passwordFile == "" {
-			return errors.New("--password-file is required")
-		}
-		cfg, err := config.Load(configPath)
-		if err != nil {
-			return err
-		}
-		password, err := readRecoverySecret(passwordFile)
-		if err != nil {
-			return err
-		}
-		defer clear(password)
-		d, err := db.Open(cmd.Context(), cfg.Database.Driver, cfg.Database.DSN)
-		if err != nil {
-			return err
-		}
-		defer d.Close()
-		if err := api.ResetPassword(cmd.Context(), d, args[0], strings.TrimSuffix(strings.TrimSuffix(string(password), "\n"), "\r")); err != nil {
-			return err
-		}
-		fmt.Fprintln(cmd.OutOrStdout(), "Password reset and existing sessions revoked")
-		return nil
+	var configPath string
+	link := &cobra.Command{
+		Use:   "link-user USERNAME IDENTITY_ID",
+		Short: "Let a Kratos identity sign in as an existing drive user, and enable that user",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := config.Load(configPath)
+			if err != nil {
+				return err
+			}
+			d, err := db.Open(cmd.Context(), cfg.Database.Driver, cfg.Database.DSN)
+			if err != nil {
+				return err
+			}
+			defer d.Close()
+			previous, err := api.LinkUser(cmd.Context(), d, args[0], args[1])
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "User %q now signs in with identity %s\n", args[0], args[1])
+			if previous != "" {
+				fmt.Fprintf(cmd.OutOrStdout(), "User %q used this identity before and can no longer sign in\n", previous)
+			}
+			return nil
+		},
 	}
-	reset.Flags().StringVarP(&configPath, "config", "c", "", "path to a YAML config file")
-	reset.Flags().StringVar(&passwordFile, "password-file", "", "file containing the new password")
-	admin.AddCommand(reset)
+	link.Flags().StringVarP(&configPath, "config", "c", "", "path to a YAML config file")
+	admin.AddCommand(link)
 	return admin
 }

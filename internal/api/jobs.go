@@ -293,10 +293,7 @@ func (s *server) expireUploads(ctx context.Context, _ *jobs.Job) error {
 			(SELECT id FROM upload_sessions WHERE state = 'completed' AND expires_at <= ?)`), now); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, s.db.Rebind("DELETE FROM upload_sessions WHERE state = 'completed' AND expires_at <= ?"), now); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, s.db.Rebind("DELETE FROM sessions WHERE expires_at <= ?"), now)
+		_, err := tx.ExecContext(ctx, s.db.Rebind("DELETE FROM upload_sessions WHERE state = 'completed' AND expires_at <= ?"), now)
 		return err
 	}); err != nil {
 		return err

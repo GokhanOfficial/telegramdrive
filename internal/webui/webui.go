@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"mime"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 	"time"
@@ -56,12 +57,21 @@ func IsReserved(escapedPath string) bool {
 
 // Handler serves GET and HEAD requests for non-reserved paths from assets
 // (files as-is, anything else as index.html for client-side routing) and
-// passes every other request to next unchanged.
-func Handler(next http.Handler, assets fs.FS) http.Handler {
+// passes every other request to next unchanged. kratosURL is where the browser
+// reaches Kratos: a path that next serves, or another origin the page may
+// connect to.
+func Handler(next http.Handler, assets fs.FS, kratosURL string) http.Handler {
+	policy := contentSecurityPolicy
+	kratosPath := ""
+	if strings.HasPrefix(kratosURL, "/") {
+		kratosPath = kratosURL + "/"
+	} else if u, err := url.Parse(kratosURL); err == nil && u.Host != "" {
+		policy = strings.Replace(policy, "connect-src 'self'", "connect-src 'self' "+u.Scheme+"://"+u.Host, 1)
+	}
 	index, _ := fs.ReadFile(assets, "index.html")
 	started := time.Now()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if IsReserved(r.URL.EscapedPath()) || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
+		if IsReserved(r.URL.EscapedPath()) || (kratosPath != "" && strings.HasPrefix(r.URL.Path, kratosPath)) || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -96,7 +106,7 @@ func Handler(next http.Handler, assets fs.FS) http.Handler {
 			}
 		}
 
-		h.Set("Content-Security-Policy", contentSecurityPolicy)
+		h.Set("Content-Security-Policy", policy)
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Cache-Control", "no-cache")
 		h.Set("Content-Type", "text/html; charset=utf-8")

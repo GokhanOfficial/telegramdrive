@@ -103,6 +103,9 @@ func newHandler() http.Handler {
 // serve runs the HTTP server until ctx is cancelled, then shuts it down
 // gracefully.
 func serve(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
+	if err := cfg.Kratos.Require(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0700); err != nil {
 		return fmt.Errorf("create data directory: %w", err)
 	}
@@ -118,7 +121,7 @@ func serve(ctx context.Context, logger *slog.Logger, cfg *config.Config) error {
 	handler, closeStorage := api.New(database, cfg, logger)
 	defer closeStorage()
 	srv := &http.Server{
-		Handler:           webui.Handler(handler, web.Dist()),
+		Handler:           webui.Handler(handler, web.Dist(), cfg.Kratos.PublicURL),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       90 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return ctx },

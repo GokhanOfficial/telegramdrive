@@ -20,8 +20,6 @@ import (
 	"github.com/GokhanOfficial/telegramdrive/internal/tg"
 )
 
-const phase1Password = "long-test-password"
-
 func phase1Request(t *testing.T, handler http.Handler, cookie *http.Cookie, method, path, body string, status int, code string) *httptest.ResponseRecorder {
 	t.Helper()
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -41,14 +39,13 @@ func phase1API(t *testing.T, database *db.DB, cfg *config.Config) (http.Handler,
 	t.Helper()
 	cfg.DataDir = t.TempDir()
 	cfg.Telegram.Backend = "fake"
+	cfg.Kratos = testKratos()
 	if cfg.Crypto.RequireUnlock {
 		cfg.Crypto.KeyFile = cfg.DataDir + "/master.key"
 	}
 	handler, closeAPI := New(database, cfg, nil)
 	t.Cleanup(func() { _ = closeAPI() })
-	admin := phase1Request(t, handler, nil, "POST", "/api/setup/admin",
-		`{"username":"owner","password":"`+phase1Password+`"}`, 201, "").Result().Cookies()[0]
-	return handler, admin
+	return handler, signIn(t, handler, "owner", "admin")
 }
 
 func phase1SQL(t *testing.T, database *db.DB, query string, args ...any) {
@@ -56,83 +53,6 @@ func phase1SQL(t *testing.T, database *db.DB, query string, args ...any) {
 	if _, err := database.ExecContext(t.Context(), database.Rebind(query), args...); err != nil {
 		t.Fatal(err)
 	}
-}
-
-func TestPhase1ChangePassword(t *testing.T) {
-	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
-		handler, admin := phase1API(t, database, &config.Config{})
-		last := phase1Request(t, handler, nil, "POST", "/api/auth/login",
-			`{"username":"owner","password":"`+phase1Password+`"}`, 200, "")
-		if !strings.Contains(last.Body.String(), `"has_password":true`) {
-			t.Errorf("missing password status in login response: %s", last.Body)
-		}
-		other := last.Result().Cookies()[0]
-		phase1Request(t, handler, admin, "POST", "/api/auth/app-passwords", `{"label":"dav","password":"`+phase1Password+`"}`, 201, "")
-		now := time.Now().UTC()
-		phase1SQL(t, database, "INSERT INTO s3_credentials (id,user_id,label,secret_enc,created_at) VALUES ('access',1,'s3',?,?)", []byte{1}, now)
-
-		const path = "/api/auth/password"
-		const next = "new-long-test-password"
-		change := func(current, password, code string, status int, errCode string) {
-			t.Helper()
-			phase1Request(t, handler, admin, "POST", path,
-				fmt.Sprintf(`{"current_password":%q,"new_password":%q,"totp_code":%q}`, current, password, code), status, errCode)
-		}
-		change(phase1Password, "short", "", 400, "invalid_password")
-		change("wrong-password", next, "", 403, "invalid_credentials")
-		change(phase1Password, next, "", 204, "")
-		phase1Request(t, handler, admin, "GET", "/api/auth/me", "", 200, "")
-		phase1Request(t, handler, other, "GET", "/api/auth/me", "", 401, "unauthenticated")
-		phase1Request(t, handler, nil, "POST", "/api/auth/login", `{"username":"owner","password":"`+phase1Password+`"}`, 401, "invalid_credentials")
-		phase1Request(t, handler, nil, "POST", "/api/auth/login", `{"username":"owner","password":"`+next+`"}`, 200, "")
-		for _, table := range []string{"application_passwords", "s3_credentials"} {
-			var count int
-			if err := database.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+table).Scan(&count); err != nil || count != 0 {
-				t.Fatalf("%s: count %d, error %v", table, count, err)
-			}
-		}
-
-		phase1SQL(t, database, "UPDATE users SET password_hash = '' WHERE id = 1")
-		w := phase1Request(t, handler, admin, "GET", "/api/auth/me", "", 200, "")
-		if !strings.Contains(w.Body.String(), `"has_password":false`) {
-			t.Errorf("missing OIDC-only password status: %s", w.Body)
-		}
-		change(phase1Password, next, "", 400, "password_not_set")
-	})
-}
-
-func TestPhase1ChangePasswordRequiresUnusedTOTP(t *testing.T) {
-	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
-		handler, admin := phase1API(t, database, &config.Config{})
-		secret := []byte("01234567890123456789")
-		at := time.Now()
-		enrollment := webDAVTestCode(secret, at)
-		code := webDAVTestCode(secret, at.Add(30*time.Second))
-		phase1Request(t, handler, admin, "POST", "/api/auth/totp",
-			fmt.Sprintf(`{"password":%q,"secret":"GAYTEMZUGU3DOOBZGAYTEMZUGU3DOOBZ","code":%q}`, phase1Password, enrollment), 204, "")
-		change := func(current, password, code string, status int, errCode string) {
-			t.Helper()
-			phase1Request(t, handler, admin, "POST", "/api/auth/password",
-				fmt.Sprintf(`{"current_password":%q,"new_password":%q,"totp_code":%q}`, current, password, code), status, errCode)
-		}
-		const next = "new-long-test-password"
-		change(phase1Password, next, "", 401, "totp_required")
-		change(phase1Password, next, "invalid", 403, "invalid_totp")
-		change(phase1Password, next, enrollment, 403, "invalid_totp")
-		change(phase1Password, next, code, 204, "")
-		change(next, phase1Password, code, 403, "invalid_totp")
-	})
-}
-
-func TestPhase1PasswordLoginPolicy(t *testing.T) {
-	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
-		cfg := &config.Config{}
-		cfg.OIDC.Enabled = true
-		cfg.OIDC.DisablePasswordLogin = true
-		handler, admin := phase1API(t, database, cfg)
-		phase1Request(t, handler, admin, "POST", "/api/auth/password",
-			`{"current_password":"long-test-password","new_password":"new-long-test-password"}`, 403, "password_login_disabled")
-	})
 }
 
 func TestPhase1MeVaultStatus(t *testing.T) {
@@ -263,8 +183,7 @@ func TestPhase1DeleteUser(t *testing.T) {
 		remove("bad", 400, "invalid_id")
 		remove("1", 400, "cannot_delete_self")
 		remove("2", 404, "not_found")
-		phase1Request(t, handler, admin, "POST", "/api/admin/users", `{"username":"other","password":"other-test-password","role":"user"}`, 201, "")
-		cookie := phase1Request(t, handler, nil, "POST", "/api/auth/login", `{"username":"other","password":"other-test-password"}`, 200, "").Result().Cookies()[0]
+		cookie := signIn(t, handler, "other", "user")
 		phase1Request(t, handler, cookie, "DELETE", "/api/admin/users/1", "", 403, "forbidden")
 		phase1Request(t, handler, cookie, "POST", "/api/nodes", `{"parent_id":"0","name":"Real top-level folder"}`, 201, "")
 		remove("2", 409, "user_in_use")
@@ -286,12 +205,16 @@ func TestPhase1DeleteUser(t *testing.T) {
 		phase1SQL(t, database, "INSERT INTO invites (token_hash,role,created_at,expires_at,used_by) VALUES ('used','user',?,?,2)", now, now.Add(time.Hour))
 		phase1SQL(t, database, "INSERT INTO user_oidc_identities (user_id,issuer,subject,created_at) VALUES (2,'test','subject',?)", now)
 		remove("2", 204, "")
-		phase1Request(t, handler, cookie, "GET", "/api/auth/me", "", 401, "unauthenticated")
 		for _, table := range []string{"upload_parts", "upload_sessions", "invites", "user_oidc_identities"} {
 			var count int
 			if err := database.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM "+table).Scan(&count); err != nil || count != 0 {
 				t.Fatalf("%s: count %d, error %v", table, count, err)
 			}
+		}
+		// The identity still exists at Kratos, so it starts over with an empty
+		// account. Disabling is what keeps somebody out.
+		if me := meOf(t, handler, cookie); me.ID != "3" {
+			t.Fatalf("after deletion: %+v", me)
 		}
 		remove("2", 404, "not_found")
 	})

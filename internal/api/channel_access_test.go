@@ -61,7 +61,7 @@ func testChannelAccessCheckAndReporting(t *testing.T, database *db.DB) {
 		titles:  map[int64]string{555: "Storage Vault"},
 	}
 
-	handler, closeAPI := newAPI(database, &config.Config{DataDir: dir, Telegram: config.TelegramConfig{Backend: "fake"}}, nil, nil)
+	handler, closeAPI := newAPI(database, &config.Config{Kratos: testKratos(), DataDir: dir, Telegram: config.TelegramConfig{Backend: "fake"}}, nil, nil)
 	t.Cleanup(func() { _ = closeAPI() })
 	call := func(h http.Handler, method, path, body string, cookie *http.Cookie, want int) *httptest.ResponseRecorder {
 		t.Helper()
@@ -79,16 +79,7 @@ func testChannelAccessCheckAndReporting(t *testing.T, database *db.DB) {
 	}
 
 	// Bootstrap admin user and encryption.
-	rec := call(handler, "POST", "/api/setup/admin", `{"username":"admin","password":"correct horse battery"}`, nil, 201)
-	var adminCookie *http.Cookie
-	for _, c := range rec.Result().Cookies() {
-		if c.Name == "tgd_session" {
-			adminCookie = c
-		}
-	}
-	if adminCookie == nil {
-		t.Fatal("missing admin session cookie")
-	}
+	adminCookie := signIn(t, handler, "admin", "admin")
 	call(handler, "POST", "/api/setup/encryption", `{"passphrase":null}`, adminCookie, 200)
 
 	// Add two bots with usernames directly in DB so we control exact usernames.
@@ -123,7 +114,7 @@ func testChannelAccessCheckAndReporting(t *testing.T, database *db.DB) {
 	var userAccts struct {
 		Accounts []accountStatus `json:"accounts"`
 	}
-	rec = call(handler, "GET", "/api/accounts", "", adminCookie, 200)
+	rec := call(handler, "GET", "/api/accounts", "", adminCookie, 200)
 	if err := json.Unmarshal(rec.Body.Bytes(), &userAccts); err != nil {
 		t.Fatal(err)
 	}

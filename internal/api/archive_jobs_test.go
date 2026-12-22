@@ -22,6 +22,7 @@ import (
 	"github.com/GokhanOfficial/telegramdrive/internal/config"
 	"github.com/GokhanOfficial/telegramdrive/internal/db"
 	"github.com/GokhanOfficial/telegramdrive/internal/db/dbtest"
+	"github.com/GokhanOfficial/telegramdrive/internal/kratos"
 	"github.com/GokhanOfficial/telegramdrive/internal/tg"
 )
 
@@ -90,8 +91,7 @@ func TestArchiveJobs(t *testing.T) {
 				t.Fatal(got.Body, mtime)
 			}
 		}
-		phase1Request(t, h, c, "POST", "/api/admin/users", `{"username":"other","password":"other-test-password","role":"user"}`, 201, "")
-		other := phase1Request(t, h, nil, "POST", "/api/auth/login", `{"username":"other","password":"other-test-password"}`, 200, "").Result().Cookies()[0]
+		other := signIn(t, h, "other", "user")
 		phase1Request(t, h, other, "GET", "/api/archive/jobs/"+z.ID, "", 404, "not_found")
 		phase1Request(t, h, other, "POST", "/api/archive/jobs/"+z.ID+"/cancel", "", 404, "not_found")
 		phase1Request(t, h, other, "POST", "/api/archive/extract", extract, 404, "not_found")
@@ -149,7 +149,8 @@ func TestArchiveJobs(t *testing.T) {
 			t.Fatal("encrypted extraction failed")
 		}
 		// Hold only this server's worker slot while testing queued jobs.
-		queuedServer := &server{db: database, config: &config.Config{DataDir: t.TempDir()}}
+		queuedServer := &server{db: database, config: &config.Config{DataDir: t.TempDir(), Kratos: testKratos()},
+			sessions: kratos.NewSessions(kratos.NewClient(sharedKratos().URL), nil)}
 		mux := http.NewServeMux()
 		stop := queuedServer.startArchives(mux)
 		defer stop()

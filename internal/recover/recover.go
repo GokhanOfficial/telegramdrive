@@ -336,8 +336,8 @@ func insert(ctx context.Context, d *db.DB, tx *sql.Tx, parts []*document, tops m
 	m := first.meta
 	now := time.Now().UTC()
 	var owner int64
-	err := tx.QueryRowContext(ctx, d.Rebind(`INSERT INTO users (username,password_hash,role,created_at,disabled_at)
-		VALUES (?, '', 'user', ?, ?) ON CONFLICT (username) DO UPDATE SET username = excluded.username RETURNING id`),
+	err := tx.QueryRowContext(ctx, d.Rebind(`INSERT INTO users (username,role,created_at,disabled_at)
+		VALUES (?, 'user', ?, ?) ON CONFLICT (username) DO UPDATE SET username = excluded.username RETURNING id`),
 		m.User, now, now).Scan(&owner)
 	if err != nil {
 		return err

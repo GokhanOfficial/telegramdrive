@@ -38,6 +38,7 @@ func testVaultRotationRecoversInactiveChannel(t *testing.T, driver, dsn string) 
 	keyFile := filepath.Join(dir, "master.key")
 	handler, closeStorage := New(source, &config.Config{
 		Crypto:  config.CryptoConfig{KeyFile: keyFile},
+		Kratos:  testKratos(),
 		DataDir: dir, Telegram: config.TelegramConfig{Backend: "fake"},
 	}, nil)
 	t.Cleanup(func() { _ = closeStorage() })
@@ -62,7 +63,7 @@ func testVaultRotationRecoversInactiveChannel(t *testing.T, driver, dsn string) 
 	const newPassphrase = "test-rotated-passphrase"
 	const telegramID = 100
 	const content = "encrypted test payload"
-	session = call("POST", "/api/setup/admin", `{"username":"owner","password":"long-test-password"}`, 201).Result().Cookies()[0]
+	session = signIn(t, handler, "owner", "admin")
 	call("POST", "/api/setup/encryption", fmt.Sprintf(`{"passphrase":%q}`, oldPassphrase), 200)
 	call("POST", "/api/admin/accounts", `{"kind":"bot","token":"offline-test-token","label":"Test"}`, 201)
 	registered := call("POST", "/api/admin/channels", fmt.Sprintf(`{"owner_user_id":"1","telegram_id":%d}`, telegramID), 201)

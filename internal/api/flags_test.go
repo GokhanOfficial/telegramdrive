@@ -105,7 +105,7 @@ func TestFlagCollections(t *testing.T) {
 func TestFlagValidationAndRollback(t *testing.T) {
 	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
 		h, c := phase1API(t, database, &config.Config{})
-		storageOtherUser(t, h, c)
+		signIn(t, h, "other", "user")
 		now := time.Now().UTC()
 		id := storageNode(t, database, 1, nil, "original", "file", "", 0, false, now)
 		other := storageNode(t, database, 2, nil, "foreign", "file", "", 0, false, now)

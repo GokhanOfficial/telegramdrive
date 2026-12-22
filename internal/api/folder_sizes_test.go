@@ -3,6 +3,7 @@ package api
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -11,12 +12,13 @@ import (
 	"github.com/GokhanOfficial/telegramdrive/internal/config"
 	"github.com/GokhanOfficial/telegramdrive/internal/db"
 	"github.com/GokhanOfficial/telegramdrive/internal/db/dbtest"
+	"github.com/GokhanOfficial/telegramdrive/internal/jobs"
 )
 
 func TestFolderSizes(t *testing.T) {
 	dbtest.ForEachDialect(t, func(t *testing.T, d *db.DB) {
 		ctx := t.Context()
-		s := &server{db: d, config: &config.Config{}}
+		s := &server{db: d, config: &config.Config{}, jobs: jobs.New(d, nil)}
 		now := time.Now().UTC()
 		phase1SQL(t, d, "INSERT INTO users(username,password_hash,created_at) VALUES ('one','',?),('two','',?)", now, now)
 		root := storageNode(t, d, 1, nil, "root", "dir", "", 0, false, now)
@@ -98,11 +100,17 @@ func TestFolderSizes(t *testing.T) {
 			t.Fatalf("descending: %+v", p)
 		}
 
+		// A file trashed on its own must not count toward its live parent.
+		loose := storageNode(t, d, 1, &root, "loose", "file", "", 7, false, now)
+		if err := d.InTx(ctx, func(tx *sql.Tx) error { return s.trashTree(ctx, tx, 1, loose, now) }); err != nil {
+			t.Fatal(err)
+		}
 		phase1SQL(t, d, "UPDATE nodes SET parent_id=? WHERE id=?", empty, nested)
 		phase1SQL(t, d, "DELETE FROM nodes WHERE id IN (?,?)", direct, missing)
 		check(1, root, 15)
 		run()
 		check(1, root, 0)
+		phase1SQL(t, d, "DELETE FROM nodes WHERE id=?", loose)
 		check(1, empty, 12)
 		confirmed := check(1, nested, 12)
 		if err := d.InTx(ctx, func(tx *sql.Tx) error { return s.trashTree(ctx, tx, 1, nested, now) }); err != nil {
@@ -118,6 +126,17 @@ func TestFolderSizes(t *testing.T) {
 		var trash struct{ Items []node }
 		if err := json.Unmarshal(w.Body.Bytes(), &trash); err != nil || len(trash.Items) != 1 || trash.Items[0].FolderSize == nil || *trash.Items[0].FolderSize != 12 || trash.Items[0].FolderSizeAt == nil || !trash.Items[0].FolderSizeAt.Equal(confirmed) {
 			t.Fatal(w.Body.String())
+		}
+
+		w = httptest.NewRecorder()
+		s.restoreNodes(w, httptest.NewRequest("POST", "/api/trash/restore", strings.NewReader(fmt.Sprintf(`{"ids":["%d"]}`, nested))), user{ID: "1"}, "")
+		if w.Code != 200 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		run()
+		check(1, empty, 12)
+		if !check(1, nested, 12).After(confirmed) {
+			t.Fatal("restored folder not recomputed")
 		}
 	})
 }

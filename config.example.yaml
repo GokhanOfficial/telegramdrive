@@ -68,21 +68,21 @@ memory:
   # Global memory budget for in-flight upload buffers in bytes (256 MiB, minimum 26 MiB).
   upload-buffer-bytes: 268435456
 
-oidc:
-  # Optional OpenID Connect (OIDC / SSO) authentication.
-  enabled: false
-  issuer: ""
-  client-id: ""
-  client-secret: ""
-  redirect-url: ""
-  display-name: "SSO"
-  scopes: "openid profile email"
-  auto-register: false
-  disable-password-login: false
-
-setup:
-  # Optional one-time setup token required to claim the first administrator account via OIDC.
-  token: ""
+kratos:
+  # Ory Kratos owns accounts, passwords, passkeys and browser sessions.
+  # The environment variables in parentheses override these values.
+  # How browsers reach the Kratos public API (KRATOS_PUBLIC_URL): a path on this
+  # origin, which the server forwards, or the URL of a central Kratos.
+  public-url: /_auth
+  # How this server reaches the Kratos public API (KRATOS_INTERNAL_URL).
+  internal-url: http://127.0.0.1:4433
+  # Optional account portal opened for security settings (PORTAL_SETTINGS_URL).
+  # Empty keeps them inside the app.
+  portal-settings-url: ""
+  # metadata_public.role that makes an identity an administrator (ADMIN_ROLE_NAME).
+  admin-role: admin
+  # Comma-separated verified addresses that are administrators too (ADMIN_EMAILS).
+  admin-emails: ""
 
 # Runtime settings set here are locked in the admin panel, except
 # folder-size-minutes, which only sets the default the panel can override.

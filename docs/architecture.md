@@ -11,7 +11,7 @@ Key design goals compared to existing Telegram-backed drives:
 | Large files (> 2,000 MiB) | Account router: split into ≤ 2,000 MiB bot parts by default, with Premium session support planned for 2,000–4,000 MiB parts (`8000 × 512 KiB`) once validated |
 | Upload throughput | Parallel Telegram parts, parallel 512 KiB pieces per part, multiple accounts rotated concurrently |
 | Disk exhaustion on pending uploads | Zero disk spool by default with backpressure from Telegram to the client; optional bounded spool with hard quota + free-space floor for non-seekable S3/WebDAV writes |
-| Authentication decoupled from Telegram | Built-in username/password (+ TOTP) and optional OIDC/SSO authentication; Telegram accounts are connected once by an administrator |
+| Authentication decoupled from Telegram | Ory Kratos (bundled or central) owns accounts and browser sessions; Telegram accounts are connected once by an administrator |
 | Orphaned channel messages | Durable trash retention and abandoned-upload cleanup jobs delete Telegram messages |
 | Database loss | Every Telegram document is self-describing (caption + encrypted header); `telegramdrive recover` rebuilds the SQLite index from Telegram channels alone |
 
@@ -26,7 +26,7 @@ Core capabilities:
 - SQLite (default, pure-Go WAL) and PostgreSQL (optional).
 - Durable, resumable job queue for all Telegram side effects.
 - Optional Linux on-disk download window cache (`download-cache.max-bytes`).
-- Multi-user with two roles (`admin`, `user`), invite links, per-user quotas, optional TOTP, and optional OIDC/SSO.
+- Multi-user with two roles (`admin`, `user`), invite links, per-user quotas, and Ory Kratos sign-in (passkeys, passwords, TOTP, recovery codes).
 
 Anti-goals (invariants the system must never violate):
 - Pending uploads must never fill the host disk.
@@ -45,7 +45,8 @@ Anti-goals (invariants the system must never violate):
 
 ```text
 browser / WebDAV / S3 ──▶  telegramdrive (Go, single binary)
-                           ├─ api        (chi router, sessions, OIDC, CSRF)
+                           ├─ api        (HTTP routes, Kratos sessions, CSRF)
+                           ├─ kratos     (whoami client, short session cache)
                            ├─ webui      (go:embed React SPA)
                            ├─ webdav     (/webdav/ Basic auth w/ app passwords)
                            ├─ s3         (/s3 path-style SigV4)
@@ -69,7 +70,7 @@ Package layout: `cmd/telegramdrive` (`serve`, `recover`, `admin`, `healthcheck`)
 Portable SQL only (`RETURNING`, `ON CONFLICT`), with dialect-specific migrations in `migrations/sqlite` and `migrations/postgres` managed by `goose`. SQLite uses pure-Go `modernc.org/sqlite` in WAL mode with `busy_timeout` and a single writer connection; PostgreSQL uses `pgx`.
 
 Core tables:
-- `users`, `user_oidc_identities`, `sessions`, `app_passwords`, `s3_credentials`, `invites`
+- `users` (tied to a Kratos identity by `kratos_id`), `user_oidc_identities` (read-only, matches accounts from the former OIDC sign-in), `application_passwords`, `s3_credentials`, `invites`
 - `settings` — runtime-editable settings; YAML/env values override and show as locked
 - `accounts`, `account_usage` — bot tokens / encrypted user sessions, quotas, RPS, pause state
 - `channels`, `account_channels` — per-user storage channels and per-account MTProto access hashes
@@ -116,7 +117,12 @@ Renames, moves and file flag changes bump `caption_rev` atomically in SQL. A coa
 - **Uploads:** `POST /api/uploads` checks global deduplication via 8 MiB segment digests (proof of possession); otherwise returns a part plan for chunked `PUT /api/uploads/{id}/parts/{no}?offset=` streaming directly into Telegram 512 KiB `upload.saveBigFilePart` pieces with backpressure and DB-checkpointed resume. S3 and unknown-length WebDAV PUTs share the optional bounded spool (`spool.enabled: true`, 5 GiB default cap, 256 MiB free-space floor, 2 concurrent slots, immediately unlinked & ephemerally encrypted temp files).
 - **Downloads:** `GET /api/nodes/{id}/content` (Range-capable), streaming ZIP (`GET /api/zip`), WebDAV `GET`, and S3 `GET` map plaintext byte ranges to aligned 1 MiB Telegram `upload.getFile` fetches with parallel prefetch and an optional Linux LRU disk cache (`download-cache`).
 - **Jobs:** Single DB-backed queue (`FOR UPDATE SKIP LOCKED` on PostgreSQL; immediate transactions on SQLite) with leases, heartbeats, exponential backoff, `FLOOD_WAIT`-aware `run_at`, and `dedupe_key` coalescing.
-- **Auth:** Argon2id password auth + optional TOTP, opaque HttpOnly `SameSite=Lax` session cookie (`tgd_session`), `X-TGD-CSRF: 1` on JSON mutations, optional OIDC/SSO (`oidc.*`) with optional setup token bootstrap (`setup.token`), plus separate per-user application passwords (WebDAV) and SigV4 credentials (S3).
+- **Auth:** Ory Kratos is the only identity and browser-session system.
+  - The login page runs the Kratos browser flows as JSON, either on a central Kratos (CORS) or under `/_auth/`, where the server forwards an allowlist of self-service calls to the bundled Kratos. Registration is not on that list: accounts come from invitation links.
+  - Every protected request sends its cookie to `/sessions/whoami`. Only an active session counts. Answers are cached for 20 seconds under the SHA-256 of the cookie, and logout drops the entry at once.
+  - An identity seen for the first time takes over the user it had before Kratos, in one transaction: by `metadata_public.legacy_casdoor_id`, then by verified email. Otherwise it gets a new user. `telegramdrive admin link-user` covers everything else.
+  - The role follows the identity on every request and fails closed (`ADMIN_ROLE_NAME`, `ADMIN_EMAILS`).
+  - Mutations need `X-TGD-CSRF: 1` and a same-origin `Origin`. WebDAV (application passwords), S3 (SigV4) and signed links keep their own credentials.
 
 For the full HTTP, WebDAV, and S3 contract see [docs/api/http-api.md](api/http-api.md). For measured Telegram throughput and rate limits see [docs/telegram-limits.md](telegram-limits.md).
 

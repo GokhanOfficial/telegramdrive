@@ -5,11 +5,17 @@ virtual root is `"0"` for each user. Use RFC 3339 timestamps except
 `uploads.mtime`, which is Unix seconds. Requests with JSON bodies use
 `Content-Type: application/json`. Send `X-TGD-CSRF: 1` on mutations.
 
-Login and first-run administrator setup set the HttpOnly, SameSite=Lax
-`tgd_session` cookie. The server stores its SHA-256 digest. Logout, account
-disablement, and password changes revoke the relevant sessions. The cookie
-uses Secure when the request arrives over HTTPS or behind a reverse proxy
-sending `X-Forwarded-Proto: https`.
+Browser requests are authenticated by the `ory_kratos_session` cookie. The
+server asks Ory Kratos about it and accepts only active sessions, with a cache
+of 20 seconds that logout clears at once. Signing in, passwords, passkeys and
+second factors are Kratos self-service flows; TelegramDrive has no login
+endpoint of its own.
+
+Requests fail with 401 `unauthenticated` without an active session, 401
+`second_factor_required` while a second factor is outstanding, 403
+`account_disabled` for a disabled drive user, 409 `account_link_ambiguous`
+when an identity matches several existing users, and 503 `auth_unavailable`
+when Kratos does not answer.
 
 JSON failures use `{"error":{"code":"…","message":"…","details":{…}}}`.
 `details` is optional. A response can include `Retry-After` when Telegram or
@@ -19,25 +25,17 @@ the server throttles a request. A 204 response has an empty body.
 
 | Method and path | Input and result |
 | --- | --- |
-| GET `/setup` | Returns `{step}`. Steps are `admin`, `encryption`, `accounts`, `channel`, and `done`. |
-| POST `/setup/admin` | Creates the first administrator from `username` and `password`. Returns `{user,config}`. |
-| GET `/setup/oidc-pending` | Returns the pending OIDC identity (`email`, suggested username) stored in the short-lived OIDC setup cookie during initial OIDC bootstrap. |
-| POST `/setup/oidc-admin` | Claims the first administrator account via OIDC using `setup_token` (when `setup.token` is configured) and `username`. Returns `{user,config}`. |
+| GET `/setup` | Returns `{step}`. Steps are `admin` (no administrator has signed in yet), `encryption`, `accounts`, `channel`, and `done`. |
 | POST `/setup/encryption` | Administrator sets `passphrase` or explicit null to select plaintext storage. |
-| GET `/auth/providers` | Returns enabled sign-in methods (`password`, `oidc`, `setup_token_configured`). |
-| GET `/auth/oidc/login` | Starts the OIDC authorization code + PKCE flow and redirects to the configured provider. Accepts an optional local `next` redirect path. |
-| GET `/auth/oidc/callback` | Completes the OIDC callback, validates `state`/`nonce`/ID token, and either signs the user in, auto-registers (if enabled), or redirects to `/setup?oidc=1` on an empty instance. |
-| POST `/auth/login` | Accepts `username`, `password`, and optional `totp_code`. Returns the same fields as GET `/auth/me`. |
-| GET, PATCH `/auth/me` | Returns `{user,config,encryption_enabled,key_locked,storage_ready,own_accounts_count,own_channels_count}`. The user includes `root_id` and `has_password`. PATCH accepts `locale` set to `en` or `tr`. |
-| POST `/auth/logout` | Revokes the current session. |
-| POST `/auth/password` | Changes the signed-in user's password using `current_password`, `new_password`, and `totp_code` (required when TOTP is enabled). Returns 204 and revokes other sessions, WebDAV application passwords, and S3 credentials. |
-| POST `/auth/totp` | Sets a base32 `secret` with a current `code` and the drive `password`. Use `secret:null` and `current_code` to remove an existing TOTP secret. Changing an existing secret also requires `current_code`. |
-| GET `/invites/{token}` | Returns role and expiry for an available invitation. |
-| POST `/invites/{token}/accept` | Consumes the invitation using `username` and `password`. Returns `{user,config}`. |
-| GET, POST `/admin/users` | Lists users or creates one with `username`, `password`, `role` and optional `quota_bytes`. |
-| PATCH `/admin/users/{id}` | Changes role, disabled status, password, or quota. A null quota is unlimited. |
-| DELETE `/admin/users/{id}` | Deletes an empty user and returns 204. Returns 400 `cannot_delete_self` for the caller's account, 409 `last_admin` for the last enabled administrator, or 409 `user_in_use` when the user owns files, folders, Telegram accounts, channels, or unfinished uploads. |
-| GET, POST `/admin/invites` | Lists invitations or issues a single-use invitation with `role` and `expires_in_hours`. The creation response contains the URL. |
+| GET `/auth/config` | Public. Returns `{kratos_public_url,portal_settings_url,invite_signup}`. `invite_signup` is true with the bundled Kratos, where an invitation creates the account. |
+| GET, PATCH `/auth/me` | Returns `{user,config,encryption_enabled,key_locked,storage_ready,own_accounts_count,own_channels_count}`. The user includes `root_id` and the `email` and `name` of the identity. PATCH accepts `locale` set to `en` or `tr`. |
+| POST `/auth/logout` | Drops the cached session and returns 204. The browser then ends the Kratos session through `/self-service/logout/browser`. |
+| GET `/invites/{token}` | Returns `expires_at` for an available invitation. |
+| POST `/invites/{token}/accept` | Uses up the invitation. A signed-in caller accepts it as they are (204). With the bundled Kratos, anyone else sends `email`, `username` and `password` to create an account (201) and then signs in. |
+| GET `/admin/users` | Lists users. |
+| PATCH `/admin/users/{id}` | Changes `disabled` or `quota_bytes`. A null quota is unlimited. The role follows the Kratos identity. |
+| DELETE `/admin/users/{id}` | Deletes an empty user and returns 204. Returns 400 `cannot_delete_self` for the caller's account, 409 `last_admin` for the last enabled administrator, or 409 `user_in_use` when the user owns files, folders, Telegram accounts, channels, or unfinished uploads. The Kratos identity stays, and signing in again creates an empty user; disable a user to block access. |
+| GET, POST `/admin/invites` | Lists invitations or issues a single-use invitation with `expires_in_hours`. Invitations never grant administrator rights. The creation response contains the URL. |
 | DELETE `/admin/invites/{id}` | Revokes an invitation. |
 | GET `/accounts` | Returns the signed-in user's Telegram accounts, availability, daily usage, and access to their own active channels. |
 | GET, POST `/me/accounts`, `/admin/accounts` | Lists accounts or registers a bot (`kind:"bot",token`) or Premium user session (`kind:"user",session_string`). Accepts optional `label` and Telegram API credentials. |
@@ -56,19 +54,11 @@ the server throttles a request. A 204 response has an empty body.
 | GET, PUT `/admin/telegram/proxy` | Read or replace the Telegram proxy. See below for credential handling. |
 | GET `/admin/jobs` | Lists work with `state`, `cursor`, and status/error information. |
 
-`user.has_password` is false for an OIDC-only account. `encryption_enabled`
+`encryption_enabled`
 indicates that a vault is configured. `key_locked` indicates that the configured
 vault requires an unlock and the server has yet to load the master key.
 
-Password changes keep the current session active. New passwords must be
-12–1024 bytes. The endpoint returns 400 `password_not_set` for an OIDC-only
-account, 400 `invalid_password` for an invalid new password, and 403
-`password_login_disabled` when the OIDC configuration disables password
-sign-in. It returns 403 `invalid_credentials` for an incorrect current
-password, 401 `totp_required` for a missing code, and 403 `invalid_totp`
-for an invalid or previously used code.
-
-User passwords are at least 12 bytes. Usernames are 1–32 ASCII letters,
+Usernames are 1–32 ASCII letters,
 digits, underscores, dashes, or dots. Administrative operations require an
 active drive administrator.
 
@@ -609,13 +599,16 @@ checks the database connection.
 database. `--session` selects a session file instead of a bot token.
 `--top CHANNEL=MESSAGE_ID` supplies an exact scan bound and avoids posting
 a probe. `--key-file` changes the master key destination. Recovery verifies
-stored part hashes and imports unknown users disabled. Bootstrap can adopt
-a recovered username as the first administrator. Register Telegram
+stored part hashes and imports unknown users disabled. Use
+`telegramdrive admin link-user` to give a recovered user to a Kratos identity
+and enable it. Register Telegram
 credentials and reconnect each recovered channel to restore access. Empty
 folders and zero-byte files require a database backup.
 
-`telegramdrive admin reset-password USER --password-file FILE -c
-config.yaml` changes a drive password and revokes existing sessions.
+`telegramdrive admin link-user USER IDENTITY_ID -c config.yaml` lets a Kratos
+identity sign in as an existing drive user and enables that user. If the
+identity used another user before, that user keeps its data and is named in
+the output.
 
 ## WebDAV
 
@@ -634,13 +627,12 @@ and the usual `X-TGD-CSRF: 1` header on mutations.
 | Method and path | Input and result |
 | --- | --- |
 | GET `/api/auth/app-passwords` | Lists the caller's credentials as `{items:[{id,label,created_at}]}`. |
-| POST `/api/auth/app-passwords` | Takes `label`, the drive account's `password`, and `totp_code` if TOTP is enabled. Returns 201 with `{id,label,created_at,password}`. |
+| POST `/api/auth/app-passwords` | Takes `label` and needs a sign-in at most 15 minutes old, otherwise 403 `reauthentication_required`. Returns 201 with `{id,label,created_at,password}`. |
 | DELETE `/api/auth/app-passwords/{id}` | Revokes the caller's credential. Returns 204, or 404 for an unknown ID or one belonging to another user. |
 
 Save the generated password when created. The DB stores only its digest.
-Each user can have up to 32 active credentials. Issuance consumes an unused
-TOTP code when configured. A password reset, disabling the account, or
-changing TOTP revokes its application passwords. Revocation takes effect for
+Each user can have up to 32 active credentials. Disabling the account revokes
+its application passwords; changing the Kratos password does not. Revocation takes effect for
 subsequent requests. Logging out of the web API leaves application passwords
 active.
 
@@ -687,18 +679,18 @@ signed headers through any reverse proxy.
 
 ### Signing credentials
 
-These JSON routes require the drive session cookie and the usual CSRF header
+These JSON routes require the browser session cookie and the usual CSRF header
 for writes. S3 requests use SigV4 with the separate credential.
 
 | Method and path | Input and result |
 | --- | --- |
 | GET `/api/auth/s3-credentials` | Lists the caller's credentials as `{items:[{id,label,created_at}]}`. |
-| POST `/api/auth/s3-credentials` | Takes `label`, the drive account's `password`, and an unused `totp_code` when TOTP is enabled. Returns 201 with `{id,label,created_at,secret_access_key}`. Copy the secret from this response. |
+| POST `/api/auth/s3-credentials` | Takes `label` and needs a sign-in at most 15 minutes old, otherwise 403 `reauthentication_required`. Returns 201 with `{id,label,created_at,secret_access_key}`. Copy the secret from this response. |
 | DELETE `/api/auth/s3-credentials/{id}` | Revokes the caller's credential. Returns 204, or 404 if the credential is unknown or belongs to another user. |
 
 Use `id` as the access key ID. Each user can have up to 32 S3 credentials.
-Disabling the account, resetting its password, or changing TOTP revokes its
-S3 credentials. Requests already authenticated can finish. Signing secrets
+Disabling the account revokes its S3 credentials; changing the Kratos password
+does not. Requests already authenticated can finish. Signing secrets
 are encrypted in the database using the local `DataDir/s3.key` file. Retain
 this file with server key backups to preserve credentials across a database
 restore. The key is independent of the drive content encryption key.

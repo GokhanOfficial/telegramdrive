@@ -36,11 +36,17 @@ sudo chown 65532:65532 data   # the container runs as uid/gid 65532 (distroless 
 docker compose pull
 docker compose up -d
 docker compose ps             # wait for "healthy"
-docker compose logs -f telegramdrive
+docker compose exec kratos sh /etc/kratos/user.sh admin you@example.com owner
 ```
+
+The last command creates the first administrator and asks for a password.
 
 The UI listens on `127.0.0.1:${TD_HTTP_PORT:-8080}` only. Expose it through a
 reverse proxy with TLS (Caddy, nginx, Traefik), not by binding `0.0.0.0`.
+Set `TD_PUBLIC_URL` to the address people open, for example
+`https://drive.example.com`. Cookies and passkeys are tied to it: changing the
+hostname later invalidates existing passkeys. The proxy must pass `Host` and
+`X-Forwarded-Proto` on.
 
 If `data/` is created by Docker instead (it does so as root when missing), the
 app cannot write its database and master key; fix it with the `chown` above.
@@ -49,6 +55,78 @@ The container runs hardened: read-only root filesystem, a small `/tmp`
 tmpfs, no capabilities, `no-new-privileges`, 1536 MiB memory limit. Anything
 the app writes goes to `/data` (= `./data`). If you enable the upload spool,
 point `TELEGRAMDRIVE_SPOOL_DIR` at a directory under `/data`.
+
+## Accounts (bundled Kratos)
+
+Ory Kratos keeps the accounts, passwords, passkeys, second factors and browser
+sessions, in a small SQLite database in the `kratos-data` volume. The app
+forwards `/_auth/` to it, so it needs no hostname or port of its own. Its admin
+API listens on `127.0.0.1` inside the container only. Never publish or proxy
+port 4434: whoever reaches it controls every account.
+
+```sh
+account() { docker compose exec kratos sh /etc/kratos/user.sh "$@"; }
+account admin you@example.com owner     # new administrator
+account user guest@example.com guest    # new user
+account password guest                  # set a password, sign out every device
+account reset-2fa guest                 # remove TOTP and recovery codes
+```
+
+Everyone else gets an account from an invitation link (Admin → Users). There
+is no open registration and no password reset by email. Things to know:
+
+- **Blocking someone:** disable the user in the admin panel. That stops the
+  web UI, WebDAV and S3. Deleting an empty drive user leaves the Kratos
+  account, and its next sign-in creates a new empty user.
+- **Changing a password** signs out other browsers. Application passwords and
+  S3 credentials stay valid until you revoke them.
+- **Administrators** have `"role": "admin"` in the identity's
+  `metadata_public`, or a verified address listed in `ADMIN_EMAILS`.
+
+## Central Kratos
+
+To share accounts with other apps, connect a Kratos you already run. Set in
+`.env`:
+
+```sh
+COMPOSE_FILE=docker-compose.yml:docker-compose.central.yml
+KRATOS_PUBLIC_URL=https://id.example.com
+KRATOS_INTERNAL_URL=http://ory-kratos:4433
+KRATOS_NETWORK=kratos                                 # Docker network it is on
+PORTAL_SETTINGS_URL=https://auth.example.com/settings # optional
+```
+
+The bundled Kratos then stays off. The browser talks to the central one
+directly, so it must allow this app, here `https://drive.example.com`:
+
+```yaml
+serve:
+  public:
+    cors:
+      enabled: true
+      allow_credentials: true
+      allowed_origins: [https://drive.example.com]
+      allowed_methods: [GET, POST, DELETE]
+      allowed_headers: [Accept, Content-Type]
+cookies:
+  domain: example.com                 # shared by both hostnames
+session:
+  cookie:
+    domain: example.com
+selfservice:
+  allowed_return_urls: [https://drive.example.com]
+  methods:
+    passkey:
+      config:
+        rp:
+          id: example.com
+          origins: [https://id.example.com, https://drive.example.com]
+```
+
+Every identity of that Kratos can sign in and gets a drive user on the first
+visit. Invitations add nothing there, since accounts come from the central
+Kratos. `KRATOS_INTERNAL_URL` must be the public API (4433), never the admin
+API.
 
 ## Folder sizes
 
@@ -76,6 +154,33 @@ registry for a newer image under the same tag. To roll back, set
 
 Take a backup before upgrading (database migrations run on start).
 
+### From a version with local passwords or OIDC
+
+Ory Kratos replaced both. Files, quotas, application passwords and S3
+credentials stay with their users. Everyone signs in again.
+
+1. Back up `./data`. The migration drops password hashes, so going back means
+   restoring this backup together with the old image tag.
+2. Remove every `TELEGRAMDRIVE_OIDC_*` line and `TELEGRAMDRIVE_SETUP_TOKEN` from
+   `.env` (`oidc:` and `setup:` from a YAML file). The server refuses to start
+   with them.
+3. Set `TD_PUBLIC_URL`, or the central Kratos variables above, copy the new
+   `docker-compose.yml` and `kratos/`, and start the stack.
+4. Connect the accounts:
+   - Users of the former OIDC sign-in are matched on their first sign-in: by
+     `metadata_public.legacy_casdoor_id`, which holds the old OIDC subject, or
+     by the same verified email address.
+   - Local password users need one command each. Create the account, then link
+     the identity ID it prints:
+
+     ```sh
+     docker compose exec kratos sh /etc/kratos/user.sh admin you@example.com owner
+     docker compose exec telegramdrive /telegramdrive admin link-user owner <identity id>
+     ```
+
+     Link before the first sign-in. Otherwise that sign-in creates an empty
+     second user; linking still works afterwards and names the one left over.
+
 ## Backups
 
 Everything that cannot be recovered from Telegram lives in `./data`:
@@ -98,6 +203,15 @@ With the postgres profile, also dump the database:
 
 ```sh
 docker compose exec -T postgres pg_dump -U telegramdrive telegramdrive | gzip > "telegramdrive-db-$(date +%F).sql.gz"
+```
+
+With the bundled Kratos, also save its volume, which holds the accounts and the
+secrets that protect them:
+
+```sh
+docker compose stop kratos
+docker compose cp kratos:/var/lib/sqlite "kratos-$(date +%F)"
+docker compose start kratos
 ```
 
 Restore by stopping the stack, replacing `data/` (keep owner 65532), and
@@ -141,6 +255,12 @@ host only downloads a small image (a static binary on distroless). Do not add a 
 - `invalid value "" …`: an uncommented `TELEGRAMDRIVE_*` line with no value;
   comment it out instead.
 - `denied` / `unauthorized` on pull: if pulling from a private fork, log in to GHCR again (see above); for the upstream public image, check that `TD_IMAGE_TAG` exists and that `~/.docker/config.json` does not hold an expired `ghcr.io` credential.
+- `KRATOS_PUBLIC_URL … must be set`: the compose file is older than the image;
+  update it together with `kratos/`.
+- Sign-in fails with a security (CSRF) error: `TD_PUBLIC_URL` does not match the
+  address in the browser, or the page is served over plain HTTP on something
+  other than `localhost`.
+- "The sign-in service is not reachable": check `docker compose logs kratos`.
 - Health status: `docker inspect --format '{{json .State.Health}}' telegramdrive-telegramdrive-1`.
   The image's healthcheck runs `/telegramdrive healthcheck`, which requests
   `/healthz` on the configured `http.address`.

@@ -1,0 +1,27 @@
+# Sign in through a central Ory Kratos you already run, instead of the bundled
+# one. Set KRATOS_PUBLIC_URL, KRATOS_INTERNAL_URL and KRATOS_NETWORK in .env:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.central.yml up -d
+#
+# See "Central Kratos" in README.md for what that Kratos must allow (cookie
+# domain, CORS and passkey origins).
+
+services:
+  telegramdrive:
+    environment:
+      KRATOS_PUBLIC_URL: ${KRATOS_PUBLIC_URL:?for example https://id.example.com}
+      KRATOS_INTERNAL_URL: ${KRATOS_INTERNAL_URL:?for example http://ory-kratos:4433}
+    networks: [default, central-kratos]
+    depends_on:
+      kratos:
+        condition: service_healthy
+        required: false
+
+  kratos:
+    profiles: [bundled-kratos] # off
+
+networks:
+  # The Docker network the central Kratos is attached to.
+  central-kratos:
+    external: true
+    name: ${KRATOS_NETWORK:-kratos}

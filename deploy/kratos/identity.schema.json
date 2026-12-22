@@ -1,0 +1,45 @@
+{
+  "$id": "https://example.com/schemas/telegramdrive-user.schema.json",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "TelegramDrive user",
+  "type": "object",
+  "properties": {
+    "traits": {
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "title": "Email",
+          "minLength": 3,
+          "maxLength": 320,
+          "ory.sh/kratos": {
+            "credentials": {
+              "password": { "identifier": true },
+              "passkey": { "display_name": true },
+              "totp": { "account_name": true }
+            },
+            "verification": { "via": "email" }
+          }
+        },
+        "username": {
+          "type": "string",
+          "title": "Username",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[A-Za-z0-9_.-]+$",
+          "ory.sh/kratos": {
+            "credentials": { "password": { "identifier": true } }
+          }
+        },
+        "name": {
+          "type": "string",
+          "title": "Display name",
+          "maxLength": 64
+        }
+      },
+      "required": ["email", "username"],
+      "additionalProperties": false
+    }
+  }
+}

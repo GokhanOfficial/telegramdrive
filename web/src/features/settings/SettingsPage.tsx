@@ -1,26 +1,26 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowUp, Check, Copy, Globe2, HardDrive, KeyRound, Link2, Monitor, Moon, Plus, ShieldCheck, Sun, Trash2 } from "lucide-react";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { ArrowDown, ArrowUp, Check, Copy, Globe2, HardDrive, KeyRound, Link2, Monitor, Moon, Plus, Sun, Trash2 } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, NavLink, Navigate, useParams } from "react-router";
+import { isApiError } from "@/api/client";
 import { auth, credentials, type CredentialKind } from "@/api/endpoints";
 import { errorMessage } from "@/api/errors";
 import type { DriveCredential, Locale } from "@/api/types";
-import { meKey, useUser } from "@/app/session";
-import { Badge, Button, Field, IconButton, Input, Notice, PasswordInput, Spinner } from "@/components/ui/controls";
+import { meKey, useAuthConfig, useUser } from "@/app/session";
+import { Button, Field, IconButton, Input, Notice, Spinner } from "@/components/ui/controls";
 import { CopyField } from "@/components/ui/CopyField";
 import { ConfirmDialog, Dialog } from "@/components/ui/overlays";
 import { toast } from "@/components/ui/toast";
-import { QRImage } from "@/features/admin/AddAccount";
-import { ChangePasswordDialog } from "./ChangePasswordDialog";
+import { KratosLogin } from "@/features/auth/KratosLogin";
 import { Section } from "./Section";
+import { SecurityTab } from "./SecurityTab";
 import { TelegramTab } from "./TelegramTab";
 import { applyLocale } from "@/i18n";
 import { copyText } from "@/lib/clipboard";
 import { cn } from "@/lib/cn";
 import { formatBytes, formatDate } from "@/lib/format";
 import { setTheme, useTheme, type ThemePref } from "@/lib/theme";
-import { groupSecret, newTotpSecret, otpauthUri } from "@/lib/totp";
 
 const TABS = ["general", "telegram", "security", "connections"] as const;
 type Tab = (typeof TABS)[number];
@@ -115,6 +115,12 @@ function GeneralTab() {
         <dl className="grid max-w-md grid-cols-[auto_1fr] gap-x-6 gap-y-2 text-sm">
           <dt className="text-ink-2">{t("auth.username")}</dt>
           <dd className="font-medium">{user.username}</dd>
+          {user.email && (
+            <>
+              <dt className="text-ink-2">{t("auth.email")}</dt>
+              <dd>{user.email}</dd>
+            </>
+          )}
           <dt className="text-ink-2">{t("settings.role")}</dt>
           <dd>{t(`roles.${user.role}`)}</dd>
           <dt className="text-ink-2">{t("quota.storage")}</dt>
@@ -147,182 +153,6 @@ function GeneralTab() {
   );
 }
 
-function TotpDialog({ open, onOpenChange, mode }: { open: boolean; onOpenChange: (o: boolean) => void; mode: "enrol" | "replace" | "remove" }) {
-  const { t } = useTranslation();
-  const qc = useQueryClient();
-  const user = useUser();
-  const secret = useMemo(() => (open ? newTotpSecret() : ""), [open]);
-  const uri = secret ? otpauthUri(secret, user.username, `TelegramDrive (${location.hostname})`) : "";
-  const [password, setPassword] = useState("");
-  const [code, setCode] = useState("");
-  const [current, setCurrent] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    if (!open) {
-      setPassword("");
-      setCode("");
-      setCurrent("");
-      setError(null);
-    }
-  }, [open]);
-  const codeInput = (v: string, set: (s: string) => void, autoFocus?: boolean) => (id: string, d?: string) => (
-    <Input
-      id={id}
-      aria-describedby={d}
-      autoFocus={autoFocus}
-      inputMode="numeric"
-      autoComplete="one-time-code"
-      maxLength={6}
-      className="font-mono tracking-[0.3em]"
-      value={v}
-      onChange={(e) => set(e.target.value.replace(/\D/g, ""))}
-      required
-    />
-  );
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={onOpenChange}
-      width={mode === "remove" ? "sm" : "md"}
-      title={mode === "remove" ? t("totp.removeTitle") : mode === "replace" ? t("totp.replaceTitle") : t("totp.enrolTitle")}
-      description={mode === "remove" ? t("totp.removeLead") : t("totp.enrolLead")}
-      onSubmit={async () => {
-        setBusy(true);
-        setError(null);
-        try {
-          await auth.totp(
-            mode === "remove"
-              ? { password, secret: null, current_code: current }
-              : { password, secret, code, current_code: mode === "replace" ? current : undefined },
-          );
-          toast.success(mode === "remove" ? t("totp.removed") : t("totp.enabled"));
-          void qc.invalidateQueries({ queryKey: meKey });
-          void qc.invalidateQueries({ queryKey: ["credentials"] });
-          onOpenChange(false);
-        } catch (e) {
-          setError(errorMessage(e, t));
-        } finally {
-          setBusy(false);
-        }
-      }}
-      footer={
-        <>
-          <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            {t("common.cancel")}
-          </Button>
-          <Button type="submit" variant={mode === "remove" ? "danger" : "primary"} loading={busy}>
-            {mode === "remove" ? t("totp.remove") : t("totp.verifyEnable")}
-          </Button>
-        </>
-      }
-    >
-      <div className="flex flex-col gap-4">
-        {mode !== "remove" && (
-          <div className="flex flex-col items-center gap-4 sm:flex-row sm:items-start">
-            <QRImage value={uri} size={168} />
-            <div className="min-w-0 flex-1 text-sm">
-              <ol className="list-decimal space-y-1.5 pl-4 text-ink-2">
-                <li>{t("totp.step1")}</li>
-                <li>{t("totp.step2")}</li>
-              </ol>
-              <p className="mt-3 mb-1.5 text-xs text-ink-2">{t("totp.manual")}</p>
-              <CopyField value={groupSecret(secret)} label={t("totp.secret")} />
-            </div>
-          </div>
-        )}
-        <Field label={t("auth.password")}>
-          {(id) => <PasswordInput id={id} autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required autoFocus={mode === "remove"} />}
-        </Field>
-        {mode !== "enrol" && <Field label={t("totp.currentCode")} hint={t("totp.currentCodeHint")}>{codeInput(current, setCurrent)}</Field>}
-        {mode !== "remove" && <Field label={t("totp.newCode")}>{codeInput(code, setCode)}</Field>}
-        <Notice tone="warn">{t("totp.revokes")}</Notice>
-        {error && <Notice tone="danger">{error}</Notice>}
-      </div>
-    </Dialog>
-  );
-}
-
-function PasswordSection() {
-  const { t } = useTranslation();
-  const user = useUser();
-  const providers = useQuery({ queryKey: ["auth-providers"], queryFn: auth.providers, staleTime: 5 * 60_000 });
-  const [open, setOpen] = useState(false);
-  const [changed, setChanged] = useState(false);
-  // Only a definite "no" hides the form; the server re-checks either way.
-  const unavailable = user.has_password === false ? t("password.ssoOnly") : providers.data?.password === false ? t("password.loginDisabled") : null;
-  return (
-    <Section title={t("settings.password")} lead={unavailable ? undefined : t("password.lead")}>
-      {unavailable ? (
-        <Notice icon={<KeyRound className="size-4 text-ink-3" />} className="max-w-[62ch]">
-          {unavailable}
-        </Notice>
-      ) : (
-        <div className="flex flex-col items-start gap-3">
-          {changed && (
-            <Notice icon={<Check className="size-4 text-ok" />} className="max-w-[62ch]">
-              <span className="text-ink">{t("password.changedNotice")}</span>{" "}
-              <Link to="/settings/connections" className="font-medium text-accent hover:underline">
-                {t("password.newCredentials")}
-              </Link>
-            </Notice>
-          )}
-          <Button variant="secondary" onClick={() => setOpen(true)}>
-            {t("password.title")}
-          </Button>
-        </div>
-      )}
-      {open && (
-        <ChangePasswordDialog
-          onClose={() => setOpen(false)}
-          onChanged={() => {
-            setOpen(false);
-            setChanged(true);
-            toast.success(t("password.changed"));
-          }}
-        />
-      )}
-    </Section>
-  );
-}
-
-function SecurityTab() {
-  const { t } = useTranslation();
-  const user = useUser();
-  const [dialog, setDialog] = useState<"enrol" | "replace" | "remove" | null>(null);
-  const [mode, setMode] = useState<"enrol" | "replace" | "remove">("enrol");
-  const openDialog = (m: "enrol" | "replace" | "remove") => {
-    setMode(m);
-    setDialog(m);
-  };
-  return (
-    <>
-      <Section
-        title={t("totp.title")}
-        lead={t("totp.lead")}
-        action={user.totp_enabled ? <Badge tone="ok">{t("totp.on")}</Badge> : <Badge>{t("totp.off")}</Badge>}
-      >
-        {user.totp_enabled ? (
-          <div className="flex flex-wrap gap-2">
-            <Button variant="secondary" onClick={() => openDialog("replace")}>
-              {t("totp.replace")}
-            </Button>
-            <Button variant="ghost" className="text-danger" onClick={() => openDialog("remove")}>
-              {t("totp.remove")}
-            </Button>
-          </div>
-        ) : (
-          <Button variant="primary" icon={<ShieldCheck className="size-4" />} onClick={() => openDialog("enrol")}>
-            {t("totp.enrol")}
-          </Button>
-        )}
-      </Section>
-      <PasswordSection />
-      <TotpDialog open={dialog !== null} onOpenChange={(o) => !o && setDialog(null)} mode={mode} />
-    </>
-  );
-}
-
 interface Created {
   kind: CredentialKind;
   item: DriveCredential;
@@ -331,45 +161,59 @@ interface Created {
 
 function CreateCredentialDialog({ kind, open, onOpenChange, onCreated }: { kind: CredentialKind; open: boolean; onOpenChange: (o: boolean) => void; onCreated: (c: Created) => void }) {
   const { t } = useTranslation();
-  const user = useUser();
+  const config = useAuthConfig().data;
   const [label, setLabel] = useState("");
-  const [password, setPassword] = useState("");
-  const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
   useEffect(() => {
     if (!open) {
       setLabel("");
-      setPassword("");
-      setCode("");
       setError(null);
+      setConfirming(false);
     }
   }, [open]);
+  const create = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await credentials.create(kind, { label: label.trim() });
+      onCreated({ kind, item: res, secret: res.password ?? res.secret_access_key ?? "" });
+      onOpenChange(false);
+    } catch (e) {
+      if (isApiError(e, "reauthentication_required") && config) setConfirming(true);
+      else setError(errorMessage(e, t));
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (confirming && config) {
+    return (
+      <Dialog open={open} onOpenChange={onOpenChange} width="sm" title={t("security.confirmTitle")} description={t("creds.confirmLead")}>
+        <KratosLogin
+          base={config.kratos_public_url}
+          refresh
+          onDone={() => {
+            setConfirming(false);
+            return create();
+          }}
+        />
+      </Dialog>
+    );
+  }
   return (
     <Dialog
       open={open}
       onOpenChange={onOpenChange}
       title={kind === "app-passwords" ? t("creds.newAppPassword") : t("creds.newS3")}
-      description={t("creds.confirmIdentity")}
-      onSubmit={async () => {
-        setBusy(true);
-        setError(null);
-        try {
-          const res = await credentials.create(kind, { label: label.trim(), password, totp_code: user.totp_enabled ? code : undefined });
-          onCreated({ kind, item: res, secret: res.password ?? res.secret_access_key ?? "" });
-          onOpenChange(false);
-        } catch (e) {
-          setError(errorMessage(e, t));
-        } finally {
-          setBusy(false);
-        }
-      }}
+      description={t("creds.shownOnce")}
+      onSubmit={() => void create()}
       footer={
         <>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
             {t("common.cancel")}
           </Button>
-          <Button type="submit" variant="primary" loading={busy} disabled={!label.trim() || !password}>
+          <Button type="submit" variant="primary" loading={busy} disabled={!label.trim()}>
             {t("common.create")}
           </Button>
         </>
@@ -379,16 +223,6 @@ function CreateCredentialDialog({ kind, open, onOpenChange, onCreated }: { kind:
         <Field label={t("creds.label")} hint={t("creds.labelHint")}>
           {(id, d) => <Input id={id} aria-describedby={d} autoFocus maxLength={128} value={label} onChange={(e) => setLabel(e.target.value)} placeholder={kind === "app-passwords" ? "rclone @ laptop" : "backup-server"} required />}
         </Field>
-        <Field label={t("auth.password")}>
-          {(id) => <PasswordInput id={id} autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />}
-        </Field>
-        {user.totp_enabled && (
-          <Field label={t("auth.totpCode")}>
-            {(id) => (
-              <Input id={id} inputMode="numeric" autoComplete="one-time-code" maxLength={6} className="font-mono tracking-[0.3em]" value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))} required />
-            )}
-          </Field>
-        )}
         {error && <Notice tone="danger">{error}</Notice>}
       </div>
     </Dialog>

@@ -28,6 +28,8 @@ type setting struct {
 	Max     int64    `json:"max,omitempty"`
 	// explicit is set when the config or an admin chose the value.
 	explicit bool
+	// A configured default can still be overridden by an admin.
+	configAsDefault bool
 }
 
 func (s *server) settingDefinitions() []setting {
@@ -39,6 +41,7 @@ func (s *server) settingDefinitions() []setting {
 		{Key: "chunk-bytes", Group: "uploads", Type: "bytes", Default: int64(16 << 20), Value: cfg.ChunkBytes, Min: 8 << 20, Max: 64 << 20},
 		{Key: "dedup-min-bytes", Group: "uploads", Type: "bytes", Default: int64(50_000_000), Value: cfg.DedupMinBytes, Max: 1 << 40},
 		{Key: "upload-concurrency", Group: "uploads", Type: "int", Default: int64(3), Value: int64(cfg.UploadConcurrency), Min: 1, Max: 8},
+		{Key: "folder-size-minutes", Group: "storage", Type: "int", Default: int64(60), Value: int64(cfg.FolderSizeMinutes), Max: 10080, configAsDefault: true},
 		{Key: "trash-days", Group: "storage", Type: "int", Default: int64(30), Value: int64(cfg.TrashDays), Min: 1, Max: 365},
 		{Key: "caption-mode", Group: "storage", Type: "enum", Default: "plain", Value: cfg.CaptionMode, Options: []string{"plain", "encrypted"}},
 		{Key: "backup-hours", Group: "backup", Type: "int", Default: int64(24), Value: int64(cfg.BackupHours), Max: 168},
@@ -46,10 +49,12 @@ func (s *server) settingDefinitions() []setting {
 	}
 	for i := range defs {
 		d := &defs[i]
-		if source := s.config.Source("runtime." + d.Key); source != "" {
-			d.Locked, d.Source, d.explicit = true, &source, true
-		} else {
+		if source := s.config.Source("runtime." + d.Key); source == "" {
 			d.Value = d.Default
+		} else if d.configAsDefault {
+			d.Default = d.Value
+		} else {
+			d.Locked, d.Source, d.explicit = true, &source, true
 		}
 	}
 	return defs

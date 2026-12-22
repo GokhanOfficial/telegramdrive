@@ -84,7 +84,8 @@ setup:
   # Optional one-time setup token required to claim the first administrator account via OIDC.
   token: ""
 
-# Runtime settings set here are locked in the admin panel.
+# Runtime settings set here are locked in the admin panel, except
+# folder-size-minutes, which only sets the default the panel can override.
 # Unset values can be changed from the admin API.
 # runtime:
 #   channel-max-messages: 1000000
@@ -94,6 +95,7 @@ setup:
 #   dedup-min-bytes: 50000000
 #   upload-concurrency: 3
 #   trash-days: 30
+#   folder-size-minutes: 60 # 0 disables
 #   caption-mode: plain
 #   backup-hours: 24
 #   backup-keep: 7

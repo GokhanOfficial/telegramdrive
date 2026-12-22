@@ -97,6 +97,13 @@ func (s *server) trashNodes(w http.ResponseWriter, r *http.Request, auth user, _
 func (s *server) trashTree(ctx context.Context, tx *sql.Tx, owner, id int64, now time.Time) error {
 	_, err := tx.ExecContext(ctx, s.db.Rebind(subtree+`UPDATE nodes SET trashed_at = ?, trash_root_id = ?
 		WHERE id IN (SELECT id FROM subtree) AND trashed_at IS NULL`), id, owner, owner, now, id)
+	if err != nil {
+		return err
+	}
+	// Later runs exclude trash. Preserve the last confirmation until recomputed after restore.
+	_, err = tx.ExecContext(ctx, s.db.Rebind(`UPDATE folder_stats SET frozen = TRUE,
+		computed_at = COALESCE((SELECT computed_at FROM folder_size_runs WHERE user_id = ? AND computed_at > folder_stats.computed_at), computed_at)
+		WHERE NOT frozen AND node_id IN (SELECT id FROM nodes WHERE trash_root_id = ? AND kind = 'dir')`), owner, id)
 	return err
 }
 

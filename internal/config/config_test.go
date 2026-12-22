@@ -343,3 +343,18 @@ func TestArchiveLimits(t *testing.T) {
 		t.Fatal("zero ratio accepted")
 	}
 }
+
+func TestFolderSizeMinutes(t *testing.T) {
+	const key = "TELEGRAMDRIVE_RUNTIME_FOLDER_SIZE_MINUTES"
+	for _, minutes := range []int{-1, 0, 10080, 10081} {
+		t.Setenv(key, strconv.Itoa(minutes))
+		cfg, err := Load("")
+		if minutes < 0 || minutes > 10080 {
+			if err == nil || !strings.Contains(err.Error(), "runtime.folder-size-minutes") {
+				t.Fatalf("%d: expected validation error, got %v", minutes, err)
+			}
+		} else if err != nil || cfg.Runtime.FolderSizeMinutes != minutes {
+			t.Fatalf("%d: expected configured interval, got %v", minutes, err)
+		}
+	}
+}

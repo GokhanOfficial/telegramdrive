@@ -52,7 +52,7 @@ the server throttles a request. A 204 response has an empty body.
 | POST `/me/channels/check`, `/admin/channels/check` | Verifies same-owner Telegram admin grants and returns `checked`, `granted`, `missing`, and `errors` counts. Accepts optional `account_id` and `channel_id`. |
 | POST `/admin/unlock` | Unlocks the in-memory master key with `passphrase` when restart locking is enabled. |
 | PATCH `/admin/vault` | Takes `current_passphrase` and `new_passphrase` to rewrap the same key. Channel vault messages update asynchronously. |
-| GET, PATCH `/admin/settings` | Reads runtime settings or changes a `values` map. YAML and environment overrides appear locked. |
+| GET, PATCH `/admin/settings` | Reads runtime settings or changes a `values` map. YAML and environment overrides appear locked except for `folder-size-minutes`, where they set the editable default. |
 | GET, PUT `/admin/telegram/proxy` | Read or replace the Telegram proxy. See below for credential handling. |
 | GET `/admin/jobs` | Lists work with `state`, `cursor`, and status/error information. |
 
@@ -223,6 +223,19 @@ until it is null. During caption synchronization, file nodes report
 `status:"caption_pending"`. A copy uses a new logical file ID but retains
 the original Telegram document filename, as dictated by Telegram's copy
 operation.
+
+Every node includes `folder_size` (bytes) and `folder_size_at` (the RFC 3339
+time of the last confirmation). Both are null for files, the virtual root,
+and folders awaiting their first calculation. A computed empty folder has
+`folder_size: 0`. Folder `size` remains zero.
+
+The background job sums all descendant files, including hidden and archived
+files and excluding trash. Trashed folders retain their last snapshot.
+Changes may take until the next run to appear. Child listings with
+`sort=size` use the cached total for folders (zero if missing), file size
+for files, and node ID to break ties. The storage setting
+`folder-size-minutes` defaults to 60 and accepts 0–10080. Zero disables
+refreshes and retains existing values.
 
 ### Name conflicts
 

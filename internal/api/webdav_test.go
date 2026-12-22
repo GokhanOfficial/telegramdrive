@@ -3,13 +3,8 @@ package api
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha1"
-	"encoding/base32"
-	"encoding/binary"
 	"encoding/json"
 	"encoding/xml"
-	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -32,7 +27,7 @@ import (
 func TestWebDAV(t *testing.T) {
 	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
 		dir := t.TempDir()
-		cfg := &config.Config{DataDir: dir, Telegram: config.TelegramConfig{Backend: "fake"},
+		cfg := &config.Config{Kratos: testKratos(), DataDir: dir, Telegram: config.TelegramConfig{Backend: "fake"},
 			Crypto: config.CryptoConfig{KeyFile: filepath.Join(dir, "master.key")},
 			Spool:  config.SpoolConfig{Enabled: true, Dir: dir, MaxBytes: 2 << 20}}
 		handler, closeAPI := New(database, cfg, nil)
@@ -55,7 +50,7 @@ func TestWebDAV(t *testing.T) {
 			}
 			return call(req, want)
 		}
-		admin := api("POST", "/api/setup/admin", `{"username":"owner","password":"long-test-password"}`, nil, 201).Result().Cookies()[0]
+		admin := signIn(t, handler, "owner", "admin")
 		api("POST", "/api/setup/encryption", `{"passphrase":"test-only-vault-passphrase"}`, admin, 200)
 		api("POST", "/api/admin/accounts", `{"kind":"bot","token":"offline-test-token","label":"Dev"}`, admin, 201)
 		api("POST", "/api/admin/channels", `{"owner_user_id":"1","telegram_id":100}`, admin, 201)
@@ -73,8 +68,7 @@ func TestWebDAV(t *testing.T) {
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
-		api("POST", "/api/admin/users", `{"username":"other","password":"other-test-password","role":"user"}`, admin, 201)
-		other := api("POST", "/api/auth/login", `{"username":"other","password":"other-test-password"}`, nil, 200).Result().Cookies()[0]
+		other := signIn(t, handler, "other", "user")
 		dav := func(method, path, username, password string, body io.Reader, headers map[string]string, want int) *httptest.ResponseRecorder {
 			t.Helper()
 			req := httptest.NewRequest(method, "/webdav/"+path, body)
@@ -85,17 +79,17 @@ func TestWebDAV(t *testing.T) {
 			return call(req, want)
 		}
 		dav("PROPFIND", "", "owner", "long-test-password", nil, nil, 401)
-		issue := func(cookie *http.Cookie, password string) (id, secret string) {
+		issue := func(cookie *http.Cookie) (id, secret string) {
 			t.Helper()
-			out := api("POST", "/api/auth/app-passwords", fmt.Sprintf(`{"label":"rclone","password":%q}`, password), cookie, 201)
+			out := api("POST", "/api/auth/app-passwords", `{"label":"rclone"}`, cookie, 201)
 			var credential struct{ ID, Password string }
 			if json.Unmarshal(out.Body.Bytes(), &credential) != nil || credential.ID == "" || credential.Password == "" {
 				t.Fatalf("invalid application credential response: %s", out.Body)
 			}
 			return credential.ID, credential.Password
 		}
-		id, secret := issue(admin, "long-test-password")
-		otherID, otherSecret := issue(other, "other-test-password")
+		id, secret := issue(admin)
+		otherID, otherSecret := issue(other)
 		list := api("GET", "/api/auth/app-passwords", "", admin, 200)
 		if strings.Contains(list.Body.String(), secret) || strings.Contains(list.Body.String(), otherID) {
 			t.Fatal("credential listing disclosed private data")
@@ -160,22 +154,6 @@ func TestWebDAV(t *testing.T) {
 		dav("PROPFIND", "", "other", otherSecret, nil, nil, 401)
 		api("DELETE", "/api/auth/app-passwords/"+id, "", admin, 204)
 		dav("PROPFIND", "", "owner", secret, nil, nil, 401)
-		_, preTOTP := issue(admin, "long-test-password")
-		totpSecret := []byte("test-only-totp-key!!!")
-		now := time.Now()
-		encoded := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(totpSecret)
-		api("POST", "/api/auth/totp", fmt.Sprintf(`{"password":"long-test-password","secret":%q,"code":%q}`,
-			encoded, webDAVTestCode(totpSecret, now)), admin, 204)
-		dav("OPTIONS", "", "owner", preTOTP, nil, nil, 401)
-		api("POST", "/api/auth/app-passwords", `{"label":"totp","password":"long-test-password"}`, admin, 403)
-		withCode := fmt.Sprintf(`{"label":"totp","password":"long-test-password","totp_code":%q}`, webDAVTestCode(totpSecret, now.Add(30*time.Second)))
-		minted := api("POST", "/api/auth/app-passwords", withCode, admin, 201)
-		api("POST", "/api/auth/app-passwords", withCode, admin, 403)
-		var secondFactor struct{ Password string }
-		if err := json.Unmarshal(minted.Body.Bytes(), &secondFactor); err != nil || secondFactor.Password == "" {
-			t.Fatal("application credential missing")
-		}
-		dav("OPTIONS", "", "owner", secondFactor.Password, nil, nil, 200)
 	})
 }
 
@@ -184,16 +162,6 @@ type zeroReader struct{}
 func (zeroReader) Read(p []byte) (int, error) {
 	clear(p)
 	return len(p), nil
-}
-
-func webDAVTestCode(secret []byte, at time.Time) string {
-	var counter [8]byte
-	binary.BigEndian.PutUint64(counter[:], uint64(at.Unix()/30))
-	mac := hmac.New(sha1.New, secret)
-	_, _ = mac.Write(counter[:])
-	digest := mac.Sum(nil)
-	offset := digest[len(digest)-1] & 15
-	return fmt.Sprintf("%06d", (binary.BigEndian.Uint32(digest[offset:])&0x7fffffff)%1_000_000)
 }
 
 func testRcloneWebDAV(t *testing.T, handler http.Handler, testPassword string) {
@@ -310,7 +278,7 @@ func TestWebDAVRejectsInvalidUTF8Paths(t *testing.T) {
 	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
 		handler, admin := phase1API(t, database, &config.Config{})
 		issued := phase1Request(t, handler, admin, "POST", "/api/auth/app-passwords",
-			`{"label":"dav","password":"`+phase1Password+`"}`, 201, "")
+			`{"label":"dav"}`, 201, "")
 		var credential struct{ Password string }
 		if err := json.Unmarshal(issued.Body.Bytes(), &credential); err != nil || credential.Password == "" {
 			t.Fatalf("invalid application password response: %v", err)
@@ -347,7 +315,7 @@ func TestWebDAVC1Names(t *testing.T) {
 	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
 		handler, admin := previewAPI(t, database)
 		issued := phase1Request(t, handler, admin, "POST", "/api/auth/app-passwords",
-			`{"label":"dav","password":"`+phase1Password+`"}`, 201, "")
+			`{"label":"dav"}`, 201, "")
 		var credential struct{ Password string }
 		if err := json.Unmarshal(issued.Body.Bytes(), &credential); err != nil || credential.Password == "" {
 			t.Fatalf("invalid application password response: %v", err)

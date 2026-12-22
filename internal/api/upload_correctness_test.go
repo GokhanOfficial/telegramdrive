@@ -32,7 +32,7 @@ func correctnessServer(t *testing.T, database *db.DB) (*server, *fake.Storage) {
 	s := &server{db: database, config: &config.Config{}, accounts: store, router: accounts.NewRouter(store, nil),
 		jobs: jobs.New(database, nil), storage: storage, activeParts: make(map[int64]int), uploadWork: make(chan struct{}, 3)}
 	now := time.Now().UTC()
-	correctnessSQL(t, s, "INSERT INTO users (username,password_hash,created_at) VALUES ('owner','unused',?)", now)
+	correctnessSQL(t, s, "INSERT INTO users (username,created_at) VALUES ('owner',?)", now)
 	correctnessSQL(t, s, "INSERT INTO accounts (kind,owner_user_id,created_at) VALUES ('bot',1,?)", now)
 	correctnessSQL(t, s, "INSERT INTO channels (telegram_id,owner_user_id,created_at) VALUES (100,1,?)", now)
 	correctnessSQL(t, s, "INSERT INTO account_channels (account_id,channel_id,is_admin) VALUES (1,1,TRUE)")

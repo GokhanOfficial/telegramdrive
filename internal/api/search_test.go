@@ -15,7 +15,7 @@ import (
 func TestSearchFilters(t *testing.T) {
 	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
 		h, owner := phase1API(t, database, &config.Config{})
-		storageOtherUser(t, h, owner)
+		signIn(t, h, "other", "user")
 		day := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
 		add := func(name, mime string, size int64, delta time.Duration) int64 {
 			return storageNode(t, database, 1, nil, name, "file", mime, size, false, day.Add(delta))

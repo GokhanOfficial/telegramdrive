@@ -64,7 +64,7 @@ func insertUser(t *testing.T, d *db.DB, username string) int64 {
 	t.Helper()
 	var id int64
 	err := d.QueryRowContext(context.Background(), d.Rebind(
-		`INSERT INTO users (username, password_hash, role, created_at) VALUES (?, 'x', 'user', ?) RETURNING id`),
+		`INSERT INTO users (username, role, created_at) VALUES (?, 'user', ?) RETURNING id`),
 		username, time.Now().UTC()).Scan(&id)
 	if err != nil {
 		t.Fatalf("insert user %s: %v", username, err)
@@ -632,6 +632,60 @@ func TestNodeNameFoldMigration(t *testing.T) {
 		var fold string
 		if err := upgraded.QueryRowContext(ctx, "SELECT name_fold FROM nodes").Scan(&fold); err != nil || fold != "iş-iğdir-i" {
 			t.Fatalf("upgraded name_fold = %q, error %v", fold, err)
+		}
+	})
+}
+
+// Upgrading to Kratos drops credentials and sessions and nothing else.
+func TestKratosMigrationKeepsAccountsAndFiles(t *testing.T) {
+	dbtest.ForEachDSN(t, func(t *testing.T, driver, dsn string) {
+		ctx := t.Context()
+		d, err := db.Open(ctx, driver, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		dialect := goose.DialectSQLite3
+		if driver == "postgres" {
+			dialect = goose.DialectPostgres
+		}
+		provider, err := goose.NewProvider(dialect, d.DB, os.DirFS(filepath.Join("migrations", driver)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := provider.DownTo(ctx, 34); err != nil {
+			t.Fatal(err)
+		}
+		for _, query := range []string{
+			`INSERT INTO users (username,password_hash,totp_secret_enc,totp_last_step,role,created_at) VALUES ('owner','hash',NULL,7,'admin',CURRENT_TIMESTAMP)`,
+			`INSERT INTO users (username,password_hash,role,created_at) VALUES ('friend','','user',CURRENT_TIMESTAMP)`,
+			`INSERT INTO sessions (token_hash,user_id,created_at,expires_at,last_seen) VALUES ('t',1,'2026-01-01 00:00:00','2026-03-01 00:00:00','2026-02-03 04:05:06')`,
+			`INSERT INTO user_oidc_identities (user_id,issuer,subject,email,created_at) VALUES (2,'https://auth.example.com','legacy-2','friend@example.com',CURRENT_TIMESTAMP)`,
+			`INSERT INTO nodes (uid,user_id,name,name_fold,kind,size,created_at,modified_at)
+				VALUES ('00000000000000000000000000000001',2,'kept','kept','file',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+			`INSERT INTO application_passwords (id,user_id,label,secret_hash,created_at) VALUES ('app',2,'rclone','h',CURRENT_TIMESTAMP)`,
+		} {
+			if _, err := d.ExecContext(ctx, query); err != nil {
+				t.Fatalf("%s: %v", query, err)
+			}
+		}
+		if _, err := provider.Up(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var seen time.Time
+		var role string
+		if err := d.QueryRowContext(ctx, "SELECT role,last_seen_at FROM users WHERE username='owner' AND kratos_id IS NULL").Scan(&role, &seen); err != nil ||
+			role != "admin" || !seen.Equal(time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)) {
+			t.Fatalf("owner after upgrade: role=%q seen=%v err=%v", role, seen, err)
+		}
+		var kept int
+		if err := d.QueryRowContext(ctx, `SELECT COUNT(*) FROM users u JOIN user_oidc_identities i ON i.user_id=u.id AND i.subject='legacy-2'
+			JOIN nodes n ON n.user_id=u.id JOIN application_passwords p ON p.user_id=u.id WHERE u.username='friend'`).Scan(&kept); err != nil || kept != 1 {
+			t.Fatalf("friend's data after upgrade: %d, %v", kept, err)
+		}
+		// One identity can only ever own one account.
+		if _, err := d.ExecContext(ctx, "UPDATE users SET kratos_id='same'"); err == nil {
+			t.Fatal("two users share an identity")
 		}
 	})
 }

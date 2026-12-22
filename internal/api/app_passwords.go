@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"errors"
@@ -11,8 +10,6 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
-
-	"github.com/GokhanOfficial/telegramdrive/internal/tg/session"
 )
 
 const appPasswordLimit = 32
@@ -29,9 +26,9 @@ func (s *server) credentialRoutes(mux *http.ServeMux, path string, kind driveCre
 	mux.HandleFunc("GET "+path, s.authenticated(func(w http.ResponseWriter, r *http.Request, u user, _ string) {
 		s.listDriveCredentials(w, r, u, kind)
 	}))
-	mux.HandleFunc("POST "+path, s.authenticated(func(w http.ResponseWriter, r *http.Request, u user, sessionKey string) {
-		s.createDriveCredential(w, r, u, sessionKey, kind)
-	}))
+	mux.HandleFunc("POST "+path, s.authenticated(s.recentlySignedIn(func(w http.ResponseWriter, r *http.Request, u user, _ string) {
+		s.createDriveCredential(w, r, u, kind)
+	})))
 	mux.HandleFunc("DELETE "+path+"/{id}", s.authenticated(func(w http.ResponseWriter, r *http.Request, u user, _ string) {
 		s.revokeDriveCredential(w, r, u, kind)
 	}))
@@ -70,67 +67,30 @@ func (s *server) listDriveCredentials(w http.ResponseWriter, r *http.Request, u 
 	respond(w, http.StatusOK, map[string]any{"items": items})
 }
 
-func (s *server) createDriveCredential(w http.ResponseWriter, r *http.Request, u user, sessionKey string, kind driveCredential) {
+func (s *server) createDriveCredential(w http.ResponseWriter, r *http.Request, u user, kind driveCredential) {
 	var body struct {
-		Label    string `json:"label"`
-		Password string `json:"password"`
-		TOTPCode string `json:"totp_code"`
+		Label string `json:"label"`
 	}
 	if !decode(w, r, &body) {
 		return
 	}
 	body.Label = strings.TrimSpace(body.Label)
 	if body.Label == "" || len(body.Label) > 128 || !utf8.ValidString(body.Label) ||
-		strings.ContainsAny(body.Label, "\x00\r\n") || len(body.Password) > 1024 {
-		problem(w, http.StatusBadRequest, "invalid_request", "Invalid label or password")
+		strings.ContainsAny(body.Label, "\x00\r\n") {
+		problem(w, http.StatusBadRequest, "invalid_request", "Invalid label")
 		return
 	}
-	if !s.limitPasswords(w, r) {
-		return
-	}
-	defer func() { <-s.passwordWork }()
 	ctx := r.Context()
 	owner, _ := strconv.ParseInt(u.ID, 10, 64)
-	var hash string
-	if err := s.db.QueryRowContext(ctx, s.db.Rebind("SELECT password_hash FROM users WHERE id = ?"), owner).Scan(&hash); err != nil {
-		failed(w, r, err)
-		return
-	}
-	if !matchesPassword(body.Password, hash) {
-		problem(w, http.StatusForbidden, "invalid_credentials", "Invalid credentials")
-		return
-	}
 	item := driveCredentialInfo{ID: hex.EncodeToString(randBytes(16)), Label: body.Label, CreatedAt: time.Now().UTC()}
 	secret := hex.EncodeToString(randBytes(32))
 	err := s.db.InTx(ctx, func(tx *sql.Tx) error {
 		if err := s.lockTree(ctx, tx, owner); err != nil {
 			return err
 		}
-		var sealed []byte
-		var last *int64
-		if err := tx.QueryRowContext(ctx, s.db.Rebind(`SELECT u.totp_secret_enc, u.totp_last_step
-			FROM users u JOIN sessions s ON s.user_id = u.id WHERE u.id = ? AND u.disabled_at IS NULL
-			AND u.password_hash = ? AND s.token_hash = ? AND s.expires_at > ?`),
-			owner, hash, sessionKey, item.CreatedAt).Scan(&sealed, &last); err != nil {
+		// The account may have been disabled since the request was admitted.
+		if err := tx.QueryRowContext(ctx, s.db.Rebind("SELECT id FROM users WHERE id = ? AND disabled_at IS NULL"), owner).Scan(new(int64)); err != nil {
 			return err
-		}
-		if len(sealed) != 0 {
-			key, err := loadKey(s.totpKeyFile)
-			if err != nil {
-				return err
-			}
-			raw, err := session.Open(key, sealed)
-			if err != nil {
-				return err
-			}
-			step, ok := matchTOTP(raw, body.TOTPCode, time.Now(), last)
-			clear(raw)
-			if !ok {
-				return errTOTP
-			}
-			if _, err := tx.ExecContext(ctx, s.db.Rebind("UPDATE users SET totp_last_step = ? WHERE id = ?"), step, owner); err != nil {
-				return err
-			}
 		}
 		var count int
 		if err := tx.QueryRowContext(ctx, s.db.Rebind("SELECT COUNT(*) FROM "+string(kind)+" WHERE user_id = ?"), owner).Scan(&count); err != nil {
@@ -148,8 +108,6 @@ func (s *server) createDriveCredential(w http.ResponseWriter, r *http.Request, u
 		return err
 	})
 	switch {
-	case errors.Is(err, errTOTP):
-		problem(w, http.StatusForbidden, "invalid_totp", "An unused authentication code is required")
 	case errors.Is(err, errAppPasswordLimit):
 		message := "Revoke an application password before creating another"
 		if kind == s3AccessKey {
@@ -171,12 +129,6 @@ func (s *server) createDriveCredential(w http.ResponseWriter, r *http.Request, u
 			Password string `json:"password"`
 		}{item, secret})
 	}
-}
-
-func randBytes(size int) []byte {
-	value := make([]byte, size)
-	rand.Read(value)
-	return value
 }
 
 func (s *server) revokeDriveCredential(w http.ResponseWriter, r *http.Request, u user, kind driveCredential) {
@@ -203,8 +155,8 @@ func (s *server) applicationUser(ctx context.Context, username, secret string) (
 	return drive, err
 }
 
-// revokeDriveCredentials is part of the same transaction as a TOTP/password
-// change or user disable, so issuance cannot race with that change.
+// revokeDriveCredentials is part of the same transaction as disabling a user,
+// so issuance cannot race with that change.
 func (s *server) revokeDriveCredentials(ctx context.Context, tx *sql.Tx, owner int64) error {
 	for _, kind := range []driveCredential{webDAVPassword, s3AccessKey} {
 		if _, err := tx.ExecContext(ctx, s.db.Rebind("DELETE FROM "+string(kind)+" WHERE user_id = ?"), owner); err != nil {

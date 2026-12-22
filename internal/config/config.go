@@ -11,9 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/knadh/koanf/parsers/yaml"
 	"github.com/knadh/koanf/providers/confmap"
@@ -36,8 +38,7 @@ type Config struct {
 	Spool    SpoolConfig    `koanf:"spool"`
 	Memory   MemoryConfig   `koanf:"memory"`
 	Runtime  RuntimeConfig  `koanf:"runtime"`
-	OIDC     OIDCConfig     `koanf:"oidc"`
-	Setup    SetupConfig    `koanf:"setup"`
+	Kratos   KratosConfig   `koanf:"kratos"`
 
 	DownloadCache DownloadCacheConfig `koanf:"download-cache"`
 
@@ -123,22 +124,61 @@ type RuntimeConfig struct {
 	BackupKeep         int    `koanf:"backup-keep"`
 }
 
-// OIDCConfig configures optional OpenID Connect (OIDC) sign-in.
-type OIDCConfig struct {
-	Enabled              bool   `koanf:"enabled"`
-	Issuer               string `koanf:"issuer"`
-	ClientID             string `koanf:"client-id"`
-	ClientSecret         string `koanf:"client-secret"`
-	RedirectURL          string `koanf:"redirect-url"`
-	DisplayName          string `koanf:"display-name"`
-	Scopes               string `koanf:"scopes"`
-	AutoRegister         bool   `koanf:"auto-register"`
-	DisablePasswordLogin bool   `koanf:"disable-password-login"`
+// KratosConfig points at the Ory Kratos server that owns every browser
+// identity and session, and decides who is an administrator.
+type KratosConfig struct {
+	// PublicURL is how browsers reach the Kratos public API: the http(s) URL of
+	// a central Kratos, or a path such as /_auth on this origin, which the
+	// server then proxies to InternalURL.
+	PublicURL string `koanf:"public-url"`
+	// InternalURL is how this server reaches the Kratos public API.
+	InternalURL string `koanf:"internal-url"`
+	// PortalSettingsURL links to a central account portal. Empty keeps account
+	// security inside the app, on the Kratos settings flow.
+	PortalSettingsURL string `koanf:"portal-settings-url"`
+	// AdminRole is the identity metadata_public.role that grants admin.
+	AdminRole string `koanf:"admin-role"`
+	// AdminEmails is a comma-separated fallback list of verified addresses.
+	AdminEmails string `koanf:"admin-emails"`
 }
 
-// SetupConfig configures optional initial administrator setup controls.
-type SetupConfig struct {
-	Token string `koanf:"token"`
+// plainEnv names the variables that carry no TELEGRAMDRIVE_ prefix. They are
+// shared by every app that signs in through the same Kratos.
+var plainEnv = map[string]string{
+	"kratos.public-url":          "KRATOS_PUBLIC_URL",
+	"kratos.internal-url":        "KRATOS_INTERNAL_URL",
+	"kratos.portal-settings-url": "PORTAL_SETTINGS_URL",
+	"kratos.admin-role":          "ADMIN_ROLE_NAME",
+	"kratos.admin-emails":        "ADMIN_EMAILS",
+}
+
+var proxyPathPattern = regexp.MustCompile(`^/[A-Za-z0-9_-]+$`)
+
+// ProxyPath is the path the server proxies to Kratos, or "" when browsers
+// reach a central Kratos directly.
+func (c KratosConfig) ProxyPath() string {
+	if strings.HasPrefix(c.PublicURL, "/") {
+		return c.PublicURL
+	}
+	return ""
+}
+
+// Emails returns the entries of AdminEmails.
+func (c KratosConfig) Emails() []string {
+	return strings.FieldsFunc(c.AdminEmails, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
+}
+
+// Require reports whether sign-in is configured. Only the server needs it;
+// recovery and the other commands run without Kratos.
+func (c KratosConfig) Require() error {
+	var errs []error
+	if c.PublicURL == "" {
+		errs = append(errs, errors.New("config: KRATOS_PUBLIC_URL (kratos.public-url) must be set, for example /_auth or https://id.example.com"))
+	}
+	if c.InternalURL == "" {
+		errs = append(errs, errors.New("config: KRATOS_INTERNAL_URL (kratos.internal-url) must be set, for example http://kratos:4433"))
+	}
+	return errors.Join(errs...)
 }
 
 // Default file names placed under the data directory when the corresponding
@@ -181,16 +221,11 @@ func defaults() map[string]any {
 		"runtime.caption-mode":         "plain",
 		"runtime.backup-hours":         24,
 		"runtime.backup-keep":          7,
-		"oidc.enabled":                 false,
-		"oidc.issuer":                  "",
-		"oidc.client-id":               "",
-		"oidc.client-secret":           "",
-		"oidc.redirect-url":            "",
-		"oidc.display-name":            "SSO",
-		"oidc.scopes":                  "openid profile email",
-		"oidc.auto-register":           true,
-		"oidc.disable-password-login":  false,
-		"setup.token":                  "",
+		"kratos.public-url":            "",
+		"kratos.internal-url":          "",
+		"kratos.portal-settings-url":   "",
+		"kratos.admin-role":            "admin",
+		"kratos.admin-emails":          "",
 
 		"download-cache.max-bytes":      int64(0),
 		"download-cache.min-free-bytes": int64(0),
@@ -227,7 +262,7 @@ func Load(path string) (*Config, error) {
 	cfg.sources = make(map[string]string)
 	for key := range locked {
 		cfg.sources[key] = "file"
-		if _, ok := os.LookupEnv(EnvPrefix + envSuffix(key)); ok {
+		if _, ok := os.LookupEnv(envName(key)); ok {
 			cfg.sources[key] = "env"
 		}
 	}
@@ -300,26 +335,30 @@ func isEmptySection(v any) bool {
 	return ok && len(m) == 0
 }
 
-// loadEnv applies TELEGRAMDRIVE_* variables. Each known key is normalised
-// (dots and dashes become underscores, upper-cased) and matched exactly
-// against the variable name without its prefix.
+// loadEnv applies TELEGRAMDRIVE_* variables and the ones in plainEnv. Each
+// known key is normalised (dots and dashes become underscores, upper-cased)
+// and matched exactly against the variable name without its prefix.
 func loadEnv(k *koanf.Koanf, environ []string, known map[string]reflect.Kind, locked map[string]bool) error {
 	byEnv := make(map[string]string, len(known))
 	for key := range known {
-		byEnv[EnvPrefix+envSuffix(key)] = key
+		byEnv[envName(key)] = key
 	}
 
 	slices.Sort(environ)
 	var errs []error
 	for _, kv := range environ {
 		name, raw, _ := strings.Cut(kv, "=")
-		if !strings.HasPrefix(name, EnvPrefix) {
+		prefixed := strings.HasPrefix(name, EnvPrefix)
+		key, ok := byEnv[name]
+		if !ok && !prefixed {
 			continue
 		}
-		key, ok := byEnv[name]
 		if !ok {
 			errs = append(errs, fmt.Errorf("config: environment variable %s does not match any configuration key", name))
 			continue
+		}
+		if raw == "" && !prefixed {
+			continue // Compose passes unset optional variables on as empty.
 		}
 		if raw == "" {
 			errs = append(errs, fmt.Errorf("config: environment variable %s must not be empty", name))
@@ -339,8 +378,11 @@ func loadEnv(k *koanf.Koanf, environ []string, known map[string]reflect.Kind, lo
 	return errors.Join(errs...)
 }
 
-func envSuffix(key string) string {
-	return strings.ToUpper(strings.NewReplacer(".", "_", "-", "_").Replace(key))
+func envName(key string) string {
+	if name, ok := plainEnv[key]; ok {
+		return name
+	}
+	return EnvPrefix + strings.ToUpper(strings.NewReplacer(".", "_", "-", "_").Replace(key))
 }
 
 func parseEnvValue(kind reflect.Kind, raw string) (any, error) {
@@ -387,6 +429,9 @@ func knownKeys() map[string]reflect.Kind {
 
 // deriveDefaults fills paths that default to locations under DataDir.
 func (c *Config) deriveDefaults() {
+	c.Kratos.PublicURL = strings.TrimRight(strings.TrimSpace(c.Kratos.PublicURL), "/")
+	c.Kratos.InternalURL = strings.TrimRight(strings.TrimSpace(c.Kratos.InternalURL), "/")
+	c.Kratos.PortalSettingsURL = strings.TrimSpace(c.Kratos.PortalSettingsURL)
 	if c.Archive.SpoolDir == "" {
 		c.Archive.SpoolDir = filepath.Join(c.DataDir, "archive-spool")
 	}
@@ -495,35 +540,29 @@ func (c *Config) Validate() error {
 	if c.Runtime.BackupHours < 0 || c.Runtime.BackupHours > 168 || c.Runtime.BackupKeep < 1 || c.Runtime.BackupKeep > 30 {
 		bad("runtime.backup-hours", "must be within 0–168 with 1–30 retained copies")
 	}
-	if c.OIDC.Enabled {
-		if !isHTTPURL(c.OIDC.Issuer) {
-			bad("oidc.issuer", "must be an http(s) URL when oidc.enabled is true")
+	if path := c.Kratos.ProxyPath(); path != "" {
+		if !proxyPathPattern.MatchString(path) || slices.Contains([]string{"/api", "/webdav", "/s3", "/healthz", "/assets"}, path) {
+			bad("kratos.public-url", "a path must be a single unused segment such as /_auth")
 		}
-		if strings.TrimSpace(c.OIDC.ClientID) == "" {
-			bad("oidc.client-id", "must not be empty when oidc.enabled is true")
-		}
-		if strings.TrimSpace(c.OIDC.ClientSecret) == "" {
-			bad("oidc.client-secret", "must not be empty when oidc.enabled is true")
-		}
-		if !isHTTPURL(c.OIDC.RedirectURL) {
-			bad("oidc.redirect-url", "must be an http(s) URL when oidc.enabled is true")
-		}
-		if strings.TrimSpace(c.OIDC.DisplayName) == "" {
-			bad("oidc.display-name", "must not be empty when oidc.enabled is true")
-		}
-	} else if c.OIDC.DisablePasswordLogin {
-		bad("oidc.disable-password-login", "cannot be true when oidc.enabled is false")
+	} else if c.Kratos.PublicURL != "" && !isHTTPURL(c.Kratos.PublicURL) {
+		bad("kratos.public-url", "must be an http(s) URL or a path such as /_auth")
+	}
+	if c.Kratos.InternalURL != "" && !isHTTPURL(c.Kratos.InternalURL) {
+		bad("kratos.internal-url", "must be an http(s) URL")
+	}
+	if c.Kratos.PortalSettingsURL != "" && !isHTTPURL(c.Kratos.PortalSettingsURL) {
+		bad("kratos.portal-settings-url", "must be an http(s) URL")
+	}
+	if strings.TrimSpace(c.Kratos.AdminRole) == "" {
+		bad("kratos.admin-role", "must not be empty")
 	}
 	return errors.Join(errs...)
 }
 
 func isHTTPURL(raw string) bool {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return false
-	}
 	u, err := url.Parse(raw)
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" &&
+		u.User == nil && u.RawQuery == "" && u.Fragment == ""
 }
 
 // Source reports the configuration layer that locked a setting, if any.

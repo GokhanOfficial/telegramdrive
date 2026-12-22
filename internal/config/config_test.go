@@ -286,43 +286,57 @@ func TestUploadBufferBudgetMustFitOneSlot(t *testing.T) {
 	}
 }
 
-func TestOIDCConfigValidation(t *testing.T) {
+func TestKratosConfig(t *testing.T) {
 	cfg, err := Load("")
 	if err != nil {
-		t.Fatalf("default Load: %v", err)
+		t.Fatal(err)
 	}
-	if cfg.OIDC.Enabled || !cfg.OIDC.AutoRegister {
-		t.Fatalf("unexpected OIDC defaults: %+v", cfg.OIDC)
+	if cfg.Kratos.AdminRole != "admin" || len(cfg.Kratos.Emails()) != 0 {
+		t.Fatalf("unexpected defaults: %+v", cfg.Kratos)
 	}
-	if cfg.OIDC.DisablePasswordLogin {
-		t.Fatalf("expected password login to remain enabled by default")
-	}
-
-	t.Setenv("TELEGRAMDRIVE_OIDC_DISABLE_PASSWORD_LOGIN", "true")
-	if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "oidc.disable-password-login") {
-		t.Fatalf("expected error when disabling password login without OIDC, got %v", err)
+	err = cfg.Kratos.Require()
+	if err == nil || !strings.Contains(err.Error(), "KRATOS_PUBLIC_URL") || !strings.Contains(err.Error(), "KRATOS_INTERNAL_URL") {
+		t.Fatalf("missing Kratos settings: %v", err)
 	}
 
-	t.Setenv("TELEGRAMDRIVE_OIDC_ENABLED", "true")
-	_, err = Load("")
-	for _, want := range []string{"oidc.issuer", "oidc.client-id", "oidc.client-secret", "oidc.redirect-url"} {
-		if err == nil || !strings.Contains(err.Error(), want) {
-			t.Fatalf("expected error mentioning %s, got %v", want, err)
-		}
-	}
-
-	t.Setenv("TELEGRAMDRIVE_OIDC_ISSUER", "https://auth.example.com")
-	t.Setenv("TELEGRAMDRIVE_OIDC_CLIENT_ID", "example-client")
-	t.Setenv("TELEGRAMDRIVE_OIDC_CLIENT_SECRET", "example-placeholder")
-	t.Setenv("TELEGRAMDRIVE_OIDC_REDIRECT_URL", "https://drive.example.com/api/auth/oidc/callback")
-	t.Setenv("TELEGRAMDRIVE_OIDC_DISPLAY_NAME", "Casdoor")
-	t.Setenv("TELEGRAMDRIVE_SETUP_TOKEN", "example-setup-key")
+	t.Setenv("KRATOS_PUBLIC_URL", "https://id.example.com/")
+	t.Setenv("KRATOS_INTERNAL_URL", "http://ory-kratos:4433/")
+	t.Setenv("PORTAL_SETTINGS_URL", "https://auth.example.com/settings")
+	t.Setenv("ADMIN_ROLE_NAME", "operator")
+	t.Setenv("ADMIN_EMAILS", "ada@example.com, grace@example.com")
 	cfg, err = Load("")
 	if err != nil {
-		t.Fatalf("valid OIDC config rejected: %v", err)
+		t.Fatal(err)
 	}
-	if !cfg.OIDC.Enabled || cfg.OIDC.DisplayName != "Casdoor" || cfg.Setup.Token != "example-setup-key" {
-		t.Fatalf("unexpected OIDC config: %+v / %+v", cfg.OIDC, cfg.Setup)
+	want := KratosConfig{PublicURL: "https://id.example.com", InternalURL: "http://ory-kratos:4433",
+		PortalSettingsURL: "https://auth.example.com/settings", AdminRole: "operator",
+		AdminEmails: "ada@example.com, grace@example.com"}
+	if cfg.Kratos != want || cfg.Kratos.Require() != nil || cfg.Kratos.ProxyPath() != "" || len(cfg.Kratos.Emails()) != 2 {
+		t.Fatalf("Kratos config = %+v", cfg.Kratos)
+	}
+
+	// Compose passes unset optional variables on as empty.
+	t.Setenv("KRATOS_PUBLIC_URL", "/_auth/")
+	t.Setenv("ADMIN_ROLE_NAME", "")
+	t.Setenv("ADMIN_EMAILS", "")
+	cfg, err = Load("")
+	if err != nil || cfg.Kratos.ProxyPath() != "/_auth" || cfg.Kratos.AdminRole != "admin" {
+		t.Fatalf("bundled Kratos config = %+v, %v", cfg.Kratos, err)
+	}
+
+	for _, bad := range []string{"/api", "/webdav", "/a/b", "/..", "ftp://id.example.com", "id.example.com", "https://user:pass@id.example.com"} {
+		t.Setenv("KRATOS_PUBLIC_URL", bad)
+		if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "kratos.public-url") {
+			t.Errorf("KRATOS_PUBLIC_URL=%s accepted: %v", bad, err)
+		}
+	}
+}
+
+// Leftovers of the former sign-in must not go unnoticed.
+func TestRemovedOIDCVariablesAreRejected(t *testing.T) {
+	t.Setenv("TELEGRAMDRIVE_OIDC_ENABLED", "true")
+	if _, err := Load(""); err == nil || !strings.Contains(err.Error(), "TELEGRAMDRIVE_OIDC_ENABLED") {
+		t.Fatalf("got %v", err)
 	}
 }
 

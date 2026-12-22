@@ -25,83 +25,50 @@ import (
 	"github.com/GokhanOfficial/telegramdrive/internal/tg/fake"
 )
 
-func TestSetupAndSession(t *testing.T) {
-	dbtest.ForEachDialect(t, testSetupAndSession)
+func TestAccountsAndFolders(t *testing.T) {
+	dbtest.ForEachDialect(t, testAccountsAndFolders)
 }
 
-func testSetupAndSession(t *testing.T, database *db.DB) {
-	handler, closeStorage := New(database, &config.Config{
-		Crypto:  config.CryptoConfig{KeyFile: filepath.Join(t.TempDir(), "master.key")},
-		DataDir: t.TempDir(), Telegram: config.TelegramConfig{Backend: "fake"},
-	}, nil)
-	defer closeStorage()
-	const credentials = `{"username":"owner","password":"long-test-password"}`
-	call := func(method, path, body string, csrf bool, cookie *http.Cookie, want int) *httptest.ResponseRecorder {
+func testAccountsAndFolders(t *testing.T, database *db.DB) {
+	handler, session := phase1API(t, database, &config.Config{})
+	call := func(cookie *http.Cookie, method, path, body string, want int) *httptest.ResponseRecorder {
 		t.Helper()
-		request := httptest.NewRequest(method, path, strings.NewReader(body))
-		if csrf {
-			request.Header.Set("X-TGD-CSRF", "1")
-		}
-		if cookie != nil {
-			request.AddCookie(cookie)
-		}
-		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, request)
-		if response.Code != want {
-			t.Fatalf("%s %s: got %d, want %d: %s", method, path, response.Code, want, response.Body)
-		}
-		return response
+		return phase1Request(t, handler, cookie, method, path, body, want, "")
 	}
-	call("GET", "/api/auth/me", "", false, nil, 401)
-	call("POST", "/api/setup/admin", credentials, false, nil, 403)
-	session := call("POST", "/api/setup/admin", credentials, true, nil, 201).Result().Cookies()[0]
-	if !session.HttpOnly || session.SameSite != http.SameSiteLaxMode {
-		t.Fatalf("incorrect session cookie attributes")
-	}
-	call("POST", "/api/setup/admin", credentials, true, nil, 409)
-	call("GET", "/api/auth/me", "", false, session, 200)
-	folder := call("POST", "/api/nodes", `{"parent_id":"0","name":"Movies"}`, true, session, 201)
+	call(nil, "GET", "/api/auth/me", "", 401)
+	folder := call(session, "POST", "/api/nodes", `{"parent_id":"0","name":"Movies"}`, 201)
 	var created struct {
 		ID string `json:"id"`
 	}
 	if err := json.Unmarshal(folder.Body.Bytes(), &created); err != nil || created.ID == "" {
 		t.Fatalf("missing folder ID: %s", folder.Body)
 	}
-	call("POST", "/api/nodes", `{"parent_id":"0","name":"Movies"}`, true, session, 409)
-	call("POST", "/api/nodes", `{"parent_id":"0","name":"Movies","exist_ok":true}`, true, session, 200)
-	call("GET", "/api/nodes/"+created.ID, "", false, session, 200)
-	list := call("GET", "/api/nodes/0/children", "", false, session, 200)
+	unprotected := httptest.NewRequest("POST", "/api/nodes", strings.NewReader(`{"parent_id":"0","name":"No CSRF header"}`))
+	unprotected.AddCookie(session)
+	refused := httptest.NewRecorder()
+	handler.ServeHTTP(refused, unprotected)
+	if refused.Code != 403 {
+		t.Fatalf("mutation without the CSRF header: got %d", refused.Code)
+	}
+	call(session, "POST", "/api/nodes", `{"parent_id":"0","name":"Movies"}`, 409)
+	call(session, "POST", "/api/nodes", `{"parent_id":"0","name":"Movies","exist_ok":true}`, 200)
+	call(session, "GET", "/api/nodes/"+created.ID, "", 200)
+	list := call(session, "GET", "/api/nodes/0/children", "", 200)
 	if !strings.Contains(list.Body.String(), `"total":1`) {
 		t.Fatalf("folder missing from root listing: %s", list.Body)
 	}
-	call("GET", "/api/admin/users", "", false, session, 200)
-	call("GET", "/api/admin/jobs?limit=2", "", false, session, 200)
-	call("PATCH", "/api/admin/users/1", `{"disabled":true}`, true, session, 409)
-	friend := call("POST", "/api/admin/users", `{"username":"friend","password":"another-long-password","role":"user","quota_bytes":0}`, true, session, 201)
-	var account struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal(friend.Body.Bytes(), &account); err != nil || account.ID == "" {
-		t.Fatalf("missing user ID: %s", friend.Body)
-	}
-	friendSession := call("POST", "/api/auth/login", `{"username":"friend","password":"another-long-password"}`, true, nil, 200).Result().Cookies()[0]
-	call("GET", "/api/admin/users", "", false, friendSession, 403)
-	call("GET", "/api/nodes/"+created.ID, "", false, friendSession, 404)
-	call("POST", "/api/nodes", `{"parent_id":"`+created.ID+`","name":"Private"}`, true, friendSession, 404)
-	call("PATCH", "/api/admin/users/"+account.ID, `{"disabled":true,"quota_bytes":null}`, true, session, 200)
-	call("GET", "/api/auth/me", "", false, friendSession, 401)
-	invitation := call("POST", "/api/admin/invites", `{"role":"user","expires_in_hours":4}`, true, session, 201)
-	var issued invite
-	if err := json.Unmarshal(invitation.Body.Bytes(), &issued); err != nil || issued.URL == "" {
-		t.Fatalf("invalid invitation: %s", invitation.Body)
-	}
-	invitePath := "/api/invites/" + strings.TrimPrefix(issued.URL, "/invite/")
-	call("GET", invitePath, "", false, nil, 200)
-	call("POST", invitePath+"/accept", `{"username":"invitee","password":"another-long-password"}`, true, nil, 201)
-	call("POST", invitePath+"/accept", `{"username":"second","password":"another-long-password"}`, true, nil, 404)
-	call("POST", "/api/auth/logout", "", true, session, 204)
-	call("GET", "/api/auth/me", "", false, session, 401)
-	call("POST", "/api/auth/login", credentials, true, nil, 200)
+	call(session, "GET", "/api/admin/users", "", 200)
+	call(session, "GET", "/api/admin/jobs?limit=2", "", 200)
+	call(session, "PATCH", "/api/admin/users/1", `{"disabled":true}`, 409)
+
+	friend := signIn(t, handler, "friend", "user")
+	call(friend, "GET", "/api/admin/users", "", 403)
+	call(friend, "GET", "/api/nodes/"+created.ID, "", 404)
+	call(friend, "POST", "/api/nodes", `{"parent_id":"`+created.ID+`","name":"Private"}`, 404)
+	call(session, "PATCH", "/api/admin/users/2", `{"disabled":true,"quota_bytes":null}`, 200)
+	phase1Request(t, handler, friend, "GET", "/api/auth/me", "", 403, "account_disabled")
+	call(session, "PATCH", "/api/admin/users/2", `{"disabled":false}`, 200)
+	call(friend, "GET", "/api/auth/me", "", 200)
 }
 
 func TestEncryptedUploadResumeAndRange(t *testing.T) {
@@ -112,6 +79,7 @@ func testEncryptedUploadResumeAndRange(t *testing.T, database *db.DB) {
 	dir := t.TempDir()
 	cfg := &config.Config{
 		Crypto:  config.CryptoConfig{KeyFile: filepath.Join(dir, "master.key")},
+		Kratos:  testKratos(),
 		DataDir: dir, Telegram: config.TelegramConfig{Backend: "fake"},
 	}
 	if runtime.GOOS == "linux" {
@@ -140,7 +108,7 @@ func testEncryptedUploadResumeAndRange(t *testing.T, database *db.DB) {
 		}
 		return out
 	}
-	session = call("POST", "/api/setup/admin", []byte(`{"username":"owner","password":"long-test-password"}`), 0, "", 201).Result().Cookies()[0]
+	session = signIn(t, handler, "owner", "admin")
 	call("POST", "/api/setup/encryption", []byte(`{"passphrase":"a-test-vault-passphrase"}`), 0, "", 200)
 	call("POST", "/api/admin/accounts", []byte(`{"kind":"bot","token":"offline-test-token","label":"Dev"}`), 0, "", 201)
 	call("POST", "/api/admin/channels", []byte(`{"owner_user_id":"1","telegram_id":100}`), 0, "", 201)

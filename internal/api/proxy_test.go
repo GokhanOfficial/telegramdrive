@@ -18,7 +18,7 @@ func TestProxyAdmin(t *testing.T) {
 		cfg := &config.Config{}
 		cfg.Runtime.BackupHours = 0
 		h, admin := phase1API(t, database, cfg)
-		other := storageOtherUser(t, h, admin)
+		other := signIn(t, h, "other", "user")
 		for _, method := range []string{"GET", "PUT"} {
 			phase1Request(t, h, other, method, proxyPath, "{}", 403, "forbidden")
 		}

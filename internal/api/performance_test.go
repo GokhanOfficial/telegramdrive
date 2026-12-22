@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GokhanOfficial/telegramdrive/internal/config"
 	tgcrypto "github.com/GokhanOfficial/telegramdrive/internal/crypto"
 	"github.com/GokhanOfficial/telegramdrive/internal/db"
+	"github.com/GokhanOfficial/telegramdrive/internal/kratos"
 	"github.com/GokhanOfficial/telegramdrive/internal/tg"
 )
 
@@ -23,7 +25,8 @@ func performanceDrive(t testing.TB) (protocolDrive, *http.Cookie) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { database.Close() })
-	cookie := &http.Cookie{Name: sessionCookie, Value: strings.Repeat("a", 64)}
+	identity := testIdentity("owner", "user")
+	cookie := sharedKratos().SignIn(sharedKratos().AddIdentity(identity))
 	now := time.Now().UTC()
 	exec := func(query string, args ...any) {
 		t.Helper()
@@ -31,13 +34,13 @@ func performanceDrive(t testing.TB) (protocolDrive, *http.Cookie) {
 			t.Fatal(err)
 		}
 	}
-	exec("INSERT INTO users (username,password_hash,created_at) VALUES ('owner','',?)", now)
-	exec("INSERT INTO sessions (token_hash,user_id,created_at,expires_at,last_seen,user_agent) VALUES (?,1,?,?,?,'')", tokenHash(cookie.Value), now, now.Add(time.Hour), now)
+	exec("INSERT INTO users (username,created_at,kratos_id) VALUES ('owner',?,?)", now, identity.ID)
 	exec(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<5000)
  INSERT INTO nodes (uid,user_id,parent_id,name,kind,size,created_at,modified_at)
  SELECT printf('%032x',i),1,CASE WHEN i<=20 THEN NULL ELSE 1+i%20 END,printf('item%d',i),
  CASE WHEN i<=20 THEN 'dir' ELSE 'file' END,CASE WHEN i<=20 THEN 0 ELSE 1 END,?,? FROM seq`, now, now)
-	return protocolDrive{s: &server{db: database}, owner: 1}, cookie
+	return protocolDrive{s: &server{db: database, config: &config.Config{Kratos: testKratos()},
+		sessions: kratos.NewSessions(kratos.NewClient(sharedKratos().URL), nil)}, owner: 1}, cookie
 }
 
 func BenchmarkMetadata(b *testing.B) {
@@ -170,7 +173,7 @@ func TestMetadataPlans(t *testing.T) {
 			t.Errorf("unexpected %s plan", label)
 		}
 	}
-	check("auth", sessionUserQuery, "SEARCH s", "", time.Now())
+	check("auth", "SELECT id FROM users WHERE kratos_id = ?", "users_kratos_id", "")
 	check("usage", "SELECT sum(size) FROM nodes WHERE user_id=?", "COVERING INDEX nodes_user_size", 1)
 	root, args := childFilter(1, 0)
 	check("root", "SELECT "+d.s.nodeFields()+root+" AND n.name=?", "name=?", append(args, "item1")...)

@@ -20,7 +20,7 @@ func TestFolderSizes(t *testing.T) {
 		ctx := t.Context()
 		s := &server{db: d, config: &config.Config{}, jobs: jobs.New(d, nil)}
 		now := time.Now().UTC()
-		phase1SQL(t, d, "INSERT INTO users(username,password_hash,created_at) VALUES ('one','',?),('two','',?)", now, now)
+		phase1SQL(t, d, "INSERT INTO users(username,created_at) VALUES ('one',?),('two',?)", now, now)
 		root := storageNode(t, d, 1, nil, "root", "dir", "", 0, false, now)
 		nested := storageNode(t, d, 1, &root, "nested", "dir", "", 0, false, now)
 		empty := storageNode(t, d, 1, nil, "empty", "dir", "", 0, false, now)

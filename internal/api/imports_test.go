@@ -2,8 +2,6 @@ package api
 
 import (
 	"bytes"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +20,7 @@ import (
 	"github.com/GokhanOfficial/telegramdrive/internal/db"
 	"github.com/GokhanOfficial/telegramdrive/internal/db/dbtest"
 	"github.com/GokhanOfficial/telegramdrive/internal/jobs"
+	"github.com/GokhanOfficial/telegramdrive/internal/kratos"
 	"github.com/GokhanOfficial/telegramdrive/internal/textfold"
 	"github.com/GokhanOfficial/telegramdrive/internal/tg"
 	"github.com/GokhanOfficial/telegramdrive/internal/tg/fake"
@@ -43,12 +42,13 @@ func importFixtureFor(t *testing.T, database *db.DB) *importFixture {
 	t.Helper()
 	storage := fake.New(fake.Options{})
 	store := accounts.NewStore(database, nil)
-	s := &server{db: database, config: &config.Config{}, accounts: store,
-		router: accounts.NewRouter(store, nil), jobs: jobs.New(database, nil), storage: storage,
+	s := &server{db: database, config: &config.Config{Kratos: testKratos()}, accounts: store,
+		sessions: kratos.NewSessions(kratos.NewClient(sharedKratos().URL), nil),
+		router:   accounts.NewRouter(store, nil), jobs: jobs.New(database, nil), storage: storage,
 		activeParts: make(map[int64]int), uploadWork: make(chan struct{}, 3)}
 	f := &importFixture{s: s, storage: storage, database: database}
 	now := time.Now().UTC()
-	f.exec(t, "INSERT INTO users (username,password_hash,created_at) VALUES ('owner','x',?), ('other','x',?)", now, now)
+	f.exec(t, "INSERT INTO users (username,created_at) VALUES ('owner',?), ('other',?)", now, now)
 	f.row(t, &f.bot, "INSERT INTO accounts (kind,label,owner_user_id,telegram_username,created_at) VALUES ('bot','relay',1,'RelayBot',?) RETURNING id", now)
 	f.row(t, &f.relay, "INSERT INTO accounts (kind,label,owner_user_id,telegram_username,created_at) VALUES ('bot','relay2',1,'RelayBot2',?) RETURNING id", now)
 	f.row(t, &f.user, "INSERT INTO accounts (kind,label,owner_user_id,is_premium,telegram_username,created_at) VALUES ('user','alice',1,TRUE,'alice',?) RETURNING id", now)
@@ -91,13 +91,9 @@ func (f *importFixture) handler() http.Handler {
 
 func (f *importFixture) login(t *testing.T, userID int64) *http.Cookie {
 	t.Helper()
-	var raw [32]byte
-	rand.Read(raw[:])
-	token := hex.EncodeToString(raw[:])
-	now := time.Now().UTC()
-	f.exec(t, "INSERT INTO sessions (token_hash,user_id,created_at,expires_at,last_seen,user_agent) VALUES (?,?,?,?,?,'imports-test')",
-		tokenHash(token), userID, now, now.Add(time.Hour), now)
-	return &http.Cookie{Name: sessionCookie, Value: token}
+	identity := testIdentity([]string{"owner", "other"}[userID-1], "user")
+	f.exec(t, "UPDATE users SET kratos_id=? WHERE id=?", identity.ID, userID)
+	return sharedKratos().SignIn(sharedKratos().AddIdentity(identity))
 }
 
 // runJob executes the import worker for one session as the queue would.
@@ -177,7 +173,7 @@ func TestImportSourcesAPI(t *testing.T) {
 		}
 
 		// Another user sees only their own accounts.
-		other := storageOtherUser(t, h, owner)
+		other := signIn(t, h, "other", "user")
 		res = phase1Request(t, h, other, "GET", "/api/imports/sources", "", http.StatusOK, "")
 		importDecode(t, res, &sources)
 		if len(sources.Bots) != 0 || len(sources.Accounts) != 0 {

@@ -98,10 +98,8 @@ func TestSelfServiceStorageIsolation(t *testing.T) {
 			return phase1Request(t, handler, cookie, method, path, body, status, code).Body.Bytes()
 		}
 		type idResponse struct{ ID string }
-		friendID := isolationJSON[idResponse](t, call(admin, "POST", "/api/admin/users",
-			`{"username":"friend","password":"another-long-password","role":"user"}`, 201, "")).ID
-		friend := phase1Request(t, handler, nil, "POST", "/api/auth/login",
-			`{"username":"friend","password":"another-long-password"}`, 200, "").Result().Cookies()[0]
+		const friendID = "2"
+		friend := signIn(t, handler, "friend", "user")
 		call(admin, "POST", "/api/setup/encryption", `{"passphrase":null}`, 200, "")
 		adminBot := isolationJSON[idResponse](t, call(admin, "POST", "/api/admin/accounts",
 			`{"kind":"bot","token":"offline-owner-bot"}`, 201, "")).ID
@@ -186,7 +184,7 @@ func TestLegacyUploadAssignmentIsReplaced(t *testing.T) {
 		s, _ := correctnessServer(t, d)
 		ctx := t.Context()
 		now := time.Now().UTC()
-		phase1SQL(t, d, "INSERT INTO users (username,password_hash,created_at) VALUES ('friend','unused',?)", now)
+		phase1SQL(t, d, "INSERT INTO users (username,created_at) VALUES ('friend',?)", now)
 		phase1SQL(t, d, "INSERT INTO accounts (kind,owner_user_id,created_at) VALUES ('bot',2,?)", now)
 		phase1SQL(t, d, "INSERT INTO account_channels (account_id,channel_id,is_admin) VALUES (2,1,TRUE)")
 		u := correctnessUpload(t, s, "resume.bin", contenthash.SegmentSize+1)
@@ -211,7 +209,7 @@ func TestForeignGrantsCannotReadOrCopy(t *testing.T) {
 		ctx := t.Context()
 		now := time.Now().UTC()
 		phase1SQL(t, d, "UPDATE accounts SET enabled = FALSE")
-		phase1SQL(t, d, "INSERT INTO users (username,password_hash,created_at) VALUES ('friend','unused',?)", now)
+		phase1SQL(t, d, "INSERT INTO users (username,created_at) VALUES ('friend',?)", now)
 		phase1SQL(t, d, "INSERT INTO accounts (kind,owner_user_id,created_at) VALUES ('bot',2,?)", now)
 		phase1SQL(t, d, "INSERT INTO channels (telegram_id,owner_user_id,created_at) VALUES (200,2,?)", now)
 		phase1SQL(t, d, "INSERT INTO account_channels (account_id,channel_id,is_admin) VALUES (2,1,TRUE), (2,2,TRUE)")

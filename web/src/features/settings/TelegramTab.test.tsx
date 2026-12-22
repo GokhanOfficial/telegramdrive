@@ -20,7 +20,7 @@ await i18n.changeLanguage("en");
 const hash = "0123456789abcdef0123456789abcdef";
 
 const me = (extra: Partial<MeResponse> = {}): MeResponse => ({
-  user: { id: "7", username: "ada", role: "user", locale: "en", quota_bytes: null, used_bytes: 0, root_id: "0", totp_enabled: false },
+  user: { id: "7", username: "ada", role: "user", locale: "en", quota_bytes: null, used_bytes: 0, root_id: "0" },
   config: { dedup_min_bytes: 1, upload_concurrency: 1, trash_retention_days: 1, max_path_bytes: 1 },
   storage_ready: false,
   own_accounts_count: 0,

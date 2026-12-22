@@ -1,31 +1,31 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bot, Check, LogIn, ShieldAlert, ShieldCheck, UserRound } from "lucide-react";
+import { Bot, Check, ShieldAlert, ShieldCheck, UserRound } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Navigate, useNavigate, useSearchParams } from "react-router";
-import { admin, adminAccounts, auth, setup } from "@/api/endpoints";
+import { Navigate, useNavigate } from "react-router";
+import { admin, adminAccounts, setup } from "@/api/endpoints";
 import { errorMessage } from "@/api/errors";
 import type { AdminAccount, SetupStep } from "@/api/types";
 import { FullPageLoader } from "@/app/App";
-import { meKey, useMe } from "@/app/session";
-import { Badge, Button, CheckboxField, Field, Input, Notice, PasswordInput } from "@/components/ui/controls";
+import { useMe } from "@/app/session";
+import { Badge, Button, CheckboxField, Field, Input, Notice } from "@/components/ui/controls";
 import { AddAccountPanel } from "@/features/admin/AddAccount";
 import { AuthLayout } from "@/features/auth/AuthLayout";
 import { NewPasswordFields, passwordOk } from "@/features/auth/passwords";
 import { parseChannelId } from "@/lib/channel";
 import { cn } from "@/lib/cn";
 
-const STEPS: SetupStep[] = ["admin", "encryption", "accounts", "channel", "done"];
+const STEPS: SetupStep[] = ["encryption", "accounts", "channel", "done"];
 
 function Progress({ step }: { step: SetupStep }) {
   const { t } = useTranslation();
   const at = STEPS.indexOf(step);
   return (
     <ol className="mb-6 flex items-center gap-2" aria-label={t("setup.progress")}>
-      {STEPS.slice(0, 4).map((s, i) => (
+      {STEPS.slice(0, 3).map((s, i) => (
         <li key={s} className="flex min-w-0 flex-1 flex-col gap-1.5" aria-current={i === at ? "step" : undefined}>
           <span className={cn("h-1 rounded-full transition-colors", i < at ? "bg-accent" : i === at ? "bg-accent/60" : "bg-line")} />
-          <span className={cn("truncate text-2xs", i === at ? "font-medium text-ink" : "text-ink-3")}>{t(`setup.steps.${s}`)}</span>
+          <span className={cn("truncate text-2xs", i === at ? "font-medium text-ink" : "text-ink-3")}>{t(`setup.steps.${s as Exclude<SetupStep, "admin">}`)}</span>
         </li>
       ))}
     </ol>
@@ -39,137 +39,6 @@ function Panel({ title, lead, children }: { title: ReactNode; lead?: ReactNode; 
       {lead && <p className="mt-1.5 text-sm text-ink-2">{lead}</p>}
       <div className="mt-6">{children}</div>
     </section>
-  );
-}
-
-function AdminStep({ onDone }: { onDone: () => void }) {
-  const { t } = useTranslation();
-  const qc = useQueryClient();
-  const [params] = useSearchParams();
-  const oidcFlow = params.get("oidc") === "1";
-  const oidcErrorCode = params.get("oidc_error");
-  const oidcErrorMessage = oidcErrorCode
-    ? t(`auth.oidcErrors.${oidcErrorCode}`, { defaultValue: t("errors.unknown") })
-    : null;
-
-  const providers = useQuery({ queryKey: ["auth-providers"], queryFn: auth.providers });
-  const pending = useQuery({
-    queryKey: ["setup-oidc-pending"],
-    queryFn: setup.oidcPending,
-    enabled: oidcFlow,
-    staleTime: 0,
-  });
-
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
-  const [confirm, setConfirm] = useState("");
-  const [setupToken, setSetupToken] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (pending.data?.pending && pending.data.suggested_username && !username) {
-      setUsername(pending.data.suggested_username);
-    }
-  }, [pending.data, username]);
-
-  if (oidcFlow && pending.data?.pending) {
-    return (
-      <Panel title={t("setup.oidcAdminTitle")} lead={t("setup.oidcAdminLead")}>
-        <form
-          className="flex flex-col gap-4"
-          onSubmit={async (e) => {
-            e.preventDefault();
-            setBusy(true);
-            setError(null);
-            try {
-              const me = await setup.oidcAdmin({ setup_token: setupToken.trim(), username: username.trim() });
-              qc.setQueryData(meKey, me);
-              onDone();
-            } catch (err) {
-              setError(errorMessage(err, t));
-            } finally {
-              setBusy(false);
-            }
-          }}
-        >
-          {pending.data.email && <Notice tone="accent">{t("setup.oidcSignedInAs", { email: pending.data.email })}</Notice>}
-          <Field label={t("auth.username")} hint={t("auth.usernameHint")}>
-            {(id, d) => (
-              <Input id={id} aria-describedby={d} autoComplete="username" autoCapitalize="none" spellCheck={false} value={username} onChange={(e) => setUsername(e.target.value)} pattern="[A-Za-z0-9._\-]{1,32}" required />
-            )}
-          </Field>
-          <Field label={t("setup.oidcSetupKey")}>
-            {(id) => <PasswordInput id={id} autoFocus autoComplete="off" value={setupToken} onChange={(e) => setSetupToken(e.target.value)} required />}
-          </Field>
-          {error && <Notice tone="danger">{error}</Notice>}
-          <Button type="submit" variant="primary" loading={busy} disabled={!username.trim() || !setupToken.trim()} className="mt-1">
-            {t("setup.oidcClaimAdmin")}
-          </Button>
-        </form>
-      </Panel>
-    );
-  }
-
-  const canStartOIDC = providers.data?.oidc.enabled === true && providers.data.setup_token_configured;
-  const oidcHref = `${providers.data?.oidc.login_url ?? "/api/auth/oidc/login"}?next=${encodeURIComponent("/setup")}`;
-
-  return (
-    <Panel title={t("setup.adminTitle")} lead={t("setup.adminLead")}>
-      {oidcErrorMessage && !error && (
-        <div className="mb-4">
-          <Notice tone="danger">{oidcErrorMessage}</Notice>
-        </div>
-      )}
-      {canStartOIDC && (
-        <div className="mb-4 flex flex-col gap-4">
-          <Button
-            type="button"
-            variant="secondary"
-            className="w-full"
-            icon={<LogIn className="size-4" />}
-            onClick={() => {
-              window.location.assign(oidcHref);
-            }}
-          >
-            {t("setup.oidcStart", { provider: providers.data?.oidc.display_name || "SSO" })}
-          </Button>
-          <div className="flex items-center gap-3 text-xs text-ink-3">
-            <span className="h-px flex-1 bg-line" />
-            <span>{t("setup.oidcOrLocal")}</span>
-            <span className="h-px flex-1 bg-line" />
-          </div>
-        </div>
-      )}
-      <form
-        className="flex flex-col gap-4"
-        onSubmit={async (e) => {
-          e.preventDefault();
-          setBusy(true);
-          setError(null);
-          try {
-            const me = await setup.admin({ username: username.trim(), password });
-            qc.setQueryData(meKey, me);
-            onDone();
-          } catch (err) {
-            setError(errorMessage(err, t));
-          } finally {
-            setBusy(false);
-          }
-        }}
-      >
-        <Field label={t("auth.username")} hint={t("auth.usernameHint")}>
-          {(id, d) => (
-            <Input id={id} aria-describedby={d} autoFocus autoComplete="username" autoCapitalize="none" spellCheck={false} value={username} onChange={(e) => setUsername(e.target.value)} pattern="[A-Za-z0-9._\-]{1,64}" required />
-          )}
-        </Field>
-        <NewPasswordFields password={password} confirm={confirm} onPassword={setPassword} onConfirm={setConfirm} />
-        {error && <Notice tone="danger">{error}</Notice>}
-        <Button type="submit" variant="primary" loading={busy} disabled={!username.trim() || !passwordOk(password, confirm)} className="mt-1">
-          {t("setup.createAdmin")}
-        </Button>
-      </form>
-    </Panel>
   );
 }
 
@@ -390,7 +259,7 @@ export function SetupWizard() {
     document.title = `${t("setup.title")} · TelegramDrive`;
   }, [t]);
 
-  if (status.isPending || (step !== "admin" && me.isPending)) return <FullPageLoader />;
+  if (status.isPending || me.isPending) return <FullPageLoader />;
   if (status.isError)
     return (
       <AuthLayout>
@@ -399,15 +268,14 @@ export function SetupWizard() {
         </Notice>
       </AuthLayout>
     );
-  if (step !== "admin" && !me.data) return <Navigate to="/login?next=%2Fsetup" replace />;
-  if (step !== "admin" && me.data?.user.role !== "admin") return <Navigate to="/files" replace />;
+  if (!me.data) return <Navigate to="/login?next=%2Fsetup" replace />;
+  if (step === "admin" || me.data.user.role !== "admin") return <Navigate to="/files" replace />;
   if (step === "done" && !justFinished) return <Navigate to="/files" replace />;
 
-  const shown: SetupStep = step ?? "admin";
+  const shown: SetupStep = step ?? "encryption";
   return (
     <AuthLayout wide>
       <Progress step={shown} />
-      {shown === "admin" && <AdminStep onDone={advance} />}
       {shown === "encryption" && <EncryptionStep onDone={advance} />}
       {shown === "accounts" && <AccountsStep onDone={advance} />}
       {shown === "channel" && (

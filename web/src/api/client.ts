@@ -71,7 +71,10 @@ export function errorFromResponse(status: number, statusText: string, text: stri
 type Listener = (e: ApiError) => void;
 const listeners = new Set<Listener>();
 
-/** Observes every API failure (used for global 401 / key-locked handling). */
+/**
+ * Observes every API failure (session, reachability and key-locked handling).
+ * A request that got no answer is reported with status 0 and code `network`.
+ */
 export function onApiError(fn: Listener): () => void {
   listeners.add(fn);
   return () => listeners.delete(fn);
@@ -79,6 +82,15 @@ export function onApiError(fn: Listener): () => void {
 
 export function reportApiError(e: ApiError): void {
   listeners.forEach((l) => l(e));
+}
+
+async function send(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (e) {
+    if (e instanceof TypeError) reportApiError(new ApiError(0, "network", ""));
+    throw e;
+  }
 }
 
 async function finish<T>(res: Response): Promise<T> {
@@ -96,7 +108,7 @@ export async function request<T>(method: Method, path: string, body?: unknown, s
   const headers: Record<string, string> = { Accept: "application/json" };
   if (method !== "GET") headers[CSRF_HEADER] = "1";
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  const res = await fetch(`/api${path}`, {
+  const res = await send(`/api${path}`, {
     method,
     headers,
     credentials: "same-origin",
@@ -108,7 +120,7 @@ export async function request<T>(method: Method, path: string, body?: unknown, s
 
 /** PUTs a raw text body (not JSON); the response is JSON like any other call. */
 export async function putText<T>(path: string, text: string, headers: Record<string, string> = {}, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(`/api${path}`, {
+  const res = await send(`/api${path}`, {
     method: "PUT",
     headers: { Accept: "application/json", [CSRF_HEADER]: "1", ...headers },
     credentials: "same-origin",

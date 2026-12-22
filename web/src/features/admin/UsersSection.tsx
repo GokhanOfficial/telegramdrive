@@ -1,15 +1,14 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowUp, Ban, KeyRound, Link2, MoreHorizontal, Pencil, Plus, ShieldCheck, Trash2, UserPlus, UserRound } from "lucide-react";
-import { useEffect, useState } from "react";
+import { ArrowDown, ArrowUp, Ban, Link2, MoreHorizontal, Pencil, Plus, Trash2, UserRound } from "lucide-react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { admin } from "@/api/endpoints";
 import { errorMessage } from "@/api/errors";
-import type { AdminUser, Invite, Role } from "@/api/types";
+import type { AdminUser, Invite } from "@/api/types";
 import { useUser } from "@/app/session";
-import { Badge, Button, Field, IconButton, Input, Notice, ProgressBar, Select, Switch } from "@/components/ui/controls";
+import { Badge, Button, Field, IconButton, Notice, ProgressBar, Select, Switch } from "@/components/ui/controls";
 import { ConfirmDialog, Dialog, DropdownMenu } from "@/components/ui/overlays";
 import { toast } from "@/components/ui/toast";
-import { NewPasswordFields, passwordOk } from "@/features/auth/passwords";
 import { CopyField } from "@/components/ui/CopyField";
 import { formatBytes, formatDate, formatRelative } from "@/lib/format";
 import { BytesInput, QueryState, Rows, SectionHeader } from "./common";
@@ -30,94 +29,9 @@ function QuotaField({ quota, onChange }: { quota: number | null; onChange: (q: n
   );
 }
 
-function RoleField({ role, onChange }: { role: Role; onChange: (r: Role) => void }) {
-  const { t } = useTranslation();
-  return (
-    <Field label={t("users.role")}>
-      {(id) => (
-        <Select<Role>
-          id={id}
-          label={t("users.role")}
-          value={role}
-          onValueChange={onChange}
-          options={[
-            { value: "user", label: t("roles.user") },
-            { value: "admin", label: t("roles.admin") },
-          ]}
-        />
-      )}
-    </Field>
-  );
-}
-
-function NewUserDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
-  const { t } = useTranslation();
-  const qc = useQueryClient();
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
-  const [confirm, setConfirm] = useState("");
-  const [role, setRole] = useState<Role>("user");
-  const [quota, setQuota] = useState<number | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    if (!open) {
-      setUsername("");
-      setPassword("");
-      setConfirm("");
-      setRole("user");
-      setQuota(null);
-      setError(null);
-    }
-  }, [open]);
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={onOpenChange}
-      title={t("users.newTitle")}
-      onSubmit={async () => {
-        setBusy(true);
-        setError(null);
-        try {
-          await admin.createUser({ username: username.trim(), password, role, quota_bytes: quota });
-          toast.success(t("users.created", { name: username.trim() }));
-          void qc.invalidateQueries({ queryKey: ["admin", "users"] });
-          onOpenChange(false);
-        } catch (e) {
-          setError(errorMessage(e, t));
-        } finally {
-          setBusy(false);
-        }
-      }}
-      footer={
-        <>
-          <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            {t("common.cancel")}
-          </Button>
-          <Button type="submit" variant="primary" loading={busy} disabled={!username.trim() || !passwordOk(password, confirm)}>
-            {t("users.create")}
-          </Button>
-        </>
-      }
-    >
-      <div className="flex flex-col gap-4">
-        <Field label={t("auth.username")} hint={t("auth.usernameHint")}>
-          {(id, d) => <Input id={id} aria-describedby={d} autoFocus autoCapitalize="none" spellCheck={false} autoComplete="off" value={username} onChange={(e) => setUsername(e.target.value)} required />}
-        </Field>
-        <NewPasswordFields password={password} confirm={confirm} onPassword={setPassword} onConfirm={setConfirm} />
-        <RoleField role={role} onChange={setRole} />
-        <QuotaField quota={quota} onChange={setQuota} />
-        <p className="text-xs text-ink-2">{t("users.channelNote")}</p>
-        {error && <Notice tone="danger">{error}</Notice>}
-      </div>
-    </Dialog>
-  );
-}
-
 function EditUserDialog({ user, onClose }: { user: AdminUser; onClose: () => void }) {
   const { t } = useTranslation();
   const qc = useQueryClient();
-  const [role, setRole] = useState<Role>(user.role);
   const [quota, setQuota] = useState<number | null>(user.quota_bytes);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -130,7 +44,7 @@ function EditUserDialog({ user, onClose }: { user: AdminUser; onClose: () => voi
         setBusy(true);
         setError(null);
         try {
-          await admin.updateUser(user.id, { role, quota_bytes: quota });
+          await admin.updateUser(user.id, { quota_bytes: quota });
           toast.success(t("common.saved"));
           void qc.invalidateQueries({ queryKey: ["admin", "users"] });
           void qc.invalidateQueries({ queryKey: ["me"] });
@@ -153,53 +67,7 @@ function EditUserDialog({ user, onClose }: { user: AdminUser; onClose: () => voi
       }
     >
       <div className="flex flex-col gap-4">
-        <RoleField role={role} onChange={setRole} />
         <QuotaField quota={quota} onChange={setQuota} />
-        {error && <Notice tone="danger">{error}</Notice>}
-      </div>
-    </Dialog>
-  );
-}
-
-function ResetPasswordDialog({ user, onClose }: { user: AdminUser; onClose: () => void }) {
-  const { t } = useTranslation();
-  const [password, setPassword] = useState("");
-  const [confirm, setConfirm] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const self = useUser();
-  return (
-    <Dialog
-      open
-      onOpenChange={(o) => !o && onClose()}
-      title={t("users.resetTitle", { name: user.username })}
-      description={self.id === user.id ? t("users.resetSelf") : t("users.resetLead")}
-      onSubmit={async () => {
-        setBusy(true);
-        setError(null);
-        try {
-          await admin.updateUser(user.id, { password });
-          toast.success(t("users.passwordReset"));
-          onClose();
-        } catch (e) {
-          setError(errorMessage(e, t));
-        } finally {
-          setBusy(false);
-        }
-      }}
-      footer={
-        <>
-          <Button variant="ghost" onClick={onClose}>
-            {t("common.cancel")}
-          </Button>
-          <Button type="submit" variant="primary" loading={busy} disabled={!passwordOk(password, confirm)}>
-            {t("users.resetAction")}
-          </Button>
-        </>
-      }
-    >
-      <div className="flex flex-col gap-4">
-        <NewPasswordFields password={password} confirm={confirm} onPassword={setPassword} onConfirm={setConfirm} label={t("users.newPassword")} />
         {error && <Notice tone="danger">{error}</Notice>}
       </div>
     </Dialog>
@@ -209,13 +77,11 @@ function ResetPasswordDialog({ user, onClose }: { user: AdminUser; onClose: () =
 function UserRow({
   u,
   onEdit,
-  onReset,
   onToggle,
   onDelete,
 }: {
   u: AdminUser;
   onEdit: () => void;
-  onReset: () => void;
   onToggle: () => void;
   onDelete: () => void;
 }) {
@@ -233,7 +99,6 @@ function UserRow({
           <span className={u.disabled ? "truncate text-sm text-ink-3 line-through" : "truncate text-sm font-medium"}>{u.username}</span>
           {u.role === "admin" && <Badge tone="accent">{t("roles.admin")}</Badge>}
           {u.disabled && <Badge tone="danger">{t("users.disabled")}</Badge>}
-          {u.totp_enabled && <ShieldCheck className="size-3.5 shrink-0 text-ok" aria-label={t("totp.on")} />}
           {self.id === u.id && <span className="text-2xs text-ink-3">{t("users.you")}</span>}
         </div>
         <div className="truncate text-xs text-ink-2 tabular md:hidden">
@@ -282,7 +147,6 @@ function UserRow({
         }
         entries={[
           { key: "edit", label: t("users.edit"), icon: <Pencil className="size-4" />, onSelect: onEdit },
-          { key: "reset", label: t("users.resetPassword"), icon: <KeyRound className="size-4" />, onSelect: onReset },
           "separator",
           {
             key: "toggle",
@@ -303,23 +167,13 @@ export function UsersSection() {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["admin", "users"], queryFn: admin.users });
-  const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<AdminUser | null>(null);
-  const [resetting, setResetting] = useState<AdminUser | null>(null);
   const [toggling, setToggling] = useState<AdminUser | null>(null);
   const [deleting, setDeleting] = useState<AdminUser | null>(null);
   const users = q.data?.users ?? [];
   return (
     <>
-      <SectionHeader
-        title={t("admin.users")}
-        lead={t("users.lead")}
-        action={
-          <Button variant="primary" icon={<UserPlus className="size-4" />} onClick={() => setCreating(true)}>
-            {t("users.new")}
-          </Button>
-        }
-      />
+      <SectionHeader title={t("admin.users")} lead={t("users.lead")} />
       <QueryState q={q}>
         <Rows>
           {users.map((u) => (
@@ -327,7 +181,6 @@ export function UsersSection() {
               key={u.id}
               u={u}
               onEdit={() => setEditing(u)}
-              onReset={() => setResetting(u)}
               onToggle={() => setToggling(u)}
               onDelete={() => setDeleting(u)}
             />
@@ -337,9 +190,7 @@ export function UsersSection() {
       <div className="mt-10">
         <InvitesBlock />
       </div>
-      <NewUserDialog open={creating} onOpenChange={setCreating} />
       {editing && <EditUserDialog user={editing} onClose={() => setEditing(null)} />}
-      {resetting && <ResetPasswordDialog user={resetting} onClose={() => setResetting(null)} />}
       <ConfirmDialog
         open={!!toggling}
         onOpenChange={(o) => !o && setToggling(null)}
@@ -386,7 +237,6 @@ function InvitesBlock() {
   const qc = useQueryClient();
   const q = useQuery({ queryKey: ["admin", "invites"], queryFn: admin.invites });
   const [open, setOpen] = useState(false);
-  const [role, setRole] = useState<Role>("user");
   const [hours, setHours] = useState("72");
   const [busy, setBusy] = useState(false);
   const [created, setCreated] = useState<Invite | null>(null);
@@ -416,7 +266,6 @@ function InvitesBlock() {
                   <Link2 className="size-4 shrink-0 text-ink-3" />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 text-sm">
-                      {t(`roles.${inv.role}`)}
                       {inv.used_by ? <Badge tone="ok">{t("invites.usedBy", { name: inv.used_by })}</Badge> : expired ? <Badge>{t("invites.expired")}</Badge> : <Badge tone="accent">{t("invites.open")}</Badge>}
                     </div>
                     <div className="truncate text-xs text-ink-2">
@@ -465,7 +314,7 @@ function InvitesBlock() {
                 setBusy(true);
                 setError(null);
                 try {
-                  setCreated(await admin.createInvite({ role, expires_in_hours: Number(hours) }));
+                  setCreated(await admin.createInvite({ expires_in_hours: Number(hours) }));
                   void qc.invalidateQueries({ queryKey: ["admin", "invites"] });
                 } catch (e) {
                   setError(errorMessage(e, t));
@@ -495,7 +344,6 @@ function InvitesBlock() {
           <CopyField value={`${location.origin}${created.url ?? ""}`} label={t("invites.link")} />
         ) : (
           <div className="flex flex-col gap-4">
-            <RoleField role={role} onChange={setRole} />
             <Field label={t("invites.expiresIn")}>
               {(id) => (
                 <Select

@@ -5,6 +5,7 @@ import {
   ArrowUpDown,
   ChevronRight,
   Clock3,
+  ExternalLink,
   EyeOff,
   FolderPlus,
   FolderUp,
@@ -49,7 +50,8 @@ import { entriesFromInput } from "@/upload/collect";
 import { UploadProvider, useEnqueueUploads, useUploads } from "@/upload/UploadProvider";
 import { commands, currentFolder, dockVisible } from "./commands";
 import { FolderTree } from "./FolderTree";
-import { meKey, setKeyLocked, useClientConfig, useKeyLocked, useMe, useUser } from "./session";
+import { meKey, setKeyLocked, signOut, useAuthConfig, useClientConfig, useKeyLocked, useMe, useUser } from "./session";
+import { SessionBanner } from "./SessionBanner";
 
 // ---- Sidebar ---------------------------------------------------------------------
 
@@ -352,8 +354,10 @@ function TransfersButton() {
   );
 }
 
-function AccountMenu() {
+export function AccountMenu() {
   const { t, i18n } = useTranslation();
+  const config = useAuthConfig().data;
+  const portal = config?.portal_settings_url;
   const user = useUser();
   const theme = useTheme();
   const qc = useQueryClient();
@@ -386,6 +390,9 @@ function AccountMenu() {
         },
         "separator",
         { key: "settings", label: t("nav.settings"), icon: <Settings className="size-4" />, onSelect: () => navigate("/settings") },
+        ...(portal
+          ? [{ key: "portal", label: t("nav.accountPortal"), icon: <ExternalLink className="size-4" />, onSelect: () => void window.open(portal, "_blank", "noopener") }]
+          : []),
         {
           key: "theme",
           label: t("settings.themeNext", { theme: t(`settings.themes.${nextTheme.v}`) }),
@@ -413,13 +420,14 @@ function AccountMenu() {
           label: t("nav.signOut"),
           icon: <LogOut className="size-4" />,
           onSelect: async () => {
+            if (!config) return;
             try {
-              await auth.logout();
-            } catch {
-              // The session may already be gone; sign out locally regardless.
+              await signOut(config.kratos_public_url);
+              qc.clear();
+              navigate("/login", { replace: true });
+            } catch (e) {
+              toast.error(errorMessage(e, t));
             }
-            qc.clear();
-            navigate("/login", { replace: true });
           },
         },
       ]}
@@ -628,6 +636,7 @@ export function Shell() {
             <Sidebar />
           </aside>
           <main className="flex min-w-0 flex-1 flex-col">
+            <SessionBanner />
             <UnlockDialog />
             <SetupBanner />
             <Outlet />

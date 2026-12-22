@@ -30,9 +30,8 @@ export interface User {
   uploaded_bytes?: number;
   downloaded_bytes?: number;
   root_id: Id;
-  totp_enabled: boolean;
-  /** False for SSO-only accounts that never set a local password. */
-  has_password?: boolean;
+  email?: string;
+  name?: string;
 }
 
 export interface ClientConfig {
@@ -57,26 +56,13 @@ export interface MeResponse {
   own_channels_count?: number;
 }
 
-export interface LoginRequest {
-  username: string;
-  password: string;
-  totp_code?: string;
-}
-
-export interface AuthProviders {
-  password: boolean;
-  oidc: {
-    enabled: boolean;
-    display_name?: string;
-    login_url?: string;
-  };
-  setup_token_configured: boolean;
-}
-
-export interface OIDCPendingSetup {
-  pending: boolean;
-  email?: string;
-  suggested_username?: string;
+export interface AuthConfig {
+  /** Where the browser reaches Ory Kratos: a path on this origin or a URL. */
+  kratos_public_url: string;
+  /** Central account portal; empty when account security lives in this app. */
+  portal_settings_url: string;
+  /** Invitation links can create an account here. */
+  invite_signup: boolean;
 }
 
 export type SetupStep = "admin" | "encryption" | "accounts" | "channel" | "done";
@@ -472,14 +458,12 @@ export interface AdminUser {
   uploaded_bytes?: number;
   downloaded_bytes?: number;
   disabled: boolean;
-  totp_enabled: boolean;
   created_at: Timestamp;
   last_seen_at: Timestamp | null;
 }
 
 export interface Invite {
   id: Id;
-  role: Role;
   created_at: Timestamp;
   expires_at: Timestamp;
   used_by: string | null;

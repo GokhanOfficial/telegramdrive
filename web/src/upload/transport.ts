@@ -37,6 +37,7 @@ function putWithProgress(
     };
     xhr.onerror = () => {
       cleanup();
+      reportApiError(new ApiError(0, "network", ""));
       reject(new TypeError("Network error"));
     };
     xhr.ontimeout = xhr.onerror;

@@ -10,7 +10,7 @@ import type {
   ArchiveInspection,
   ArchiveJob,
   ArchiveListing,
-  AuthProviders,
+  AuthConfig,
   Channel,
   TelegramProxyConfig,
   TelegramProxyUpdate,
@@ -33,16 +33,13 @@ import type {
   JobState,
   Locale,
   LocatedNode,
-  LoginRequest,
   MeResponse,
   NodeFlagsPatch,
   NodeKind,
   NodeWithPath,
-  OIDCPendingSetup,
   Page,
   PhoneStep,
   QRView,
-  Role,
   SearchParams,
   SetupStatus,
   Setting,
@@ -60,40 +57,33 @@ import type {
 } from "./types";
 
 export const auth = {
-  providers: () => get<AuthProviders>("/auth/providers"),
+  config: () => get<AuthConfig>("/auth/config"),
   me: (signal?: AbortSignal) => get<MeResponse>("/auth/me", undefined, signal),
-  login: (body: LoginRequest) => post<MeResponse>("/auth/login", body),
+  /** Drops the session from this server's cache; Kratos ends it. */
   logout: () => post<void>("/auth/logout"),
   updateMe: (body: { locale: Locale }) => patch<MeResponse>("/auth/me", body),
-  /** Enrol (secret + code), replace (also current_code) or remove (secret:null + current_code). */
-  totp: (body: { password: string; secret: string | null; code?: string; current_code?: string }) =>
-    post<void>("/auth/totp", body),
-  /** Keeps this session; revokes other sessions, app passwords and S3 keys. */
-  changePassword: (body: { current_password: string; new_password: string; totp_code?: string }) =>
-    post<void>("/auth/password", body),
 };
 
 export type CredentialKind = "app-passwords" | "s3-credentials";
 
 export const credentials = {
   list: (kind: CredentialKind) => get<{ items: DriveCredential[] }>(`/auth/${kind}`),
-  create: (kind: CredentialKind, body: { label: string; password: string; totp_code?: string }) =>
+  /** Needs a sign-in from the last 15 minutes, or fails with `reauthentication_required`. */
+  create: (kind: CredentialKind, body: { label: string }) =>
     post<DriveCredential & { password?: string; secret_access_key?: string }>(`/auth/${kind}`, body),
   revoke: (kind: CredentialKind, id: Id) => del(`/auth/${kind}/${encodeURIComponent(id)}`),
 };
 
 export const setup = {
   status: () => get<SetupStatus>("/setup"),
-  admin: (body: { username: string; password: string }) => post<MeResponse>("/setup/admin", body),
-  oidcPending: () => get<OIDCPendingSetup>("/setup/oidc-pending"),
-  oidcAdmin: (body: { setup_token: string; username: string }) => post<MeResponse>("/setup/oidc-admin", body),
   encryption: (body: { passphrase: string | null }) => post<SetupStatus>("/setup/encryption", body),
 };
 
 export const invites = {
-  get: (token: string) => get<{ role: Role; expires_at: string }>(`/invites/${encodeURIComponent(token)}`),
-  accept: (token: string, body: { username: string; password: string }) =>
-    post<MeResponse>(`/invites/${encodeURIComponent(token)}/accept`, body),
+  get: (token: string) => get<{ expires_at: string }>(`/invites/${encodeURIComponent(token)}`),
+  /** Signed in: accepts as that user. Otherwise `body` describes the account to create. */
+  accept: (token: string, body?: { email: string; username: string; password: string }) =>
+    post<void>(`/invites/${encodeURIComponent(token)}/accept`, body),
 };
 
 export interface ChildrenQuery {
@@ -254,15 +244,13 @@ export const meChannels = {
 
 export const admin = {
   users: () => get<{ users: AdminUser[] }>("/admin/users"),
-  createUser: (body: { username: string; password: string; role: Role; quota_bytes: number | null }) =>
-    post<AdminUser>("/admin/users", body),
   updateUser: (
     id: Id,
-    body: Partial<{ role: Role; quota_bytes: number | null; disabled: boolean; password: string }>,
+    body: Partial<{ quota_bytes: number | null; disabled: boolean }>,
   ) => patch<AdminUser>(`/admin/users/${id}`, body),
   deleteUser: (id: Id) => del(`/admin/users/${id}`),
   invites: () => get<{ invites: Invite[] }>("/admin/invites"),
-  createInvite: (body: { role: Role; expires_in_hours: number }) => post<Invite>("/admin/invites", body),
+  createInvite: (body: { expires_in_hours: number }) => post<Invite>("/admin/invites", body),
   deleteInvite: (id: Id) => del(`/admin/invites/${id}`),
   channels: () => get<{ channels: Channel[] }>("/admin/channels"),
   addChannel: (body: { owner_user_id: Id; telegram_id?: number }) => post<Channel>("/admin/channels", body),

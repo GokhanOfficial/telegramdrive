@@ -1,6 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { Id } from "@/api/types";
+import { useSessionState } from "@/app/session";
 import { resolveConflicts } from "@/features/explorer/conflictPrompt";
 import { WorkerHasher } from "@/hash/hasher";
 import { isActive, UploadManager, type AddEntry, type UploadView } from "./manager";
@@ -50,6 +51,11 @@ export function UploadProvider({
   );
   useEffect(() => manager.setConcurrency(concurrency), [manager, concurrency]);
   useEffect(() => manager.setDedupMinBytes(dedupMinBytes), [manager, dedupMinBytes]);
+  const session = useSessionState();
+  useEffect(() => {
+    // Uploads that stopped because the session ended go on after signing in again.
+    if (session === "ok") for (const u of manager.getSnapshot()) if (u.error === "unauthenticated") manager.retry(u.key);
+  }, [manager, session]);
   useEffect(() => {
     const warn = (e: BeforeUnloadEvent) => {
       if (manager.getSnapshot().some(isActive)) e.preventDefault();

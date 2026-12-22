@@ -61,8 +61,8 @@ function pdfjsData(): Plugin {
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), "");
-  // `npm run dev` proxies the API to a running `telegramdrive serve`
-  // (use `telegram.backend: fake` for local work).
+  // `npm run dev` proxies the API and the bundled Kratos to a running
+  // `telegramdrive serve` (use `telegram.backend: fake` for local work).
   const backend = env.TGD_BACKEND ?? "http://127.0.0.1:8080";
   return {
     plugins: [react(), tailwindcss(), keepDistReadme(), pdfjsData()],
@@ -70,7 +70,7 @@ export default defineConfig(({ mode }) => {
     resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
     worker: { format: "es" },
     server: {
-      proxy: { "/api": { target: backend, changeOrigin: false } },
+      proxy: { "/api": { target: backend, changeOrigin: false }, "/_auth": { target: backend, changeOrigin: false } },
     },
     build: {
       target: "es2022",

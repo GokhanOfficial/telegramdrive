@@ -2,17 +2,19 @@ import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-quer
 import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router";
-import { ApiError, onApiError } from "@/api/client";
+import { ApiError, isApiError, onApiError } from "@/api/client";
 import { setup } from "@/api/endpoints";
-import { Spinner, TooltipProvider } from "@/components/ui/controls";
+import { errorMessage } from "@/api/errors";
+import { Button, Notice, Spinner, TooltipProvider } from "@/components/ui/controls";
 import { ConflictHost } from "@/features/explorer/ConflictHost";
 import { Toaster } from "@/components/ui/toast";
 import { applyLocale, isLocale } from "@/i18n";
+import { AuthLayout } from "@/features/auth/AuthLayout";
 import { LoginPage } from "@/features/auth/LoginPage";
 import { InvitePage } from "@/features/auth/InvitePage";
 import { SetupWizard } from "@/features/setup/SetupWizard";
 import { Shell } from "./Shell";
-import { meKey, setKeyLocked, useKeyLockSync, useMe } from "./session";
+import { meKey, noteSessionFailure, setKeyLocked, useKeyLockSync, useMe } from "./session";
 import { ExplorerPage } from "@/features/explorer/ExplorerPage";
 import { ArchivedPage, HiddenPage, RecentPage, SearchPage, StarredPage } from "@/features/explorer/FlatPages";
 import { TrashPage } from "@/features/trash/TrashPage";
@@ -45,8 +47,12 @@ export function FullPageLoader() {
   );
 }
 
-/** Gate for authenticated routes: setup state first, then the session. */
+/**
+ * Gate for authenticated routes. Once somebody is signed in, a later failure
+ * keeps the page: the shell shows it in a banner.
+ */
 function RequireAuth({ children }: { children: ReactNode }) {
+  const { t } = useTranslation();
   const location = useLocation();
   const setupQuery = useQuery({ queryKey: ["setup"], queryFn: setup.status, staleTime: 30_000 });
   const me = useMe();
@@ -57,13 +63,21 @@ function RequireAuth({ children }: { children: ReactNode }) {
   }, [locale]);
 
   if (setupQuery.isPending || me.isPending) return <FullPageLoader />;
-  const step = setupQuery.data?.step;
-  if (step === "admin") return <Navigate to="/setup" replace />;
-  if (me.isError) {
-    const next = location.pathname + location.search;
-    return <Navigate to={`/login${next !== "/" ? `?next=${encodeURIComponent(next)}` : ""}`} replace />;
+  if (!me.data) {
+    if (isApiError(me.error) && me.error.status >= 400 && me.error.status < 500) {
+      const next = location.pathname + location.search;
+      return <Navigate to={`/login${next !== "/" ? `?next=${encodeURIComponent(next)}` : ""}`} replace />;
+    }
+    // Nobody is signed out because a server is down.
+    return (
+      <AuthLayout>
+        <Notice tone="danger" action={<Button size="sm" onClick={() => void me.refetch()}>{t("common.retry")}</Button>}>
+          {errorMessage(me.error, t)}
+        </Notice>
+      </AuthLayout>
+    );
   }
-  if (me.data.user.role === "admin" && step === "encryption") return <Navigate to="/setup" replace />;
+  if (me.data.user.role === "admin" && setupQuery.data?.step === "encryption") return <Navigate to="/setup" replace />;
   return <>{children}</>;
 }
 
@@ -72,10 +86,8 @@ function GlobalErrorHooks({ client }: { client: QueryClient }) {
     () =>
       onApiError((e) => {
         if (e.code === "key_locked") setKeyLocked(true);
-        if (e.status === 401 && e.code === "unauthenticated") {
-          // Session ended (logout elsewhere, password change): back to sign-in.
-          if (client.getQueryData(meKey)) void client.resetQueries({ queryKey: meKey });
-        }
+        // Before the first sign-in there is nothing to interrupt.
+        if (client.getQueryData(meKey)) noteSessionFailure(e);
       }),
     [client],
   );

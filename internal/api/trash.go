@@ -97,7 +97,9 @@ func (s *server) trashNodes(w http.ResponseWriter, r *http.Request, auth user, _
 
 // trashTree runs under the owner's tree lock.
 func (s *server) trashTree(ctx context.Context, tx *sql.Tx, owner, id int64, now time.Time) error {
-	_, err := tx.ExecContext(ctx, s.db.Rebind(subtree+`UPDATE nodes SET trashed_at = ?, trash_root_id = ?
+	// A live node can still be marked for purging by an older version. Clear
+	// that, or it would be deleted now instead of after the retention.
+	_, err := tx.ExecContext(ctx, s.db.Rebind(subtree+`UPDATE nodes SET trashed_at = ?, trash_root_id = ?, purging = FALSE
 		WHERE id IN (SELECT id FROM subtree) AND trashed_at IS NULL`), id, owner, owner, now, id)
 	if err != nil {
 		return err
@@ -121,13 +123,18 @@ func (s *server) restoreNodes(w http.ResponseWriter, r *http.Request, auth user,
 		if err := s.lockTree(ctx, tx, owner); err != nil {
 			return err
 		}
+		root := `SELECT parent_id, name, purging FROM nodes
+			WHERE id = ? AND user_id = ? AND trashed_at IS NOT NULL AND (trash_root_id = id OR trash_root_id IS NULL)`
+		if s.db.Dialect == db.Postgres {
+			// The purge decision must hold until the restore commits: a node
+			// is either purged or restored, never both.
+			root += " FOR UPDATE"
+		}
 		for _, id := range ids {
 			var parent *int64
 			var name string
 			var purging bool
-			if err := tx.QueryRowContext(ctx, s.db.Rebind(`SELECT parent_id, name, purging FROM nodes
-				WHERE id = ? AND user_id = ? AND trashed_at IS NOT NULL AND (trash_root_id = id OR trash_root_id IS NULL)`),
-				id, owner).Scan(&parent, &name, &purging); err != nil {
+			if err := tx.QueryRowContext(ctx, s.db.Rebind(root), id, owner).Scan(&parent, &name, &purging); err != nil {
 				return err
 			}
 			if purging {
@@ -224,11 +231,36 @@ func (s *server) schedulePurge(w http.ResponseWriter, r *http.Request, auth user
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// purgingQuery selects the next root to purge. A live node is never one,
+// even if it is marked.
 func (s *server) purgingQuery() string {
 	if s.db.Dialect == db.SQLite {
-		return "SELECT id, user_id FROM nodes WHERE purging = 1 AND id > ? ORDER BY id LIMIT 1"
+		return "SELECT id, user_id FROM nodes WHERE purging = 1 AND trashed_at IS NOT NULL AND id > ? ORDER BY id LIMIT 1"
 	}
-	return "SELECT id, user_id FROM nodes WHERE purging = TRUE AND id > $1 ORDER BY id LIMIT 1"
+	return "SELECT id, user_id FROM nodes WHERE purging = TRUE AND trashed_at IS NOT NULL AND id > $1 ORDER BY id LIMIT 1"
+}
+
+// expireTrash marks the roots whose retention has ended for purging. Marking
+// is final: from then on a restore is refused. It takes the tree lock, like
+// every other change of the trash, so it cannot slip into a running restore.
+func (s *server) expireTrash(ctx context.Context, before time.Time) error {
+	const expired = "trashed_at <= ? AND purging = FALSE AND (trash_root_id = id OR trash_root_id IS NULL)"
+	owners, err := s.selectIDs(ctx, "SELECT DISTINCT user_id FROM nodes WHERE "+expired, before)
+	if err != nil {
+		return err
+	}
+	for _, owner := range owners {
+		if err := s.db.InTx(ctx, func(tx *sql.Tx) error {
+			if err := s.lockTree(ctx, tx, owner); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, s.db.Rebind("UPDATE nodes SET purging = TRUE WHERE "+expired+" AND user_id = ?"), before, owner)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *server) purgeTrash(ctx context.Context, _ *jobs.Job) error {
@@ -237,8 +269,7 @@ func (s *server) purgeTrash(ctx context.Context, _ *jobs.Job) error {
 		return err
 	}
 	retention := time.Duration(settingValue(defs, "trash-days", int64(30))) * 24 * time.Hour
-	if _, err := s.db.ExecContext(ctx, s.db.Rebind(`UPDATE nodes SET purging = TRUE WHERE trashed_at <= ?
-		AND (trash_root_id = id OR trash_root_id IS NULL)`), time.Now().UTC().Add(-retention)); err != nil {
+	if err := s.expireTrash(ctx, time.Now().UTC().Add(-retention)); err != nil {
 		return err
 	}
 	var run sweep
@@ -264,7 +295,19 @@ func (s *server) purgeTrash(ctx context.Context, _ *jobs.Job) error {
 // parts are gone, so a root that could not be finished keeps exactly the work
 // that is left. Failures are recorded in run; purgeTree returns only errors
 // that must end the run.
+//
+// The root is marked for purging, so no restore can bring any of the subtree
+// back meanwhile.
 func (s *server) purgeTree(ctx context.Context, run *sweep, owner, root int64) error {
+	var live int
+	if err := s.db.QueryRowContext(ctx, s.db.Rebind(subtree+`SELECT COUNT(*) FROM nodes
+		WHERE id IN (SELECT id FROM subtree) AND trashed_at IS NULL`), root, owner, owner).Scan(&live); err != nil {
+		return err
+	}
+	if live > 0 {
+		run.fail(fmt.Errorf("purge of node %d refused: %d of its items are not in the trash", root, live))
+		return nil
+	}
 	ids, err := s.selectIDs(ctx, subtree+"SELECT id FROM subtree ORDER BY LENGTH(suffix) DESC, id DESC", root, owner, owner)
 	if err != nil {
 		return err
@@ -365,7 +408,7 @@ func (s *server) purgeTree(ctx context.Context, run *sweep, owner, root int64) e
 			if _, err := tx.ExecContext(ctx, s.db.Rebind("UPDATE upload_sessions SET state = 'cancelled' WHERE state = 'uploading' AND parent_id IN "+in), args...); err != nil {
 				return err
 			}
-			_, err := tx.ExecContext(ctx, s.db.Rebind("DELETE FROM nodes WHERE id IN "+in+" AND user_id = ?"), append(args, owner)...)
+			_, err := tx.ExecContext(ctx, s.db.Rebind("DELETE FROM nodes WHERE id IN "+in+" AND user_id = ? AND trashed_at IS NOT NULL"), append(args, owner)...)
 			return err
 		}); err != nil {
 			return err

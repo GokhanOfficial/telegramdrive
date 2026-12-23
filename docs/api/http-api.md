@@ -205,7 +205,7 @@ Devices settings.
 | GET `/archived` | Lists visible archived nodes and their parent paths. |
 | GET `/hidden` | Lists hidden nodes and their parent paths. |
 | GET `/trash` | Lists trashed roots, original paths and scheduled purge times. |
-| POST `/trash/restore` | Restores `ids` to their original parent and returns `{nodes}`. |
+| POST `/trash/restore` | Restores `ids` to their original parent and returns `{nodes}`. Returns 409 `purging` once permanent deletion of an item has been queued or its retention has ended. |
 | POST `/trash/delete`, `/trash/empty` | Queues permanent Telegram message deletion. Delete takes `ids`. |
 
 Node listings use `{items,next_cursor,total}`. Follow the returned cursor

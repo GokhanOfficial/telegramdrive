@@ -15,6 +15,12 @@
 // of one key at the same time: the follow-up waits until the running job
 // finishes (or its lease expires).
 //
+// A sweep is a job whose dedupe key equals its kind: one job that covers all
+// current work of the kind. A failed run says nothing about work that arrives
+// later, so an enqueue brings a sweep waiting out a backoff or a pause forward
+// (see Dedupe), and a failing run does not hold back a queued follow-up (see
+// Retry).
+//
 // All timestamps come from the injected clock, never from SQL, and are
 // stored in UTC truncated to microseconds (PostgreSQL's precision).
 package jobs
@@ -135,6 +141,11 @@ func At(t time.Time) EnqueueOpt {
 // ErrDedupeKindMismatch. Because coalescing discards the new payload and
 // run time, keyed jobs must derive their work from current database state,
 // not from the payload.
+//
+// The run time is not discarded for a sweep (key equal to kind): the pending
+// job runs at the earlier of the two times. Its handler can therefore run
+// before a RetryAfter or RetryDelayer deadline it asked for, and must itself
+// leave out whatever is still paused.
 func Dedupe(key string) EnqueueOpt {
 	return func(o *enqueueOpts) { o.key = key }
 }
@@ -228,6 +239,19 @@ func (q *Queue) EnqueueTx(ctx context.Context, tx *sql.Tx, kind string, payload 
 			}
 			if !errors.Is(err, sql.ErrNoRows) {
 				return 0, err
+			}
+			if o.key == kind {
+				// Touch the row only to bring it forward, so transactions that
+				// enqueue the same sweep do not wait for each other.
+				err := tx.QueryRowContext(ctx, q.db.Rebind(`UPDATE jobs SET run_at = ?
+					WHERE dedupe_key = ? AND kind = ? AND state = 'pending' AND run_at > ? RETURNING id`),
+					runAt, o.key, kind, runAt).Scan(&id)
+				if err == nil {
+					return id, nil
+				}
+				if !errors.Is(err, sql.ErrNoRows) {
+					return 0, err
+				}
 			}
 			var holderKind string
 			err = tx.QueryRowContext(ctx, existing, o.key).Scan(&id, &holderKind)
@@ -423,7 +447,8 @@ func (q *Queue) Fail(ctx context.Context, id int64, owner string, cause error, r
 // If a pending job with the same dedupe key was enqueued meanwhile, the two
 // cannot both be pending; the pending one already covers the work, so it
 // absorbs the retry instead: its run_at becomes the later of the two, its
-// attempts the higher, its last_error cause. This job is then marked done
+// attempts the higher, its last_error cause. A pending sweep keeps its own
+// run_at: it may cover work this run never saw. This job is then marked done
 // with a "superseded" last_error. Folding never crosses kinds: a pending
 // job of the key with another kind yields ErrDedupeKindMismatch.
 func (q *Queue) Retry(ctx context.Context, id int64, owner string, at time.Time, cause error) error {
@@ -462,13 +487,17 @@ func (q *Queue) release(ctx context.Context, op string, id int64, owner string, 
 			}
 			attempts += inc
 			if key.Valid {
+				pendingAt := at
+				if key.String == kind {
+					pendingAt = time.Time{} // a sweep's follow-up keeps its time
+				}
 				var pending int64
 				err := tx.QueryRowContext(ctx, q.db.Rebind(`UPDATE jobs SET
 					run_at = CASE WHEN run_at < ? THEN ? ELSE run_at END,
 					attempts = CASE WHEN attempts < ? THEN ? ELSE attempts END,
 					last_error = ?
 					WHERE dedupe_key = ? AND kind = ? AND state = 'pending' RETURNING id`),
-					at, at, attempts, attempts, text, key.String, kind).Scan(&pending)
+					pendingAt, pendingAt, attempts, attempts, text, key.String, kind).Scan(&pending)
 				if err == nil {
 					note := fmt.Sprintf("superseded by pending job %d", pending)
 					if cause != nil {

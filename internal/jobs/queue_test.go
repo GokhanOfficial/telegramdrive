@@ -1268,3 +1268,92 @@ func TestPruneDonePreservesRecentAndUnsuccessfulJobs(t *testing.T) {
 		}
 	})
 }
+
+// A sweep (key equal to kind) covers whatever work exists when it runs, so a
+// failure that has it waiting must not delay work enqueued meanwhile.
+func TestSweepRunsPromptlyForNewWork(t *testing.T) {
+	for _, op := range []string{"Fail", "Retry"} {
+		for _, when := range []string{"while waiting", "while running"} {
+			t.Run(op+" "+when, func(t *testing.T) {
+				dbtest.ForEachDialect(t, func(t *testing.T, d *db.DB) {
+					ctx := context.Background()
+					q, clk := newQueue(d)
+					enqueue := func(opts ...jobs.EnqueueOpt) int64 {
+						t.Helper()
+						id, err := q.Enqueue(ctx, "purge", nil, append(opts, jobs.Dedupe("purge"))...)
+						if err != nil {
+							t.Fatal(err)
+						}
+						return id
+					}
+					first := enqueue()
+					if j, err := q.Claim(ctx, "A", nil, time.Minute); err != nil || j == nil {
+						t.Fatalf("claim = %+v, %v", j, err)
+					}
+					want := first
+					if when == "while running" {
+						want = enqueue()
+					}
+					cause := errors.New("FLOOD_WAIT_7200")
+					at := clk.Now().Add(2 * time.Hour)
+					var err error
+					if op == "Fail" {
+						err = q.Fail(ctx, first, "A", cause, at)
+					} else {
+						err = q.Retry(ctx, first, "A", at, cause)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					if when == "while waiting" {
+						if j, err := q.Claim(ctx, "B", nil, time.Minute); err != nil || j != nil {
+							t.Fatalf("retry was due at once: %+v, %v", j, err)
+						}
+						// A later run time must not postpone the retry.
+						if id := enqueue(jobs.At(at.Add(time.Hour))); id != first || !getJob(t, q, id).RunAt.Equal(micro(at)) {
+							t.Fatalf("enqueue for later changed the retry: %+v", getJob(t, q, first))
+						}
+						clk.Advance(time.Second)
+						if id := enqueue(); id != first {
+							t.Fatalf("enqueue made job %d beside the waiting job %d", id, first)
+						}
+					}
+					if r := getJob(t, q, want); !strings.Contains(r.LastError, "FLOOD_WAIT_7200") {
+						t.Fatalf("the failure is no longer visible: %+v", r)
+					}
+					j, err := q.Claim(ctx, "B", nil, time.Minute)
+					if err != nil || j == nil || j.ID != want {
+						t.Fatalf("claim after new work = %+v, %v; want job %d now", j, err, want)
+					}
+					// One enqueue buys one run: the next failure waits again.
+					if err := q.Fail(ctx, want, "B", cause, clk.Now().Add(time.Hour)); err != nil {
+						t.Fatal(err)
+					}
+					if j, err := q.Claim(ctx, "C", nil, time.Minute); err != nil || j != nil {
+						t.Fatalf("failed sweep ran again without new work: %+v, %v", j, err)
+					}
+				})
+			})
+		}
+	}
+}
+
+// Jobs keyed per item keep their retry time: their handlers rely on it.
+func TestItemJobKeepsRetryTime(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, d *db.DB) {
+		ctx := context.Background()
+		q, clk := newQueue(d)
+		id, _ := q.Enqueue(ctx, "copy", nil, jobs.Dedupe("copy:1"))
+		if _, err := q.Claim(ctx, "A", nil, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		at := clk.Now().Add(time.Hour)
+		if err := q.Retry(ctx, id, "A", at, errors.New("FLOOD_WAIT_3600")); err != nil {
+			t.Fatal(err)
+		}
+		again, err := q.Enqueue(ctx, "copy", nil, jobs.Dedupe("copy:1"))
+		if err != nil || again != id || !getJob(t, q, id).RunAt.Equal(micro(at)) {
+			t.Fatalf("enqueue = %d, %v; job %+v, want run_at %v", again, err, getJob(t, q, id), micro(at))
+		}
+	})
+}

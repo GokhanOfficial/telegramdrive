@@ -132,7 +132,11 @@ reset_2fa() {
 command=${1-}
 [ $# -gt 0 ] && shift
 case $command in
-  admin) create '{"role":"admin"}' "$@" ;;
+  admin)
+    # The role the app takes for an administrator; docker-compose.yml passes it on.
+    role=$(quote "${ADMIN_ROLE_NAME:-admin}")
+    create "{\"role\":$role}" "$@"
+    ;;
   user) create null "$@" ;;
   password) password "$@" ;;
   reset-2fa) reset_2fa "$@" ;;

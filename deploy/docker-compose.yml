@@ -13,7 +13,8 @@
 #   TD_HTTP_PORT   host port bound on 127.0.0.1 (default: 8080)
 #   TD_PUBLIC_URL  address people open in the browser (default: http://localhost:8080)
 # They deliberately do not start with TELEGRAMDRIVE_: .env is also passed to
-# the app, which rejects unknown TELEGRAMDRIVE_* variables.
+# the app, which rejects unknown TELEGRAMDRIVE_* variables. ADMIN_ROLE_NAME is
+# read for both the app and the bundled Kratos.
 
 name: telegramdrive
 
@@ -73,6 +74,8 @@ services:
     entrypoint: ["/bin/sh", "/etc/kratos/start.sh"]
     environment:
       TD_PUBLIC_URL: ${TD_PUBLIC_URL:-http://localhost:${TD_HTTP_PORT:-8080}}
+      # What user.sh gives an administrator; the app reads the same line of .env.
+      ADMIN_ROLE_NAME: ${ADMIN_ROLE_NAME:-admin}
       DSN: sqlite:///var/lib/sqlite/db.sqlite?_fk=true&mode=rwc
       SQA_OPT_OUT: "true" # no usage statistics to Ory
     volumes:

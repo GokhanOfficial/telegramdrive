@@ -1,6 +1,7 @@
 package api
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/GokhanOfficial/telegramdrive/internal/caption"
@@ -34,36 +36,79 @@ type user struct {
 	Root     string `json:"root_id"`
 }
 
-type loginWindow struct {
-	count   int
-	expires time.Time
-}
-
 // sessionHandler receives the signed-in user and the Kratos session ID.
 type sessionHandler func(http.ResponseWriter, *http.Request, user, string)
 
-// countAttempt admits up to 12 attempts a minute for key.
-func (s *server) countAttempt(key string) bool {
-	now := time.Now()
-	s.loginMu.Lock()
-	defer s.loginMu.Unlock()
-	window := s.logins[key]
-	if !now.Before(window.expires) {
-		window = loginWindow{expires: now.Add(time.Minute)}
+const (
+	attemptLimit   = 12
+	attemptWindow  = time.Minute
+	attemptMaxKeys = 4096
+)
+
+// attemptEntry counts the attempts of one key within its window.
+type attemptEntry struct {
+	key     string
+	count   int
+	expires time.Time
+	byAge   *list.Element
+	byCount *list.Element
+}
+
+// attemptLimiter admits attemptLimit attempts per key and attemptWindow. It
+// remembers at most attemptMaxKeys keys. The zero value is ready to use.
+//
+// A new key always finds room: the key with the fewest attempts makes way, the
+// least recently used one first. Pushing a key out therefore takes at least as
+// many attempts from each of the thousands of other keys, so flooding never
+// pays off as a way to reset a count, and an exhausted key goes last.
+type attemptLimiter struct {
+	mu      sync.Mutex
+	entries map[string]*attemptEntry
+	byAge   list.List                   // in order of expiry
+	byCount [attemptLimit + 1]list.List // least recently used first
+}
+
+func (l *attemptLimiter) admit(key string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for oldest := l.byAge.Front(); oldest != nil && !now.Before(oldest.Value.(*attemptEntry).expires); oldest = l.byAge.Front() {
+		l.remove(oldest.Value.(*attemptEntry))
 	}
-	if len(s.logins) >= 4096 {
-		for key, entry := range s.logins {
-			if !now.Before(entry.expires) {
-				delete(s.logins, key)
-			}
+	entry := l.entries[key]
+	if entry == nil {
+		if len(l.entries) >= attemptMaxKeys {
+			l.evict()
 		}
+		if l.entries == nil {
+			l.entries = make(map[string]*attemptEntry)
+		}
+		entry = &attemptEntry{key: key, expires: now.Add(attemptWindow)}
+		entry.byAge = l.byAge.PushBack(entry)
+		entry.byCount = l.byCount[0].PushBack(entry)
+		l.entries[key] = entry
 	}
-	if window.count >= 12 || len(s.logins) >= 4096 {
+	if entry.count >= attemptLimit {
 		return false
 	}
-	window.count++
-	s.logins[key] = window
+	l.byCount[entry.count].Remove(entry.byCount)
+	entry.count++
+	entry.byCount = l.byCount[entry.count].PushBack(entry)
 	return true
+}
+
+func (l *attemptLimiter) evict() {
+	for i := range l.byCount {
+		if front := l.byCount[i].Front(); front != nil {
+			l.remove(front.Value.(*attemptEntry))
+			return
+		}
+	}
+}
+
+func (l *attemptLimiter) remove(entry *attemptEntry) {
+	l.byAge.Remove(entry.byAge)
+	l.byCount[entry.count].Remove(entry.byCount)
+	delete(l.entries, entry.key)
 }
 
 func rateLimited(w http.ResponseWriter) {
@@ -76,7 +121,7 @@ func rateLimited(w http.ResponseWriter) {
 func (s *server) limitPasswords(w http.ResponseWriter, r *http.Request) bool {
 	select {
 	case s.passwordWork <- struct{}{}:
-		if s.countAttempt(clientIP(r)) {
+		if s.attempts.admit(clientNetwork(r), time.Now()) {
 			return true
 		}
 		<-s.passwordWork

@@ -383,7 +383,8 @@ type piecePipeline struct {
 	mu        sync.Mutex
 	done      map[int]bool
 	confirmed int
-	failed    error
+	failed    error // the first failure
+	failedAt  int   // the lowest failed piece while failed is set
 
 	lastFlush time.Time
 }
@@ -400,8 +401,7 @@ func (s *server) startPiecePipeline(ctx context.Context, u upload, p *uploadPart
 
 func (pipe *piecePipeline) work() {
 	for job := range pipe.queue {
-		// After a failure the prefix cannot advance past it: skip the rest.
-		if pipe.err() == nil {
+		if !pipe.unreachable(job.index) {
 			err := pipe.s.storage.SavePiece(pipe.ctx, tg.AccountID(pipe.account), pipe.fileID, job.index, pipe.total, job.data)
 			pipe.complete(job.index, err)
 		}
@@ -414,8 +414,9 @@ func (pipe *piecePipeline) complete(index int, err error) {
 	defer pipe.mu.Unlock()
 	if err != nil {
 		if pipe.failed == nil {
-			pipe.failed = err
+			pipe.failed, pipe.failedAt = err, index
 		}
+		pipe.failedAt = min(pipe.failedAt, index)
 		return
 	}
 	pipe.done[index] = true
@@ -423,6 +424,16 @@ func (pipe *piecePipeline) complete(index int, err error) {
 		delete(pipe.done, pipe.confirmed)
 		pipe.confirmed++
 	}
+}
+
+// unreachable reports that the confirmed prefix can no longer grow to include
+// piece index, because an earlier one failed. A piece before the failure still
+// has to be sent: its worker may have taken it from the queue but not started
+// yet, and dropping it would throw away every later piece already saved.
+func (pipe *piecePipeline) unreachable(index int) bool {
+	pipe.mu.Lock()
+	defer pipe.mu.Unlock()
+	return pipe.failed != nil && index > pipe.failedAt
 }
 
 func (pipe *piecePipeline) err() error {

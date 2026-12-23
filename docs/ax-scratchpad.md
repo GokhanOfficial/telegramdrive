@@ -1,3 +1,4 @@
 - On prometheus, `/tmp` is `tmpfs` (RAM/swap): never write large temp files under `/tmp` or allocate GiB-scale synthetic fixtures in memory; run ad-hoc Go stress/measurement scripts with `GOMEMLIMIT` / `MemoryMax` caps.
 - prometheus: system rclone is the official v1.76.1 .deb (2026-12-17); the Debian v1.60.1 lacked the S3 flags TestRclonePutObject uses.
 - prometheus is aarch64: `scripts/ci-cache` (linux/amd64) gives no reusable gotd build; compiling `github.com/gotd/td/tg` needs ~5.3 GB, so run gotd-importing packages with `SAFE_GO_MEM=8G scripts/safe-go …` (user-approved 2026-12-19); the local cache then makes reruns cheap.
+- `scripts/safe-go … ./...` leaves out every gotd-dependent package without the CI cache, `internal/api` included. It now names them; run those packages explicitly, `internal/api` as a compiled test binary in shards (`go test -c`, then `-test.run`), which takes under a minute instead of two.

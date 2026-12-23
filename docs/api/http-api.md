@@ -46,7 +46,7 @@ the server throttles a request. A 204 response has an empty body.
 | GET, POST, DELETE `/me/accounts/qr/{id}`, `/admin/accounts/qr/{id}` | Polls the attempt, submits the two-step password or registers the account once ready, or cancels the attempt and returns 204. |
 | GET, POST `/me/channels`, `/admin/channels` | Lists channels or registers a positive bare `telegram_id`. Omit the Telegram ID to create a private channel with a Premium account belonging to the owner. Re-registering a channel refreshes verified access. |
 | PATCH `/me/channels/{id}`, `/admin/channels/{id}` | Sets `active` for future writes. Existing files stay readable through the owner's configured bots. |
-| DELETE `/me/channels/{id}`, `/admin/channels/{id}` | Removes an empty channel registration and returns 204. Returns 409 `channel_in_use` when files, unfinished uploads, or pending vault publication use the channel. The Telegram channel and its messages stay in Telegram. |
+| DELETE `/me/channels/{id}`, `/admin/channels/{id}` | Removes an empty channel registration and returns 204. Returns 409 `channel_in_use` when files or unfinished uploads use the channel. The Telegram channel and its messages stay in Telegram. |
 | POST `/me/channels/check`, `/admin/channels/check` | Verifies same-owner Telegram admin grants and returns `checked`, `granted`, `missing`, and `errors` counts. Accepts optional `account_id` and `channel_id`. |
 | POST `/admin/unlock` | Unlocks the in-memory master key with `passphrase` when restart locking is enabled. |
 | PATCH `/admin/vault` | Takes `current_passphrase` and `new_passphrase` to rewrap the same key. Channel vault messages update asynchronously. |

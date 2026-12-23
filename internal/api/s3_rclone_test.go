@@ -20,7 +20,7 @@ import (
 func TestS3Rclone(t *testing.T) {
 	rclone, err := exec.LookPath("rclone")
 	if err != nil {
-		t.Skip("rclone executable unavailable")
+		skipWithoutTool(t, "rclone executable unavailable")
 	}
 	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
 		f := newS3Fixture(t, database)

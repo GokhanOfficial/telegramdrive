@@ -36,7 +36,7 @@ func (s *server) settingDefinitions() []setting {
 	cfg := s.config.Runtime
 	defs := []setting{
 		{Key: "channel-max-messages", Group: "storage", Type: "int", Default: defaultChannelMaxMessages, Value: cfg.ChannelMaxMessages, Min: 1, Max: 2_000_000_000},
-		{Key: "download-prefetch", Group: "downloads", Type: "int", Default: int64(2), Value: int64(cfg.DownloadPrefetch), Max: 4},
+		{Key: "download-prefetch", Group: "downloads", Type: "int", Default: int64(4), Value: int64(cfg.DownloadPrefetch), Max: 4},
 		{Key: "part-bytes", Group: "uploads", Type: "bytes", Default: int64(2000 << 20), Value: cfg.PartBytes, Min: 16 << 20, Max: 2000 << 20},
 		{Key: "chunk-bytes", Group: "uploads", Type: "bytes", Default: int64(16 << 20), Value: cfg.ChunkBytes, Min: 8 << 20, Max: 64 << 20},
 		{Key: "dedup-min-bytes", Group: "uploads", Type: "bytes", Default: int64(50_000_000), Value: cfg.DedupMinBytes, Max: 1 << 40},

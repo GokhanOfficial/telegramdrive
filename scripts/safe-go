@@ -6,7 +6,8 @@
 # github.com/gotd/td's generated `tg` package needs > 2 GB RAM to compile, so it
 # is compiled in CI and its build cache is reused here (scripts/ci-cache
 # downloads it into ~/.cache/telegramdrive-ci/gocache; builds use -trimpath so
-# cache keys match CI). Without that cache, ./... skips gotd-dependent packages.
+# cache keys match CI). Without that cache, ./... skips gotd-dependent packages
+# and lists them.
 #
 # Usage: scripts/safe-go test ./...
 set -euo pipefail
@@ -27,12 +28,16 @@ else
 fi
 
 args=()
+skipped=()
 for a in "$@"; do
   if [ "$a" = "./..." ] && [ "$have_ci_cache" = 0 ]; then
     # go list only parses files; it never compiles.
-    while IFS= read -r p; do args+=("$p"); done < <(
-      go list -f '{{.ImportPath}}|{{join .Deps " "}} {{join .TestImports " "}} {{join .XTestImports " "}}' ./... |
-        grep -v 'github.com/gotd/td' | cut -d'|' -f1)
+    while IFS='|' read -r p deps; do
+      case "$deps" in
+        *github.com/gotd/td*) skipped+=("${p#github.com/GokhanOfficial/telegramdrive/}") ;;
+        *) args+=("$p") ;;
+      esac
+    done < <(go list -f '{{.ImportPath}}|{{join .Deps " "}} {{join .TestImports " "}} {{join .XTestImports " "}}' ./...)
   else
     args+=("$a")
   fi
@@ -42,9 +47,17 @@ envs=(PATH="$PATH" GOTMPDIR="$GOTMPDIR" GOFLAGS="$flags" GOMAXPROCS="${GOMAXPROC
 [ -n "${GOCACHE:-}" ] && envs+=(GOCACHE="$GOCACHE")
 # Forward optional variables only when set (config rejects unknown or empty
 # TELEGRAMDRIVE_* variables).
-for v in TEST_POSTGRES_DSN TELEGRAMDRIVE_LIVE; do
+for v in TEST_POSTGRES_DSN TEST_REQUIRE_TOOLS TELEGRAMDRIVE_LIVE; do
   if [ -n "${!v+x}" ]; then envs+=("$v=${!v}"); fi
 done
+
+# Say what a passing ./... run left out, before and after its output.
+report_skipped() {
+  [ "${#skipped[@]}" -eq 0 ] && return
+  echo "safe-go: NOT covered, they need gotd: ${skipped[*]}" >&2
+  echo "safe-go: run scripts/ci-cache (amd64), or name them with SAFE_GO_MEM=8G" >&2
+}
+report_skipped
 
 set +e
 systemd-run --user --scope --quiet -p MemoryMax="$MEM" -p MemorySwapMax="$SWAP" -- \
@@ -53,4 +66,5 @@ rc=$?
 if [ $rc -eq 137 ] || [ $rc -eq 9 ]; then
   echo "safe-go: killed at the ${MEM} memory cap. If gotd changed, refresh the CI build cache: scripts/ci-cache" >&2
 fi
+report_skipped
 exit $rc

@@ -33,6 +33,7 @@ type server struct {
 	activeMu    sync.Mutex
 	activeParts map[int64]int
 	partLocks   [128]sync.Mutex
+	routeLocks  [16]sync.Mutex // by owner, see routePart
 	uploadSlots sync.Mutex
 	// Guarded by uploadSlots: slots held per user and users recently refused.
 	uploadUsers   map[int64]int
@@ -55,8 +56,7 @@ type server struct {
 	crypto        config.CryptoConfig
 	setupMu       sync.Mutex
 	unlockedKey   *tgcrypto.MasterKey
-	loginMu       sync.Mutex
-	logins        map[string]loginWindow
+	attempts      attemptLimiter
 	passwordWork  chan struct{}
 	storage       tg.Storage
 	credentials   *credentialStore
@@ -73,6 +73,7 @@ type server struct {
 	sessions      *kratos.Sessions
 	inviteMu      sync.Mutex
 
+	reads         readBalancer
 	downloadCache *chunkcache.Cache
 	pieceBuffers  chan *pieceBuffers
 }
@@ -82,7 +83,7 @@ func New(database *db.DB, cfg *config.Config, logger *slog.Logger) (http.Handler
 }
 
 func newAPI(database *db.DB, cfg *config.Config, logger *slog.Logger, runQR qrRunner) (http.Handler, func() error) {
-	s := &server{db: database, qrRun: runQR, qrLogins: make(map[string]*qrLogin), activeParts: make(map[int64]int), phoneLogins: make(map[string]*phoneLogin), config: cfg, crypto: cfg.Crypto, logins: make(map[string]loginWindow), passwordWork: make(chan struct{}, 2), sessions: kratos.NewSessions(kratos.NewClient(cfg.Kratos.InternalURL), nil),
+	s := &server{db: database, qrRun: runQR, qrLogins: make(map[string]*qrLogin), activeParts: make(map[int64]int), phoneLogins: make(map[string]*phoneLogin), config: cfg, crypto: cfg.Crypto, passwordWork: make(chan struct{}, 2), sessions: kratos.NewSessions(kratos.NewClient(cfg.Kratos.InternalURL), nil),
 		forget: func(tg.AccountID) {}, closeStorage: func() error { return nil }}
 	var streamID [16]byte
 	rand.Read(streamID[:])

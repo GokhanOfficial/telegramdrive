@@ -79,6 +79,9 @@ func s3FaultFor(r *http.Request, err error) (s3Fault, string) {
 	var noAccount accounts.ErrNoAccount
 	var flood tg.FloodWait
 	retry := ""
+	if errors.Is(err, context.Canceled) && errors.Is(context.Cause(r.Context()), context.DeadlineExceeded) {
+		err = context.DeadlineExceeded // the operation timed out, the client is still there
+	}
 	switch {
 	case errors.As(err, &fault):
 	case errors.Is(err, sql.ErrNoRows):
@@ -132,9 +135,21 @@ func (s *server) serveS3(w http.ResponseWriter, r *http.Request) {
 		s3Error(w, r, s3Busy)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), time.Hour)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(r.Context())
+	defer cancel(nil)
 	r = r.WithContext(ctx)
+	limit := s3OperationTimeout
+	operation := time.AfterFunc(limit, func() { cancel(context.DeadlineExceeded) })
+	defer operation.Stop()
+	progress := func() { operation.Reset(limit) }
+	controller := http.NewResponseController(w)
+	defer controller.SetReadDeadline(time.Time{})
+	defer controller.SetWriteDeadline(time.Time{})
+	pace := s3Pace{timeout: s3PaceTimeout, left: s3PaceTimeout, progress: progress}
+	pace.setDeadline = controller.SetReadDeadline
+	r.Body = &s3RequestBody{r.Body, pace}
+	pace.setDeadline = controller.SetWriteDeadline
+	w = &s3ResponseWriter{w, pace}
 	var d protocolDrive
 	verifier := s3auth.Verifier{
 		Region: s3Region, MaxBodyBytes: maxUploadSize, AllowUnsignedPayload: true,
@@ -153,25 +168,12 @@ func (s *server) serveS3(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer auth.Body.Close()
-	controller := http.NewResponseController(w)
-	defer controller.SetReadDeadline(time.Time{})
-	defer controller.SetWriteDeadline(time.Time{})
-	until, _ := ctx.Deadline()
-	_ = controller.SetWriteDeadline(until)
-	deadline := func() {
-		readUntil := time.Now().Add(time.Minute)
-		if until.Before(readUntil) {
-			readUntil = until
-		}
-		_ = controller.SetReadDeadline(readUntil)
-	}
-	deadline()
-	if err := d.s3Operation(w, r, auth.Body, deadline); err != nil {
+	if err := d.s3Operation(w, r, auth.Body, progress); err != nil {
 		s3Error(w, r, err)
 	}
 }
 
-func (d protocolDrive) s3Operation(w http.ResponseWriter, r *http.Request, body *s3auth.Body, deadline func()) error {
+func (d protocolDrive) s3Operation(w http.ResponseWriter, r *http.Request, body *s3auth.Body, progress func()) error {
 	raw := strings.TrimPrefix(r.URL.EscapedPath(), s3Root)
 	bucket, key, _ := strings.Cut(strings.TrimPrefix(raw, "/"), "/")
 	q := r.URL.Query()
@@ -198,7 +200,7 @@ func (d protocolDrive) s3Operation(w http.ResponseWriter, r *http.Request, body 
 		return err
 	}
 	if q.Has("uploads") || q.Has("uploadId") {
-		return d.s3MultipartOperation(w, r, body, path, q, deadline)
+		return d.s3MultipartOperation(w, r, body, path, q, progress)
 	}
 	if len(q) != 0 {
 		return s3Unsupported
@@ -215,7 +217,7 @@ func (d protocolDrive) s3Operation(w http.ResponseWriter, r *http.Request, body 
 	switch r.Method {
 	case http.MethodPut:
 		if len(r.Header.Values("X-Amz-Copy-Source")) == 0 {
-			return d.s3Put(w, r, body, path, deadline)
+			return d.s3Put(w, r, body, path, progress)
 		}
 		if err := s3VerifiedEmpty(r, body); err != nil {
 			return err

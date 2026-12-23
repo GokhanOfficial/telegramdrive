@@ -244,8 +244,8 @@ func (s *server) selectUploadRoute(ctx context.Context, u upload, p *uploadPart)
 		return 0, err
 	}
 	defer rows.Close()
-	eligible := make(map[int64]bool)
-	var saturated bool
+	available := make(map[int64]int) // accounts with room, by parts in progress
+	var found, saturated bool
 	for rows.Next() {
 		var account int64
 		var limit int
@@ -253,10 +253,14 @@ func (s *server) selectUploadRoute(ctx context.Context, u upload, p *uploadPart)
 			return 0, err
 		}
 		s.activeMu.Lock()
-		available := s.activeParts[account] < limit
+		active := s.activeParts[account]
 		s.activeMu.Unlock()
-		eligible[account] = available
-		saturated = saturated || !available
+		found = true
+		if active < limit {
+			available[account] = active
+		} else {
+			saturated = true
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return 0, err
@@ -264,7 +268,7 @@ func (s *server) selectUploadRoute(ctx context.Context, u upload, p *uploadPart)
 	if err := rows.Close(); err != nil {
 		return 0, err
 	}
-	if len(eligible) == 0 && u.Encrypted {
+	if !found && u.Encrypted {
 		var pendingVault bool
 		if err := s.db.QueryRowContext(ctx, s.db.Rebind(channelCapacity+`SELECT EXISTS (SELECT 1 FROM channel_capacity c
 			WHERE c.is_vault_published = FALSE AND `+capacityFilter+`)`),
@@ -275,7 +279,7 @@ func (s *server) selectUploadRoute(ctx context.Context, u upload, p *uploadPart)
 			return 0, errVaultPending
 		}
 	}
-	reservation, err := s.router.PickEligible(ctx, class, p.Stored, eligible)
+	reservation, err := s.router.PickEligible(ctx, class, p.Stored, available)
 	if err != nil {
 		var unavailable accounts.ErrNoAccount
 		if saturated && errors.As(err, &unavailable) {
@@ -383,7 +387,8 @@ type piecePipeline struct {
 	mu        sync.Mutex
 	done      map[int]bool
 	confirmed int
-	failed    error
+	failed    error // the first failure
+	failedAt  int   // the lowest failed piece while failed is set
 
 	lastFlush time.Time
 }
@@ -400,8 +405,7 @@ func (s *server) startPiecePipeline(ctx context.Context, u upload, p *uploadPart
 
 func (pipe *piecePipeline) work() {
 	for job := range pipe.queue {
-		// After a failure the prefix cannot advance past it: skip the rest.
-		if pipe.err() == nil {
+		if !pipe.unreachable(job.index) {
 			err := pipe.s.storage.SavePiece(pipe.ctx, tg.AccountID(pipe.account), pipe.fileID, job.index, pipe.total, job.data)
 			pipe.complete(job.index, err)
 		}
@@ -414,8 +418,9 @@ func (pipe *piecePipeline) complete(index int, err error) {
 	defer pipe.mu.Unlock()
 	if err != nil {
 		if pipe.failed == nil {
-			pipe.failed = err
+			pipe.failed, pipe.failedAt = err, index
 		}
+		pipe.failedAt = min(pipe.failedAt, index)
 		return
 	}
 	pipe.done[index] = true
@@ -423,6 +428,16 @@ func (pipe *piecePipeline) complete(index int, err error) {
 		delete(pipe.done, pipe.confirmed)
 		pipe.confirmed++
 	}
+}
+
+// unreachable reports that the confirmed prefix can no longer grow to include
+// piece index, because an earlier one failed. A piece before the failure still
+// has to be sent: its worker may have taken it from the queue but not started
+// yet, and dropping it would throw away every later piece already saved.
+func (pipe *piecePipeline) unreachable(index int) bool {
+	pipe.mu.Lock()
+	defer pipe.mu.Unlock()
+	return pipe.failed != nil && index > pipe.failedAt
 }
 
 func (pipe *piecePipeline) err() error {
@@ -1117,6 +1132,33 @@ func (s *server) acquireUploadSlot(ctx context.Context, owner int64) error {
 	return nil
 }
 
+// extraUploadSlot takes one more upload slot for an owner that holds one and
+// could use another. Unlike acquireUploadSlot it leaves half of the slots to
+// other uploads and yields to every user who is waiting.
+func (s *server) extraUploadSlot(ctx context.Context, owner int64) bool {
+	defs, err := s.settings(ctx)
+	if err != nil {
+		return false
+	}
+	limit, err := s.uploadConcurrency(ctx, defs)
+	if err != nil {
+		return false
+	}
+	s.uploadSlots.Lock()
+	defer s.uploadSlots.Unlock()
+	if s.uploadUsers[owner] == 0 || int64(len(s.uploadWork)) >= limit/2 {
+		return false
+	}
+	for id, at := range s.uploadWaiting {
+		if id != owner && time.Since(at) <= uploadFairWindow {
+			return false
+		}
+	}
+	s.uploadUsers[owner]++
+	s.uploadWork <- struct{}{}
+	return true
+}
+
 func (s *server) releaseUploadSlot(owner int64) {
 	s.uploadSlots.Lock()
 	defer s.uploadSlots.Unlock()
@@ -1133,25 +1175,39 @@ func (s *server) storeChunk(ctx context.Context, u upload, part *uploadPart, cou
 	return s.streamChunk(ctx, u, part, count, username, start, end, body, readDeadline, true)
 }
 
+// routePart selects the route of a part and admits it to its account. done
+// gives the admission back. An owner's parts are routed one at a time, so that
+// parts starting together see each other and go to different accounts. A part
+// that turns out to be posted already (Message is set) needs no admission.
+func (s *server) routePart(ctx context.Context, u upload, part *uploadPart) (telegram int64, done func(), err error) {
+	if !part.Sending { // reconciling an uncertain post can take minutes
+		lock := &s.routeLocks[uint64(u.Owner)%uint64(len(s.routeLocks))]
+		lock.Lock()
+		defer lock.Unlock()
+	}
+	telegram, err = s.selectUploadRoute(ctx, u, part)
+	if err != nil || part.Message != nil {
+		return telegram, func() {}, err
+	}
+	done, err = s.admitPart(ctx, *part.Account)
+	return telegram, done, err
+}
+
 // streamChunk stores [start, end) of part. Unless publish is set, a completed
 // part waits for publishStreamedPart.
 func (s *server) streamChunk(ctx context.Context, u upload, part *uploadPart, count int, username string,
 	start, end int64, body io.Reader, readDeadline func(), publish bool) error {
-	telegram, err := s.selectUploadRoute(ctx, u, part)
+	telegram, done, err := s.routePart(ctx, u, part)
 	if err != nil {
 		return err
 	}
+	defer done()
 	if part.Message != nil {
 		return nil
 	}
 	if start != part.confirmed(u) {
 		return errUploadRestart
 	}
-	done, err := s.admitPart(ctx, *part.Account)
-	if err != nil {
-		return err
-	}
-	defer done()
 	err = s.streamPiecesWithPublish(ctx, u, part, start, end, body, readDeadline, publish)
 	if err != nil {
 		return err

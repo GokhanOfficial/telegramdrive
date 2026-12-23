@@ -1,7 +1,9 @@
 # Deploying TelegramDrive with Docker Compose
 
 The container image is built by GitHub Actions (`.github/workflows/docker.yml`)
-and published to `ghcr.io/gokhanofficial/telegramdrive`. A deployment host
+and published to `ghcr.io/gokhanofficial/telegramdrive`, only after the tests
+(`ci.yml`) passed for the same commit and the image passed
+`scripts/smoke-image.sh`. A deployment host
 only **pulls and runs** it; `docker-compose.yml` has no `build:` section.
 
 ## Image tags
@@ -183,6 +185,55 @@ credentials stay with their users. Everyone signs in again.
 
 ## Backups
 
+### Automatic database backups
+
+The app dumps its database into `./data/backups/` every 24 hours and keeps the
+newest 7 copies (Admin → Settings → Backups; an interval of 0 turns it off).
+`runtime.backup-hours` and `runtime.backup-keep` in YAML, or
+`TELEGRAMDRIVE_RUNTIME_BACKUP_HOURS` and `…_BACKUP_KEEP`, set and lock them.
+
+| Database | File | Restores with |
+|---|---|---|
+| SQLite | `telegramdrive-<UTC time>.sqlite` | copying the file back |
+| PostgreSQL | `telegramdrive-<UTC time>.dump` (`pg_dump` custom format) | `pg_restore` |
+
+These are database copies only, on the same disk. They hold no `master.key` and
+no Kratos accounts, so copy `./data` elsewhere as described below. A failed
+backup appears under Admin → Jobs with its reason.
+
+The image ships `pg_dump` 17, matching the bundled `postgres:17-alpine`. It
+dumps PostgreSQL 17 and older servers. A newer server (for example your own
+PostgreSQL 18) is refused with a "server version mismatch" dead job; back such
+a server up with its own tools until the image moves to that major.
+
+To restore, stop the app and keep it stopped until the database is back. The
+files belong to uid 65532, hence `sudo`.
+
+PostgreSQL, replacing the current database:
+
+```sh
+cd deploy
+docker compose stop telegramdrive
+docker compose exec -T postgres dropdb -U telegramdrive --force telegramdrive
+docker compose exec -T postgres createdb -U telegramdrive telegramdrive
+sudo cat data/backups/telegramdrive-<UTC time>.dump |
+  docker compose exec -T postgres pg_restore -U telegramdrive -d telegramdrive --exit-on-error
+docker compose start telegramdrive
+```
+
+SQLite:
+
+```sh
+cd deploy
+docker compose stop telegramdrive
+sudo rm -f data/telegramdrive.db-wal data/telegramdrive.db-shm
+sudo cp data/backups/telegramdrive-<UTC time>.sqlite data/telegramdrive.db
+sudo chown 65532:65532 data/telegramdrive.db
+docker compose start telegramdrive
+```
+
+### Full backups
+
 Everything that cannot be recovered from Telegram lives in `./data`:
 
 - `telegramdrive.db` (SQLite, the default) — the file index and settings
@@ -215,7 +266,8 @@ docker compose start kratos
 ```
 
 Restore by stopping the stack, replacing `data/` (keep owner 65532), and
-for postgres feeding the dump to `psql` in the `postgres` container.
+for postgres feeding the manual dump to `psql` in the `postgres` container
+(into an empty database).
 
 ## Using PostgreSQL instead of SQLite
 
@@ -244,7 +296,9 @@ Compiling TelegramDrive pulls in `github.com/gotd/td`, whose generated
 Telegram API package needs more than 2 GB of RAM to compile. On a small or
 shared server that can exhaust memory and take down every other service on
 it. GitHub's runners build the image instead, with a layer cache, and the
-host only downloads a small image (a static binary on distroless). Do not add a `build:` section to
+host only downloads a small image: a static binary on distroless, plus
+`pg_dump` and the libraries it links (from Alpine's signed packages) for
+PostgreSQL backups. It has no shell. Do not add a `build:` section to
 `docker-compose.yml` or run `docker build` on a production host.
 
 ## Troubleshooting

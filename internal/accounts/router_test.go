@@ -81,9 +81,25 @@ func (e *env) premium(t *testing.T, label string) int64 {
 
 func (e *env) record(t *testing.T, id, bytes int64) {
 	t.Helper()
-	if err := e.st.RecordUpload(context.Background(), id, bytes); err != nil {
+	_, err := e.d.ExecContext(t.Context(), e.d.Rebind(`INSERT INTO account_usage (account_id, day, bytes_uploaded, requests)
+		VALUES (?, ?, ?, 1) ON CONFLICT (account_id, day) DO UPDATE SET
+		bytes_uploaded = account_usage.bytes_uploaded + excluded.bytes_uploaded, requests = account_usage.requests + 1`),
+		id, e.clk.Now().UTC().Format(time.DateOnly), bytes)
+	if err != nil {
 		t.Fatalf("record upload %d: %v", id, err)
 	}
+}
+
+func (e *env) setEnabled(t *testing.T, id int64, enabled bool) {
+	t.Helper()
+	if _, err := e.d.ExecContext(t.Context(), e.d.Rebind("UPDATE accounts SET enabled = ? WHERE id = ?"), enabled, id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// commit settles a reservation without caller metadata.
+func commit(ctx context.Context, res accounts.Reservation) error {
+	return res.CommitWith(ctx, func(*sql.Tx) error { return nil })
 }
 
 // pick picks and immediately releases, so the reservation does not
@@ -210,9 +226,7 @@ func TestClassRouting(t *testing.T) {
 		e.record(t, bot1, 10*gb) // bot2 has the most remaining quota
 		// A disabled bot with the most quota of all is never picked.
 		off := e.add(t, accounts.Account{Kind: "bot", Label: "off", DailyQuota: 1000 * gb})
-		if err := e.st.SetEnabled(context.Background(), off, false); err != nil {
-			t.Fatalf("disable: %v", err)
-		}
+		e.setEnabled(t, off, false)
 		// A non-Premium user session that bypassed Add is never used.
 		if _, err := d.ExecContext(context.Background(), d.Rebind(
 			`INSERT INTO accounts (kind, label, is_premium, enabled, daily_quota_bytes, created_at)
@@ -487,16 +501,16 @@ func TestConcurrentPicksReserveQuota(t *testing.T) {
 			t.Fatalf("reservation-blocked RetryAt %v, want now+30s", na.RetryAt)
 		}
 
-		// Release returns reserved quota; Commit turns it into usage. Both
+		// Release returns reserved quota; CommitWith turns it into usage. Both
 		// are idempotent, so a retried or deferred call cannot double-count
 		// or free someone else's reservation.
 		small.Release()
 		small.Release()
-		if err := small.Commit(ctx); err != nil {
+		if err := commit(ctx, small); err != nil {
 			t.Fatalf("commit after release: %v", err)
 		}
 		for range 2 {
-			if err := winner.Commit(ctx); err != nil {
+			if err := commit(ctx, winner); err != nil {
 				t.Fatalf("commit: %v", err)
 			}
 		}
@@ -511,7 +525,7 @@ func TestConcurrentPicksReserveQuota(t *testing.T) {
 	})
 }
 
-func TestConcurrentRecordUpload(t *testing.T) {
+func TestConcurrentCommits(t *testing.T) {
 	dbtest.ForEachDialect(t, func(t *testing.T, d *db.DB) {
 		ctx := context.Background()
 		e := newEnv(d)
@@ -522,8 +536,12 @@ func TestConcurrentRecordUpload(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if err := e.st.RecordUpload(ctx, bot, int64(i+1)); err != nil {
-					t.Errorf("record upload: %v", err)
+				res, err := e.r.Pick(ctx, plan.ClassBot, int64(i+1))
+				if err == nil {
+					err = commit(ctx, res)
+				}
+				if err != nil {
+					t.Errorf("commit: %v", err)
 				}
 			}()
 		}
@@ -583,18 +601,14 @@ func TestClassBotFallsBackToPremium(t *testing.T) {
 			t.Fatal("bots unpaused: ClassBot still picked the premium session")
 		}
 		for _, b := range []int64{bot1, bot2} {
-			if err := e.st.SetEnabled(ctx, b, false); err != nil {
-				t.Fatal(err)
-			}
+			e.setEnabled(t, b, false)
 		}
 		if id := e.pick(t, plan.ClassBot, gb); id != prem {
 			t.Fatalf("all bots disabled: ClassBot picked %d, want premium %d", id, prem)
 		}
 		// ClassPremium stays strict: re-enabled bots never serve it.
 		for _, b := range []int64{bot1, bot2} {
-			if err := e.st.SetEnabled(ctx, b, true); err != nil {
-				t.Fatal(err)
-			}
+			e.setEnabled(t, b, true)
 		}
 		e.record(t, prem, accounts.DefaultPremiumDailyQuota)
 		if na := e.noAccount(t, plan.ClassPremium, gb); !na.RetryAt.Equal(nextMidnight(t0)) {
@@ -603,12 +617,11 @@ func TestClassBotFallsBackToPremium(t *testing.T) {
 	})
 }
 
-// TestAddIgnoresEnabledAndSetEnabledToggles: an account is usable as soon
+// TestAddIgnoresEnabledAndDisabledIsSkipped: an account is usable as soon
 // as it is added (a zero Enabled field must not create a dead account), and
-// SetEnabled takes it out of and back into rotation.
-func TestAddIgnoresEnabledAndSetEnabledToggles(t *testing.T) {
+// a disabled one stays out of rotation until it is enabled again.
+func TestAddIgnoresEnabledAndDisabledIsSkipped(t *testing.T) {
 	dbtest.ForEachDialect(t, func(t *testing.T, d *db.DB) {
-		ctx := context.Background()
 		e := newEnv(d)
 		bot := e.add(t, accounts.Account{Kind: "bot", Label: "b"}) // Enabled left false
 		if s := e.status(t, bot); !s.Enabled {
@@ -617,23 +630,16 @@ func TestAddIgnoresEnabledAndSetEnabledToggles(t *testing.T) {
 		if id := e.pick(t, plan.ClassBot, gb); id != bot {
 			t.Fatalf("picked %d, want %d", id, bot)
 		}
-		if err := e.st.SetEnabled(ctx, bot, false); err != nil {
-			t.Fatal(err)
-		}
+		e.setEnabled(t, bot, false)
 		if s := e.status(t, bot); s.Enabled {
-			t.Fatal("SetEnabled(false) did not disable")
+			t.Fatal("the account is still enabled")
 		}
 		if na := e.noAccount(t, plan.ClassBot, gb); !na.RetryAt.IsZero() {
 			t.Fatalf("only a disabled bot: RetryAt %v, want zero", na.RetryAt)
 		}
-		if err := e.st.SetEnabled(ctx, bot, true); err != nil {
-			t.Fatal(err)
-		}
+		e.setEnabled(t, bot, true)
 		if id := e.pick(t, plan.ClassBot, gb); id != bot {
 			t.Fatalf("re-enabled: picked %d, want %d", id, bot)
-		}
-		if err := e.st.SetEnabled(ctx, bot+100, false); err == nil {
-			t.Fatal("SetEnabled on a missing account succeeded")
 		}
 	})
 }
@@ -652,11 +658,11 @@ func TestReservationCommitFailureKeepsReservation(t *testing.T) {
 		}
 		cancelled, cancel := context.WithCancel(ctx)
 		cancel()
-		if err := res.Commit(cancelled); err == nil {
+		if err := commit(cancelled, res); err == nil {
 			t.Fatal("commit with a cancelled context succeeded")
 		}
 		e.noAccount(t, plan.ClassBot, 5*gb) // still reserved
-		if err := res.Commit(ctx); err != nil {
+		if err := commit(ctx, res); err != nil {
 			t.Fatalf("retried commit: %v", err)
 		}
 		res.Release() // settled: no-op
@@ -709,6 +715,36 @@ func TestQuotaCommitAcrossRouters(t *testing.T) {
 		list, err := e.st.List(ctx)
 		if err != nil || len(list) != 1 || list[0].UsedToday != 6 || successes != 1 || deferred != 1 {
 			t.Fatalf("expected one committed charge and one quota retry: %+v, %v, %d/%d", list, err, successes, deferred)
+		}
+	})
+}
+
+// TestPickEligiblePrefersIdleAccounts: parts sent at the same time go to
+// different accounts of the preferred kind, whatever their quotas.
+func TestPickEligiblePrefersIdleAccounts(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, d *db.DB) {
+		ctx := t.Context()
+		e := newEnv(d)
+		full, used, prem := e.bot(t, "full quota"), e.bot(t, "used"), e.premium(t, "premium")
+		e.record(t, used, 50*gb)
+		for _, tc := range []struct {
+			name   string
+			active map[int64]int
+			want   int64
+		}{
+			{"equal load goes by quota", map[int64]int{full: 1, used: 1, prem: 0}, full},
+			{"idle before quota", map[int64]int{full: 1, used: 0, prem: 0}, used},
+			{"kind before load", map[int64]int{full: 2, prem: 0}, full},
+			{"only listed accounts", map[int64]int{prem: 3}, prem},
+		} {
+			res, err := e.r.PickEligible(ctx, plan.ClassBot, gb, tc.active)
+			if err != nil || res.Account.ID != tc.want {
+				t.Errorf("%s: account %d, %v, want %d", tc.name, res.Account.ID, err, tc.want)
+			}
+			res.Release()
+		}
+		if _, err := e.r.PickEligible(ctx, plan.ClassBot, gb, map[int64]int{}); !errors.As(err, new(accounts.ErrNoAccount)) {
+			t.Errorf("no candidates: %v", err)
 		}
 	})
 }

@@ -78,6 +78,7 @@ const (
 	encryptedAAD    = "tgd1e"
 	sealedOverhead  = chacha20poly1305.NonceSizeX + tgcrypto.TagSize
 	captionLines    = 2 // path line + machine line
+	editedKey       = " ed="
 )
 
 // Meta is the information carried by one caption.
@@ -98,6 +99,12 @@ type Meta struct {
 	ContentHash               string // content hash of the whole file; optional
 	Encrypted                 bool   // file contents are encrypted
 	Starred, Archived, Hidden bool
+	// Edited (ed) is the Unix time of a caption edit; 0 omits it. Telegram
+	// ignores an edit that changes nothing and keeps the old edit date, but
+	// recovery takes the newest caption at a path as the live file. Only
+	// Plain captions carry it, since encrypted ones always differ, and Parse
+	// ignores it. Persisted digests of Meta rely on omitempty.
+	Edited int64 `json:",omitempty"`
 }
 
 var (
@@ -135,7 +142,7 @@ func (e *PathTooLongError) Unwrap() error { return ErrPathTooLong }
 // machineFields are the machine-line values as tokens. Encode and the
 // worst-case computation share the formatter so they cannot drift apart.
 type machineFields struct {
-	user, id, part, off, size, mt, ph, ch, enc, flags string
+	user, id, part, off, size, mt, ph, ch, enc, flags, edited string
 }
 
 func (f machineFields) line() string {
@@ -154,6 +161,9 @@ func (f machineFields) line() string {
 	b.WriteString(" enc=" + f.enc)
 	if f.flags != "" {
 		b.WriteString(" f=" + f.flags)
+	}
+	if f.edited != "" {
+		b.WriteString(editedKey + f.edited)
 	}
 	return b.String()
 }
@@ -181,7 +191,7 @@ var maxPathLen = computeMaxPathLen()
 func computeMaxPathLen() int {
 	// The machine line is ASCII, so its byte and UTF-16 lengths are equal.
 	overhead := len("\n") + len(worstCaseMachineLine())
-	plainLimit := CaptionLimit - overhead
+	plainLimit := CaptionLimit - overhead - len(editedKey) - worstNumberDigits
 	// The sealed caption is ASCII. Find the largest plain form (in UTF-8
 	// bytes) whose sealed, base64url-encoded form still fits.
 	budget := CaptionLimit - len(encryptedPrefix)
@@ -362,6 +372,9 @@ func encode(m Meta, mode Mode, mk *tgcrypto.MasterKey, pathLimit int) (string, e
 	}
 	if m.Hidden {
 		f.flags += "h"
+	}
+	if mode == Plain && m.Edited != 0 {
+		f.edited = strconv.FormatInt(m.Edited, 10)
 	}
 	if m.Encrypted {
 		f.enc = "1"

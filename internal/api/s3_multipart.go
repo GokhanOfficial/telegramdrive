@@ -135,7 +135,7 @@ func (m *s3Multipart) initiate(u *s3MultipartUpload) (string, error) {
 	return id, nil
 }
 
-func (d protocolDrive) s3MultipartOperation(w http.ResponseWriter, r *http.Request, body *s3auth.Body, path s3Path, q url.Values, deadline func()) error {
+func (d protocolDrive) s3MultipartOperation(w http.ResponseWriter, r *http.Request, body *s3auth.Body, path s3Path, q url.Values, progress func()) error {
 	if path.marker {
 		return s3Invalid
 	}
@@ -168,7 +168,7 @@ func (d protocolDrive) s3MultipartOperation(w http.ResponseWriter, r *http.Reque
 			if err != nil || no < 1 || no > s3MaxPartNo {
 				return s3Invalid
 			}
-			return d.s3UploadPart(w, r, body, path, id, no, deadline)
+			return d.s3UploadPart(w, r, body, path, id, no, progress)
 		}
 	case http.MethodGet:
 		for key := range q {
@@ -182,7 +182,7 @@ func (d protocolDrive) s3MultipartOperation(w http.ResponseWriter, r *http.Reque
 		return d.s3ListParts(w, q, id, path)
 	case http.MethodPost:
 		if len(q) == 0 {
-			return d.s3Complete(w, r, body, id, path)
+			return d.s3Complete(w, r, body, id, path, progress)
 		}
 	case http.MethodDelete:
 		if len(q) == 0 {
@@ -240,7 +240,7 @@ func (d protocolDrive) s3Initiate(w http.ResponseWriter, r *http.Request, path s
 	return nil
 }
 
-func (d protocolDrive) s3UploadPart(w http.ResponseWriter, r *http.Request, body *s3auth.Body, path s3Path, id string, no int, deadline func()) error {
+func (d protocolDrive) s3UploadPart(w http.ResponseWriter, r *http.Request, body *s3auth.Body, path s3Path, id string, no int, progress func()) error {
 	m := &d.s.multipart
 	m.mu.Lock()
 	u, err := m.get(id, d.owner, path.key)
@@ -254,7 +254,7 @@ func (d protocolDrive) s3UploadPart(w http.ResponseWriter, r *http.Request, body
 		return s3Busy
 	}
 	m.mu.Unlock()
-	part, err := d.s.s3Stage(r, d.owner, body, s3MaxPartBytes, algorithm, deadline)
+	part, err := d.s.s3Stage(r, d.owner, body, s3MaxPartBytes, algorithm, progress)
 	if err != nil {
 		return err
 	}
@@ -412,7 +412,7 @@ func (c s3XMLChecksums) match(actual s3XMLChecksums) bool {
 		(c.ChecksumSHA256 == "" || c.ChecksumSHA256 == actual.ChecksumSHA256)
 }
 
-func (d protocolDrive) s3Complete(w http.ResponseWriter, r *http.Request, body *s3auth.Body, id string, path s3Path) error {
+func (d protocolDrive) s3Complete(w http.ResponseWriter, r *http.Request, body *s3auth.Body, id string, path s3Path, progress func()) error {
 	// Complete's x-amz-checksum-* headers describe the assembled object.
 	// Content-MD5 and SigV4 still validate the control XML itself.
 	controlHeaders := r.Header.Clone()
@@ -461,10 +461,10 @@ func (d protocolDrive) s3Complete(w http.ResponseWriter, r *http.Request, body *
 		_, _ = md.Write(part.md5[:])
 	}
 	req := u.req
-	req.size = total
+	req.size, req.staged = total, s3StagedParts(parts)
 	req.s3ETag = hex.EncodeToString(md.Sum(nil)) + "-" + strconv.Itoa(len(parts))
 	return s3KeepaliveRespond(w, r, func() error {
-		_, err := d.put(r.Context(), req, s3PartsReader(parts), func() {})
+		_, err := d.put(r.Context(), req, nil, progress)
 		published = err == nil
 		return err
 	}, func() any {
@@ -557,10 +557,19 @@ func (k *s3Keepalive) stop() bool {
 	return k.committed
 }
 
-func s3PartsReader(parts []s3StagedPart) io.Reader {
-	streams := make([]io.Reader, 0, len(parts))
+// s3StagedParts is the object that the staged parts of an upload form.
+type s3StagedParts []s3StagedPart
+
+func (parts s3StagedParts) section(off, n int64) io.Reader {
+	var streams []io.Reader
 	for _, part := range parts {
-		streams = append(streams, part.reader())
+		if off < part.size && n > 0 {
+			take := min(n, part.size-off)
+			streams = append(streams, part.section(off, take))
+			n -= take
+			off = part.size
+		}
+		off -= part.size
 	}
 	return io.MultiReader(streams...)
 }
@@ -618,7 +627,7 @@ func s3CompleteChecksums(ctx context.Context, headers http.Header, u *s3Multipar
 	}
 	if len(full) != 0 {
 		buf := make([]byte, spoolBuffer)
-		reader := s3PartsReader(parts)
+		reader := s3StagedParts(parts).section(0, maxUploadSize)
 		for {
 			if err := ctx.Err(); err != nil {
 				return err

@@ -89,7 +89,7 @@ kratos:
 # Unset values can be changed from the admin API.
 # runtime:
 #   channel-max-messages: 1000000
-#   download-prefetch: 2
+#   download-prefetch: 4
 #   part-bytes: 2097152000
 #   chunk-bytes: 16777216
 #   dedup-min-bytes: 50000000

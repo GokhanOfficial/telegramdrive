@@ -131,7 +131,8 @@ func (s *server) initStorage(cfg *config.Config, logger *slog.Logger) {
 		s.storage = fake.New(fake.Options{Dir: filepath.Join(cfg.DataDir, "telegram-fake")})
 		return
 	}
-	client := gotd.New(gotd.Config{AppID: cfg.Telegram.AppID, AppHash: cfg.Telegram.AppHash}, s.credentials, logger)
+	client := gotd.New(gotd.Config{AppID: cfg.Telegram.AppID, AppHash: cfg.Telegram.AppHash,
+		MaxConcurrentReads: readsPerAccount}, s.credentials, logger)
 	s.storage = client
 	s.forget = client.Forget
 	s.closeStorage = client.Close

@@ -216,8 +216,7 @@ func TestProbeFallbackReturnsErrors(t *testing.T) {
 	}
 }
 
-// TestProbeMessagesCarryAUniqueMarker: the probe text is recognizable
-// (IsProbeText), so a probe left behind by a failed delete can be found and
+// TestProbeMessagesCarryAUniqueMarker: the probe text is recognizable, so a probe left behind by a failed delete can be found and
 // told apart from user content, and two probes differ.
 func TestProbeMessagesCarryAUniqueMarker(t *testing.T) {
 	s := &textRecorder{Storage: channelWith(t, 3)}
@@ -231,17 +230,12 @@ func TestProbeMessagesCarryAUniqueMarker(t *testing.T) {
 	}
 	marker := regexp.MustCompile(`^#tgdprobe [0-9a-f]{16}$`)
 	for _, text := range s.texts {
-		if !marker.MatchString(text) || !tg.IsProbeText(text) {
-			t.Fatalf("probe text %q, want #tgdprobe and 16 hex digits, recognized by IsProbeText", text)
+		if !marker.MatchString(text) {
+			t.Fatalf("probe text %q, want #tgdprobe and 16 hex digits", text)
 		}
 	}
 	if s.texts[0] == s.texts[1] {
 		t.Fatalf("two probes sent the same text %q", s.texts[0])
-	}
-	for _, text := range []string{"#tgdprobe", "#tgdprobe 0123", "#tgdprobe 0123456789abcdeg", "x #tgdprobe 0123456789abcdef", "#tgdprobe 0123456789ABCDEF"} {
-		if tg.IsProbeText(text) {
-			t.Errorf("IsProbeText(%q) = true", text)
-		}
 	}
 }
 

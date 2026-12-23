@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -181,8 +182,8 @@ func TestMetadataPlans(t *testing.T) {
 	check("child", "SELECT "+d.s.nodeFields()+child+" AND n.name=?", "nodes_sibling_name", append(args, "item40")...)
 	check("recent", "SELECT "+d.s.nodeFields()+" FROM nodes n WHERE n.user_id=? AND n.trashed_at IS NULL AND n."+d.s.visiblePredicate()+" ORDER BY n.modified_at DESC,n.id DESC LIMIT 100", "nodes_recent", 1)
 	check("walk", "SELECT n.id,n.name"+child+" AND n.id>? ORDER BY n.id LIMIT 200", "nodes_children", append(args, 1)...)
-	check("purge", d.s.purgingQuery(), "nodes_purging")
-	check("caption", nextCaptionQuery, "sqlite_autoindex_file_parts_1")
+	check("purge", d.s.purgingQuery(), "nodes_purging", 0)
+	check("caption", captionQuery(1), "sqlite_autoindex_file_parts_1", 0, 0, 1)
 }
 
 func TestDownloadWriterToMeter(t *testing.T) {
@@ -209,7 +210,8 @@ func TestPurgeTreeAcrossBatches(t *testing.T) {
 	d, _ := performanceDrive(t)
 	s := d.s
 	correctnessSQL(t, s, "UPDATE nodes SET trashed_at=CURRENT_TIMESTAMP WHERE id=1 OR parent_id=1")
-	if err := s.purgeTree(t.Context(), 1, 1); err != nil {
+	var run sweep
+	if err := errors.Join(s.purgeTree(t.Context(), &run, 1, 1), run.result()); err != nil {
 		t.Fatal(err)
 	}
 	var left, other int

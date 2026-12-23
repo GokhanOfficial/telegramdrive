@@ -39,9 +39,9 @@ func (d protocolDrive) publish(ctx context.Context, f *stagedUpload, parent int6
 		return nil, e
 	}
 	defer d.s.releaseUploadSlot(d.owner)
-	req := uploadRequest{name: name, size: f.size, parent: parent, mtime: modified, conflict: "keep_both"}
+	req := uploadRequest{name: name, size: f.size, parent: parent, mtime: modified, conflict: "keep_both", staged: f}
 	for attempt := 0; ; attempt++ {
-		n, _, e := d.uploadWhole(ctx, req, f.reader(), func() {})
+		n, _, e := d.uploadWhole(ctx, req, nil, func() {})
 		if e == nil {
 			return n, nil
 		}

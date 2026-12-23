@@ -98,13 +98,16 @@ func (s *server) zipFile(ctx context.Context, owner int64, entry zipItem, output
 	return err
 }
 
+// liveTree is subtree without the trash. See there for the CROSS JOIN.
+const liveTree = `WITH RECURSIVE tree(id, suffix, kind) AS (
+	SELECT id, CAST('' AS TEXT), kind FROM nodes WHERE id = ? AND user_id = ? AND trashed_at IS NULL
+	UNION ALL
+	SELECT n.id, tree.suffix || '/' || n.name, n.kind FROM tree CROSS JOIN nodes n
+	WHERE n.parent_id = tree.id AND n.user_id = ? AND n.trashed_at IS NULL
+) `
+
 func (s *server) zipTree(ctx context.Context, owner, id int64, root string) ([]zipItem, error) {
-	query := `WITH RECURSIVE tree(id, suffix, kind) AS (
-		SELECT id, CAST('' AS TEXT), kind FROM nodes WHERE id = ? AND user_id = ? AND trashed_at IS NULL
-		UNION ALL SELECT n.id, tree.suffix || '/' || n.name, n.kind FROM nodes n JOIN tree ON n.parent_id = tree.id
-			WHERE n.user_id = ? AND n.trashed_at IS NULL
-	) SELECT id, suffix, kind FROM tree ORDER BY suffix`
-	rows, err := s.db.QueryContext(ctx, s.db.Rebind(query), id, owner, owner)
+	rows, err := s.db.QueryContext(ctx, s.db.Rebind(liveTree+"SELECT id, suffix, kind FROM tree ORDER BY suffix"), id, owner, owner)
 	if err != nil {
 		return nil, err
 	}

@@ -625,3 +625,74 @@ func TestImportListAndDetailShapes(t *testing.T) {
 		phase1Request(t, h, owner, "POST", "/api/imports/0/cancel", "", http.StatusBadRequest, "invalid_id")
 	})
 }
+
+// An import whose job went dead gets another one, less and less often.
+func TestImportResumesAfterDeadJob(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		ctx := t.Context()
+		f := importFixtureFor(t, database)
+		h, owner := f.handler(), f.login(t, 1)
+		f.storage.AddChatFile(tg.AccountID(f.user), tg.ImportFile{ChatID: -1000000000001, AccessHash: 11,
+			MessageID: 1, Filename: "a.bin", MIME: "application/octet-stream"}, []byte("data"))
+		start := func() importSession {
+			return importStart(t, h, owner, "/api/imports/account", fmt.Sprintf(`{"account_id":%q,"chat_id":"-1000000000001","access_hash":"11","target_parent_id":"0","files":[%s]}`,
+				strconv.FormatInt(f.user, 10), importFileJSON("1", "a.bin", "application/octet-stream", 4)))
+		}
+		kill := func() {
+			t.Helper()
+			job, err := f.s.jobs.Claim(ctx, "crashed", []string{importJob}, time.Minute)
+			if err != nil || job == nil {
+				t.Fatalf("claim: %+v, %v", job, err)
+			}
+			if err := f.s.jobs.Dead(ctx, job.ID, "crashed", errors.New("attempts exhausted")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pending := func(after time.Duration) int {
+			t.Helper()
+			if err := f.s.rearmImports(ctx, time.Now().Add(after)); err != nil {
+				t.Fatal(err)
+			}
+			var n int
+			f.row(t, &n, "SELECT COUNT(*) FROM jobs WHERE kind=? AND state='pending'", importJob)
+			return n
+		}
+		cancelled := start()
+		kill()
+		phase1Request(t, h, owner, "POST", fmt.Sprintf("/api/imports/%d/cancel", cancelled.ID), "", http.StatusOK, "")
+		session := start()
+		kill()
+		// The process died in the middle of the file.
+		f.exec(t, "UPDATE import_sessions SET state='running' WHERE id=?", session.ID)
+		f.exec(t, "UPDATE import_items SET state='running' WHERE session_id=?", session.ID)
+
+		if n := pending(50 * time.Minute); n != 0 {
+			t.Fatalf("%d jobs right after the failure, want 0", n)
+		}
+		for range 2 { // a waiting job is enough
+			if n := pending(61 * time.Minute); n != 1 {
+				t.Fatalf("%d jobs an hour later, want 1", n)
+			}
+		}
+		kill()
+		if n := pending(110 * time.Minute); n != 0 {
+			t.Fatalf("%d jobs soon after the second failure, want 0", n)
+		}
+
+		// The running server does it by itself.
+		f.exec(t, "UPDATE jobs SET finished_at=? WHERE state='dead'", time.Now().UTC().Add(-3*time.Hour))
+		defer f.s.startJobs(nil)()
+		state := func(id int64) (state string) {
+			f.row(t, &state, "SELECT state FROM import_sessions WHERE id=?", id)
+			return
+		}
+		for deadline := time.Now().Add(30 * time.Second); state(session.ID) != "completed"; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("import still %s", state(session.ID))
+			}
+		}
+		if got := state(cancelled.ID); got != "cancelled" {
+			t.Fatalf("cancelled import became %s", got)
+		}
+	})
+}

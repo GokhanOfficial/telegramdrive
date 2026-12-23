@@ -599,3 +599,34 @@ func TestStoredPathBeforeFlags(t *testing.T) {
 		t.Fatalf("oversized encrypted caption: %v", err)
 	}
 }
+
+// ed makes an edit visible to Telegram without taking path budget: it fits
+// next to the longest stored path in plain captions and encrypted captions
+// do without it.
+func TestEditedCaption(t *testing.T) {
+	if MaxPathLen() != 407 {
+		t.Fatalf("path budget changed to %d", MaxPathLen())
+	}
+	mk := testKey(t)
+	for _, path := range []string{asciiPath(MaxPathLen()), asciiPath(MaxStoredPathLen)} {
+		m := worstMeta(path)
+		before, err := EncodeStored(m, Plain, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Edited = math.MinInt64
+		after, err := EncodeStored(m, Plain, nil)
+		if err != nil || after == before || u16(after) > CaptionLimit {
+			t.Fatalf("edited caption of %d units: %v\n%s", u16(after), err, after)
+		}
+		want, _ := Parse(before, nil)
+		if got, err := Parse(after, nil); err != nil || got != want {
+			t.Fatalf("parsed %+v, want %+v: %v", got, want, err)
+		}
+	}
+	m := worstMeta(asciiPath(MaxPathLen()))
+	m.Edited = math.MinInt64
+	if c, err := Encode(m, Encrypted, mk); err != nil || u16(c) > CaptionLimit {
+		t.Fatalf("encrypted caption: %v", err)
+	}
+}

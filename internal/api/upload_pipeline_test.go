@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -249,6 +250,40 @@ func TestUploadPipelineFailureConfirmsContiguousPrefixAndResumes(t *testing.T) {
 		}
 		if !bytes.Equal(storage.stored(t, 32), data) {
 			t.Fatal("resumed pieces differ from the payload")
+		}
+	})
+}
+
+// A worker can take a piece from the queue and only get to run after a later
+// piece failed. That piece still belongs to the prefix and must be sent, while
+// pieces after the failure must not be.
+func TestUploadPipelineSendsPiecesBeforeAFailure(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		ctx := t.Context()
+		s, storage := pipelineServer(t, database)
+		u := correctnessUpload(t, s, "late-worker", plainChunkSize)
+		p := correctnessPart(t, s, u)
+		if _, err := s.selectUploadRoute(ctx, u, &p); err != nil {
+			t.Fatal(err)
+		}
+		storage.reset(nil, nil)
+		injected := errors.New("injected piece failure")
+		data := pipelinePayload(plainChunkSize, 6)
+		pipe := s.startPiecePipeline(ctx, u, &p, true)
+		pipe.complete(2, injected)
+		var owner sync.WaitGroup
+		for _, no := range []int{0, 1, 3} {
+			owner.Add(1)
+			pipe.queue <- pieceJob{index: no, data: data[no*tg.PieceSize : (no+1)*tg.PieceSize], owner: &owner}
+		}
+		if err := pipe.finish(); !errors.Is(err, injected) {
+			t.Fatalf("finish = %v, want the injected failure", err)
+		}
+		if got := piecesConfirmed(t, s, u); got != 2 || p.ConfirmedPieces != 2 {
+			t.Fatalf("pieces_confirmed = %d (memory %d), want 2", got, p.ConfirmedPieces)
+		}
+		if slices.Contains(storage.calls, 3) {
+			t.Fatal("a piece after the failure was sent")
 		}
 	})
 }

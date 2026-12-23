@@ -123,7 +123,7 @@ type s3StagedPart struct {
 	checksums map[string]string
 }
 
-func (s *server) s3Stage(r *http.Request, owner int64, body *s3auth.Body, limit int64, algorithm string, readDeadline func()) (s3StagedPart, error) {
+func (s *server) s3Stage(r *http.Request, owner int64, body *s3auth.Body, limit int64, algorithm string, progress func()) (s3StagedPart, error) {
 	var part s3StagedPart
 	if r.ContentLength > limit {
 		return part, s3TooLarge
@@ -134,7 +134,7 @@ func (s *server) s3Stage(r *http.Request, owner int64, body *s3auth.Body, limit 
 	}
 	md := md5.New()
 	defer func() { s.recordBandwidth(r.Context(), owner, body.BytesRead(), 0) }()
-	f, err := s.spool.stage(r.Context(), s3Tee(body, md, sums), limit, false, readDeadline)
+	f, err := s.spool.stage(r.Context(), s3Tee(body, md, sums), limit, false, progress)
 	if err != nil {
 		return part, err
 	}
@@ -201,7 +201,7 @@ func s3ResponseChecksums(sums []s3Checksum) map[string]string {
 // reached a verified EOF: the signed payload SHA-256, Content-MD5 and any
 // x-amz-checksum-* all match. A bad digest therefore leaves only unposted
 // pieces, which Telegram discards, and the upload is cancelled.
-func (d protocolDrive) s3StreamPut(r *http.Request, body *s3auth.Body, req uploadRequest, readDeadline func()) (string, map[string]string, error) {
+func (d protocolDrive) s3StreamPut(r *http.Request, body *s3auth.Body, req uploadRequest, progress func()) (string, map[string]string, error) {
 	if r.ContentLength > maxUploadSize {
 		return "", nil, s3TooLarge
 	}
@@ -232,7 +232,7 @@ func (d protocolDrive) s3StreamPut(r *http.Request, body *s3auth.Body, req uploa
 		etag = hex.EncodeToString(md.Sum(nil))
 		return etag, nil
 	}
-	if _, err := d.put(r.Context(), req, s3Tee(body, md, sums), readDeadline); err != nil {
+	if _, err := d.put(r.Context(), req, s3Tee(body, md, sums), progress); err != nil {
 		return "", nil, err
 	}
 	return etag, s3ResponseChecksums(sums), nil

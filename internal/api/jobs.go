@@ -415,6 +415,9 @@ func (s *server) targetCaption(ctx context.Context, target captionTarget) (strin
 		return "", err
 	}
 	target.meta.Path = path + "/" + name
+	if target.revision > 1 { // Revision 1 is the caption of the upload itself.
+		target.meta.Edited = time.Now().Unix()
+	}
 	return s.encodeCaption(ctx, target.meta)
 }
 

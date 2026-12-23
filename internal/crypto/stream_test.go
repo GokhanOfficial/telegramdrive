@@ -44,15 +44,23 @@ func encrypt(t *testing.T, mk MasterKey, plain []byte) []byte {
 	return buf.Bytes()
 }
 
-// readRange performs a ranged read the way a caller would: StoredRange, clamp
-// to the stored object size, slice, OpenBlocks.
+// storedRange is the part of the stored stream that holds the blocks covering
+// plaintext [off, off+n), if every block is full. An empty range still covers
+// the block at off.
+func storedRange(off, n int64) (int64, int64) {
+	first, last := off/BlockSize, (off+max(n, 1)-1)/BlockSize
+	return HeaderSize + first*storedBlockSize, (last - first + 1) * storedBlockSize
+}
+
+// readRange performs a ranged read the way a caller would: locate the blocks,
+// clamp to the stored object size, slice, OpenBlocks.
 func readRange(t *testing.T, mk MasterKey, stored []byte, off, n, total int64) ([]byte, error) {
 	t.Helper()
 	d, err := NewDecryptor(mk, stored[:HeaderSize])
 	if err != nil {
 		return nil, err
 	}
-	sOff, sLen := d.StoredRange(off, n)
+	sOff, sLen := storedRange(off, n)
 	end := min(sOff+sLen, int64(len(stored)))
 	return d.OpenBlocks(stored[sOff:end], off/BlockSize, off, n, total)
 }
@@ -90,28 +98,6 @@ func TestEmptyFileFinalBlockAuthenticated(t *testing.T) {
 	out[HeaderSize] ^= 1
 	if _, err := d.OpenBlocks(out[HeaderSize:], 0, 0, 0, 0); err == nil {
 		t.Fatal("corrupted empty final block accepted")
-	}
-}
-
-func TestStoredRangeOffsets(t *testing.T) {
-	mk := mustMasterKey(t)
-	out := encrypt(t, mk, testPlain(3*BlockSize))
-	d, err := NewDecryptor(mk, out[:HeaderSize])
-	if err != nil {
-		t.Fatal(err)
-	}
-	const sb = BlockSize + TagSize
-	cases := []struct{ off, n, wantOff, wantLen int64 }{
-		{0, 1, HeaderSize, sb},
-		{BlockSize - 1, 2, HeaderSize, 2 * sb},
-		{BlockSize, BlockSize, HeaderSize + sb, sb},
-		{2*BlockSize + 5, 1, HeaderSize + 2*sb, sb},
-	}
-	for _, c := range cases {
-		gotOff, gotLen := d.StoredRange(c.off, c.n)
-		if gotOff != c.wantOff || gotLen != c.wantLen {
-			t.Errorf("StoredRange(%d,%d) = (%d,%d), want (%d,%d)", c.off, c.n, gotOff, gotLen, c.wantOff, c.wantLen)
-		}
 	}
 }
 

@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -62,22 +61,11 @@ func (s *server) findPostedPart(ctx context.Context, u upload, p *uploadPart, pe
 		return err
 	})
 	if errors.Is(err, tg.ErrForbidden) || errors.Is(err, tg.ErrAuthRevoked) {
-		// channelReaders omits paused accounts. Preserve their retry
-		// deadline when no available reader could finish the scan.
-		var until time.Time
-		err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT a.paused_until FROM accounts a
-			JOIN account_channels ac ON ac.account_id = a.id
-			JOIN channels c ON c.id = ac.channel_id AND c.owner_user_id = a.owner_user_id
-			WHERE c.id = ? AND ac.is_admin = TRUE AND a.enabled = TRUE AND a.kind = 'bot' AND a.paused_until > ?
-			ORDER BY a.paused_until LIMIT 1`), *p.Channel, time.Now().UTC()).Scan(&until)
-		switch {
-		case err == nil:
-			return found, accounts.ErrNoAccount{RetryAt: until}
-		case !errors.Is(err, sql.ErrNoRows):
-			return found, err
-		default:
-			return found, fmt.Errorf("%w: no Telegram account can reconcile the channel", tg.ErrOutcomeUnknown)
+		var unavailable accounts.ErrNoAccount
+		if errors.As(err, &unavailable) {
+			return found, unavailable // a paused account may still find the post
 		}
+		return found, fmt.Errorf("%w: no Telegram account can reconcile the channel", tg.ErrOutcomeUnknown)
 	}
 	return found, err
 }

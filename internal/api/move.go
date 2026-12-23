@@ -153,16 +153,9 @@ func (s *server) move(w http.ResponseWriter, r *http.Request, u user, _ string) 
 		problem(w, http.StatusBadRequest, "invalid_move", "Invalid selection or destination")
 		return
 	}
-	ids := make([]int64, 0, len(body.IDs))
-	seen := make(map[int64]bool)
-	for _, raw := range body.IDs {
-		id, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || id <= 0 || seen[id] {
-			problem(w, http.StatusBadRequest, "invalid_id", "Invalid or repeated node ID")
-			return
-		}
-		seen[id] = true
-		ids = append(ids, id)
+	ids, ok := parseNodeIDs(w, body.IDs)
+	if !ok {
+		return
 	}
 	owner, _ := strconv.ParseInt(u.ID, 10, 64)
 	ctx := r.Context()

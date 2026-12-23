@@ -309,35 +309,11 @@ func NewDecryptor(mk MasterKey, header []byte) (*Decryptor, error) {
 	return &Decryptor{k: k}, nil
 }
 
-// StoredRange returns the block-aligned body range of the stored stream that
-// covers plaintext [plainOff, plainOff+plainLen).
-//
-// storedOff is an absolute offset in the stored stream (it accounts for the
-// header) and is the start of block plainOff/BlockSize; the range never
-// includes header bytes, since the header is read separately for
-// NewDecryptor. storedLen assumes every covered block is full: when the range
-// reaches the last block, the caller must clamp storedOff+storedLen to
-// StoredSize(plainTotal). With plainLen == 0 the range is the single block
-// containing plainOff (used to authenticate the empty block of an empty file).
-//
-// Preconditions (not checked here; OpenBlocks enforces them): 0 <= plainOff,
-// 0 <= plainLen, plainOff+plainLen <= plainTotal. Callers must validate the
-// requested range before using the result to slice or fetch stored data.
-func (d *Decryptor) StoredRange(plainOff, plainLen int64) (storedOff, storedLen int64) {
-	first := plainOff / BlockSize
-	last := first
-	if plainLen > 0 {
-		last = (plainOff + plainLen - 1) / BlockSize
-	}
-	return int64(HeaderSize) + first*storedBlockSize, (last - first + 1) * storedBlockSize
-}
-
 // OpenBlocks authenticates and decrypts the blocks covering plaintext
 // [plainOff, plainOff+plainLen) of a file whose total plaintext size is
 // plainTotal, and returns exactly those plaintext bytes.
 //
-// stored must start at the first byte of block firstBlock (the storedOff from
-// StoredRange, header excluded) and must contain every covered block; trailing
+// stored must start at the first byte of block firstBlock (header excluded) and must contain every covered block; trailing
 // bytes beyond the last covered block are ignored. firstBlock must equal
 // plainOff/BlockSize. The block with index numBlocks(plainTotal)-1 must carry
 // the final flag and every other block must not, so a wrong plainTotal or a

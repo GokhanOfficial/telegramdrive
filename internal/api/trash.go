@@ -37,13 +37,18 @@ func selectionIDs(w http.ResponseWriter, r *http.Request) ([]int64, bool) {
 }
 
 func (body selection) parseIDs(w http.ResponseWriter) ([]int64, bool) {
-	ids := make([]int64, 0, len(body.IDs))
-	seen := make(map[int64]bool)
 	if len(body.IDs) == 0 || len(body.IDs) > 500 {
 		problem(w, http.StatusBadRequest, "invalid_selection", "Invalid node selection")
 		return nil, false
 	}
-	for _, raw := range body.IDs {
+	return parseNodeIDs(w, body.IDs)
+}
+
+// parseNodeIDs answers the request itself when an ID is invalid or repeated.
+func parseNodeIDs(w http.ResponseWriter, values []string) ([]int64, bool) {
+	ids := make([]int64, 0, len(values))
+	seen := make(map[int64]bool)
+	for _, raw := range values {
 		id, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || id <= 0 || seen[id] {
 			problem(w, http.StatusBadRequest, "invalid_id", "Invalid or repeated node ID")

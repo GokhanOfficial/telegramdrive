@@ -46,7 +46,7 @@ type Account struct {
 	Label       string
 	Premium     bool
 	// Enabled is false for an account the admin took out of rotation. Add
-	// ignores it (new accounts start enabled); see SetEnabled.
+	// ignores it (new accounts start enabled).
 	Enabled bool
 	// DailyQuota is the daily upload quota in bytes. On Add, 0 means the
 	// default for the kind; on reads it is the effective quota.
@@ -177,17 +177,8 @@ func (s *Store) listOwnedAt(ctx context.Context, now time.Time, owner int64) ([]
 	return out, nil
 }
 
-// RecordUpload adds bytes to account id's usage for today (UTC) and counts
-// one request. Concurrent calls are safe: the row is upserted atomically.
-func (s *Store) RecordUpload(ctx context.Context, id, bytes int64) error {
-	return s.recordUploadAt(ctx, s.db, id, bytes, s.now())
-}
-
-type executor interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}
-
-// chargeUpload serializes quota commits across routers. PostgreSQL takes a
+// chargeUpload adds bytes and one request to account id's usage for today
+// (UTC). It serializes quota commits across routers. PostgreSQL takes a
 // row lock before reading usage. SQLite has already taken its write lock.
 func (s *Store) chargeUpload(ctx context.Context, tx *sql.Tx, id, bytes int64) error {
 	query := "SELECT kind, daily_quota_bytes FROM accounts WHERE id = ?"
@@ -214,14 +205,7 @@ func (s *Store) chargeUpload(ctx context.Context, tx *sql.Tx, id, bytes int64) e
 	if used > quota.Int64-bytes {
 		return ErrNoAccount{RetryAt: nextUTCMidnight(now)}
 	}
-	return s.recordUploadAt(ctx, tx, id, bytes, now)
-}
-
-func (s *Store) recordUploadAt(ctx context.Context, executor executor, id, bytes int64, now time.Time) error {
-	if bytes < 0 {
-		return fmt.Errorf("accounts: record upload: negative size %d", bytes)
-	}
-	_, err := executor.ExecContext(ctx, s.db.Rebind(
+	_, err := tx.ExecContext(ctx, s.db.Rebind(
 		`INSERT INTO account_usage (account_id, day, bytes_uploaded, requests)
 		 VALUES (?, ?, ?, 1)
 		 ON CONFLICT (account_id, day) DO UPDATE SET
@@ -243,12 +227,6 @@ func (s *Store) Pause(ctx context.Context, id int64, until time.Time, reason str
 		   paused_until = CASE WHEN paused_until IS NULL OR paused_until < ? THEN ? ELSE paused_until END,
 		   last_error = ?
 		 WHERE id = ?`, until, until, clipError(reason), id)
-}
-
-// SetEnabled takes account id out of rotation (false) or puts it back
-// (true). Disabled accounts are never picked.
-func (s *Store) SetEnabled(ctx context.Context, id int64, enabled bool) error {
-	return s.update(ctx, "set enabled", id, `UPDATE accounts SET enabled = ? WHERE id = ?`, enabled, id)
 }
 
 // SetLastError stores msg as account id's last error; "" clears it.

@@ -88,7 +88,7 @@ func TestPartHashUnencryptedMatchesContentHashVectors(t *testing.T) {
 		if v.Size == 0 {
 			continue // zero-byte files have no message, hence no part
 		}
-		h, err := NewSegmentHasher(int64(v.Size), false, false, nil)
+		h, err := NewSegmentHasher(int64(v.Size), false, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -99,9 +99,6 @@ func TestPartHashUnencryptedMatchesContentHashVectors(t *testing.T) {
 		}
 		if got := Hex(sum); got != v.Sum {
 			t.Fatalf("size %d: ph %s, want content hash %s", v.Size, got, v.Sum)
-		}
-		if got := Hex(PartHash(h.Digests())); got != v.Sum {
-			t.Fatalf("size %d: PartHash(Digests) %s, want %s", v.Size, got, v.Sum)
 		}
 	}
 }
@@ -129,7 +126,7 @@ func TestPartHashVectors(t *testing.T) {
 			t.Errorf("plain %d enc=%v header=%v: reference ph %s, frozen vector %s", v.plainSize, v.encrypted, v.header, Hex(want), v.ph)
 			continue
 		}
-		h, err := NewSegmentHasher(v.plainSize, v.encrypted, v.header, nil)
+		h, err := NewSegmentHasher(v.plainSize, v.encrypted, v.header)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -144,64 +141,17 @@ func TestPartHashVectors(t *testing.T) {
 	}
 }
 
-// TestSegmentHasherResume: an upload interrupted after k segments resumes
-// from the persisted digests and the stored offset of segment k; the result
-// equals an uninterrupted run.
-func TestSegmentHasherResume(t *testing.T) {
-	const plain = 3*SegmentSize + 12345
-	stored := testData(int(storedLen(plain, true, true)))
-	segs := refStoredSegments(stored, plain, true, true)
-
-	full, err := NewSegmentHasher(plain, true, true, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeAll(t, full, stored, 1<<20)
-	want, err := full.Sum()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Interrupted halfway through segment 2: only segments 0 and 1 are done.
-	first, _ := NewSegmentHasher(plain, true, true, nil)
-	off := len(segs[0]) + len(segs[1])
-	writeAll(t, first, stored[:off+1000], 4096)
-	done := first.Digests()
-	if len(done) != 2 {
-		t.Fatalf("%d completed segments, want 2", len(done))
-	}
-	if _, err := first.Sum(); err == nil {
-		t.Fatal("Sum of an incomplete part succeeded")
-	}
-
-	resumed, err := NewSegmentHasher(plain, true, true, done)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := resumed.StoredOffset(); got != int64(off) {
-		t.Fatalf("resume stored offset %d, want %d", got, off)
-	}
-	writeAll(t, resumed, stored[off:], 1<<20)
-	got, err := resumed.Sum()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != want {
-		t.Fatalf("resumed ph %s, want %s", Hex(got), Hex(want))
-	}
-}
-
 func TestSegmentHasherRejectsMisuse(t *testing.T) {
-	if _, err := NewSegmentHasher(0, false, false, nil); err == nil {
+	if _, err := NewSegmentHasher(0, false, false); err == nil {
 		t.Error("zero-size part accepted (zero-byte files have no message)")
 	}
-	if _, err := NewSegmentHasher(SegmentSize, false, true, nil); err == nil {
+	if _, err := NewSegmentHasher(SegmentSize, false, true); err == nil {
 		t.Error("header on an unencrypted part accepted")
 	}
-	if _, err := NewSegmentHasher(SegmentSize, false, false, make([][32]byte, 2)); err == nil {
-		t.Error("more done digests than segments accepted")
+	h, _ := NewSegmentHasher(10, false, false)
+	if _, err := h.Sum(); err == nil {
+		t.Error("Sum of an incomplete part succeeded")
 	}
-	h, _ := NewSegmentHasher(10, false, false, nil)
 	if _, err := h.Write(make([]byte, 11)); !errors.Is(err, ErrPartOverflow) {
 		t.Errorf("write past the part end: %v, want ErrPartOverflow", err)
 	}

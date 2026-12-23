@@ -294,7 +294,6 @@ export const en = {
     title_other: "{{count}} items already exist",
     heading: "“{{name}}” already exists in this folder",
     existing: "Existing",
-    incoming: "Incoming",
     folder: "Folder",
     replace: "Replace",
     keepBoth: "Keep both",
@@ -382,7 +381,6 @@ export const en = {
     cancel: "Cancel import",
     showFiles: "Show files",
     hideFiles: "Hide files",
-    started: "Import started.",
     cancelled: "Import cancelled.",
   },
   move: {

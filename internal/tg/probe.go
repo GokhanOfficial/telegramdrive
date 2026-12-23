@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strings"
 	"time"
 )
 
@@ -48,27 +47,12 @@ func newProbeText() string {
 	return probePrefix + hex.EncodeToString(b[:])
 }
 
-// IsProbeText reports whether text is the text of a ProbeTopMessageID
-// probe: "#tgdprobe " followed by 16 lowercase hex digits.
-func IsProbeText(text string) bool {
-	marker, ok := strings.CutPrefix(text, probePrefix)
-	if !ok || len(marker) != probeMarkerLen {
-		return false
-	}
-	for _, c := range marker {
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
-}
-
 // ProbeTopMessageID returns the highest message id assigned in peer before
 // the call (that message may since have been deleted), or 0 for a channel
 // that never had a message. It works for bots, which cannot read channel
 // history.
 //
-// It posts a probe text message (see IsProbeText), which gets the next id
+// It posts a probe text message (see newProbeText), which gets the next id
 // N, deletes it and returns N-1; message ids in a channel are assigned in
 // sequence, so this is exact however many messages were deleted. The probe
 // is deleted even if ctx is canceled after the send (the delete has its own

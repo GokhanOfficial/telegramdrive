@@ -24,7 +24,6 @@ function store<T>(initial: T) {
 
 /** Folder the explorer is showing; "New" actions target it. */
 export const currentFolder = store<Id>("0");
-export const useCurrentFolder = () => useSyncExternalStore(currentFolder.subscribe, currentFolder.get);
 
 export type ClipboardState = { mode: "copy" | "cut"; ids: Id[]; names: string[]; kinds?: NodeKind[]; from: Id } | null;
 export const clipboard = store<ClipboardState>(null);

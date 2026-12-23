@@ -52,7 +52,7 @@ the server throttles a request. A 204 response has an empty body.
 | PATCH `/admin/vault` | Takes `current_passphrase` and `new_passphrase` to rewrap the same key. Channel vault messages update asynchronously. |
 | GET, PATCH `/admin/settings` | Reads runtime settings or changes a `values` map. YAML and environment overrides appear locked except for `folder-size-minutes`, where they set the editable default. |
 | GET, PUT `/admin/telegram/proxy` | Read or replace the Telegram proxy. See below for credential handling. |
-| GET `/admin/jobs` | Lists work with `state`, `cursor`, and status/error information. |
+| GET `/admin/jobs` | Lists work with `state`, `cursor`, and status/error information. Finished jobs are kept for a day, failed ones for 30 days. |
 
 `encryption_enabled`
 indicates that a vault is configured. `key_locked` indicates that the configured

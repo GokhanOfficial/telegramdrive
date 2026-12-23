@@ -228,6 +228,9 @@ func (s *server) startJobs(logger *slog.Logger) func() {
 				if _, err := s.jobs.PruneDone(ctx, 24*time.Hour); err != nil && ctx.Err() == nil {
 					logger.Error("prune completed jobs", "error", err)
 				}
+				if _, err := s.jobs.PruneDead(ctx, 30*24*time.Hour); err != nil && ctx.Err() == nil {
+					logger.Error("prune failed jobs", "error", err)
+				}
 				nextPrune = now.Add(time.Hour)
 			}
 			if err := s.rearmImports(ctx, now); err != nil && ctx.Err() == nil {

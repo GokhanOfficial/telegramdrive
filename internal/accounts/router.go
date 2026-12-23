@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -133,8 +134,12 @@ func (r *Router) Pick(ctx context.Context, class plan.Class, bytes int64) (Reser
 	return r.PickEligible(ctx, class, bytes, nil)
 }
 
-// PickEligible restricts consideration to accounts with access to a destination.
-func (r *Router) PickEligible(ctx context.Context, class plan.Class, bytes int64, eligible map[int64]bool) (Reservation, error) {
+// PickEligible is Pick among the accounts in active, which maps the accounts
+// that can take the part to how many parts each is sending now. Within a
+// preference group the least busy account wins before remaining quota decides:
+// an account sends no faster with several parts than with one. A nil map
+// considers every account.
+func (r *Router) PickEligible(ctx context.Context, class plan.Class, bytes int64, active map[int64]int) (Reservation, error) {
 	if bytes < 0 {
 		return Reservation{}, fmt.Errorf("accounts: pick: negative size %d", bytes)
 	}
@@ -157,20 +162,25 @@ func (r *Router) PickEligible(ctx context.Context, class plan.Class, bytes int64
 	var (
 		best          *AccountStatus
 		bestRank      int
+		bestBusy      int
 		bestRemaining int64
 		retryAt       time.Time
 	)
 	for i := range list {
 		a := &list[i]
 		rank, ok := classRank(class, a)
-		if !ok || !a.Enabled || (eligible != nil && !eligible[a.ID]) {
+		if !ok || !a.Enabled {
+			continue
+		}
+		busy, eligible := active[a.ID]
+		if active != nil && !eligible {
 			continue
 		}
 		remaining := a.DailyQuota - a.UsedToday - r.reserved[a.ID]
 		paused := a.PausedUntil.After(now)
 		if !paused && remaining >= bytes {
-			if best == nil || rank < bestRank || (rank == bestRank && remaining > bestRemaining) {
-				best, bestRank, bestRemaining = a, rank, remaining
+			if best == nil || cmp.Or(cmp.Compare(rank, bestRank), cmp.Compare(busy, bestBusy), cmp.Compare(bestRemaining, remaining)) < 0 {
+				best, bestRank, bestBusy, bestRemaining = a, rank, busy, remaining
 			}
 			continue
 		}

@@ -718,3 +718,33 @@ func TestQuotaCommitAcrossRouters(t *testing.T) {
 		}
 	})
 }
+
+// TestPickEligiblePrefersIdleAccounts: parts sent at the same time go to
+// different accounts of the preferred kind, whatever their quotas.
+func TestPickEligiblePrefersIdleAccounts(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, d *db.DB) {
+		ctx := t.Context()
+		e := newEnv(d)
+		full, used, prem := e.bot(t, "full quota"), e.bot(t, "used"), e.premium(t, "premium")
+		e.record(t, used, 50*gb)
+		for _, tc := range []struct {
+			name   string
+			active map[int64]int
+			want   int64
+		}{
+			{"equal load goes by quota", map[int64]int{full: 1, used: 1, prem: 0}, full},
+			{"idle before quota", map[int64]int{full: 1, used: 0, prem: 0}, used},
+			{"kind before load", map[int64]int{full: 2, prem: 0}, full},
+			{"only listed accounts", map[int64]int{prem: 3}, prem},
+		} {
+			res, err := e.r.PickEligible(ctx, plan.ClassBot, gb, tc.active)
+			if err != nil || res.Account.ID != tc.want {
+				t.Errorf("%s: account %d, %v, want %d", tc.name, res.Account.ID, err, tc.want)
+			}
+			res.Release()
+		}
+		if _, err := e.r.PickEligible(ctx, plan.ClassBot, gb, map[int64]int{}); !errors.As(err, new(accounts.ErrNoAccount)) {
+			t.Errorf("no candidates: %v", err)
+		}
+	})
+}

@@ -187,6 +187,9 @@ func (s *server) createUpload(w http.ResponseWriter, r *http.Request, auth user,
 		"parts": planned, "chunk_size": u.chunkSize(), "expires_at": u.Expires})
 }
 
+// planLimits is replaced in tests, which cannot use files of 512 MiB.
+var planLimits = plan.DefaultLimits
+
 type uploadRequest struct {
 	telegramImport *importTask
 	conflict       string
@@ -206,6 +209,9 @@ type uploadRequest struct {
 	// parts concurrently (the resumable browser API). Single-stream protocol
 	// uploads write parts one after another and keep the plain plan.
 	parallel bool
+	// staged replaces the body of uploadWhole when the whole file is on disk
+	// already. Its parts are planned and sent like parallel ones.
+	staged stagedBody
 	// verify runs once a streamed body has been read to its end and before
 	// any part is posted to Telegram. It returns the S3 ETag, if the stream
 	// determines it.
@@ -219,7 +225,7 @@ func (s *server) beginUpload(ctx context.Context, owner int64, req uploadRequest
 		return upload{}, nil, node{}, err
 	}
 	chunkBytes := settingValue(defs, "chunk-bytes", int64(plainChunkSize))
-	limits := plan.DefaultLimits()
+	limits := planLimits()
 	// The spike validated the 4000-piece path. Keep the stored-size cap
 	// for new plans until Premium uploads and reads beyond it are measured.
 	limits.PremiumMaxStored = limits.BotMaxStored
@@ -365,7 +371,7 @@ func (s *server) beginUpload(ctx context.Context, owner int64, req uploadRequest
 			}
 		}
 		ways := 1
-		if req.parallel {
+		if req.parallel || req.staged != nil {
 			ways = uploaders
 		}
 		parts, err = plan.PlanParallel(u.Size, u.Encrypted, premium, limits, ways)

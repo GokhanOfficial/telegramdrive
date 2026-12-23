@@ -197,18 +197,18 @@ func (d protocolDrive) davPut(w http.ResponseWriter, r *http.Request, path []str
 	meter := &uploadMeter{Reader: r.Body}
 	defer func() { d.s.recordBandwidth(r.Context(), d.owner, meter.bytes, 0) }()
 	var body io.Reader = meter
+	var staged stagedBody
 	controller := http.NewResponseController(w)
 	defer controller.SetReadDeadline(time.Time{})
 	deadline := func() { _ = controller.SetReadDeadline(time.Now().Add(davBodyTimeout)) }
 	if size < 0 {
-		var release func()
-		var err error
-		body, size, release, err = d.s.spool.open(r.Context(), body, deadline)
+		file, err := d.s.spool.open(r.Context(), body, deadline)
 		if err != nil {
 			davError(w, r, err)
 			return
 		}
-		defer release()
+		defer file.release()
+		size, staged = file.size, file
 		// The client is done. From here net/http reads the connection to notice
 		// a disconnect, and a deadline expiring under that read would cancel
 		// the request while only Telegram is still busy.
@@ -226,7 +226,7 @@ func (d protocolDrive) davPut(w http.ResponseWriter, r *http.Request, path []str
 	}
 	contentType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	replaced, err := d.put(r.Context(), uploadRequest{path: path, size: size, mtime: mtime, mime: contentType,
-		overwrite: r.Header.Get("If-None-Match") != "*"}, body, deadline)
+		overwrite: r.Header.Get("If-None-Match") != "*", staged: staged}, body, deadline)
 	if err != nil {
 		davError(w, r, err)
 		return

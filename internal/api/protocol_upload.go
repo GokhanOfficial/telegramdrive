@@ -2,9 +2,13 @@ package api
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
+	"sync"
 	"time"
+
+	"github.com/GokhanOfficial/telegramdrive/internal/accounts"
 )
 
 const maxUploadSize = 8 << 40
@@ -21,7 +25,8 @@ func (d protocolDrive) put(ctx context.Context, req uploadRequest, body io.Reade
 }
 
 // uploadWhole requires the caller to hold an upload slot, including while
-// buffering a bounded editor request. Empty files complete in beginUpload.
+// buffering a bounded editor request. Empty files complete in beginUpload. It
+// ignores body when req.staged is set; a staged request has no verify.
 func (d protocolDrive) uploadWhole(ctx context.Context, req uploadRequest, body io.Reader, readDeadline func()) (*node, bool, error) {
 	req.streamOwner = d.s.streamOwner
 	if task := req.telegramImport; task != nil {
@@ -83,6 +88,12 @@ func (d protocolDrive) uploadWhole(ctx context.Context, req uploadRequest, body 
 	// account admission throughout.
 	// With a body digest to verify, every part is posted only after the
 	// whole body passed it, so a corrupt request never reaches the channel.
+	if req.staged != nil {
+		if err := d.uploadStaged(ctx, u, parts, req.staged, readDeadline); err != nil {
+			return nil, false, err
+		}
+		parts = nil
+	}
 	for i := range parts {
 		p := &parts[i]
 		if err := d.s.streamChunk(ctx, u, p, len(parts), d.username, 0, p.Size, body, readDeadline, req.verify == nil); err != nil {
@@ -123,4 +134,73 @@ func (d protocolDrive) uploadWhole(ctx context.Context, req uploadRequest, body 
 	}
 	done = err == nil
 	return n, u.Replace != nil, err
+}
+
+// stagedBody is a complete file on disk. Sections can be read concurrently.
+type stagedBody interface {
+	section(off, n int64) io.Reader
+}
+
+// uploadStaged sends the parts of a staged file, several at once while there
+// are free upload slots: a bot uploads no faster with more pieces in flight,
+// so only parts on different accounts add speed. The caller's slot carries the
+// first worker, and each further worker holds a slot of its own.
+func (d protocolDrive) uploadStaged(ctx context.Context, u upload, parts []uploadPart, body stagedBody, progress func()) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		mu      sync.Mutex
+		queue   = make([]*uploadPart, len(parts))
+		running = 1
+		failed  error
+	)
+	for i := range parts {
+		queue[i] = &parts[i]
+	}
+	work := func() {
+		for {
+			mu.Lock()
+			if failed != nil || len(queue) == 0 {
+				running--
+				mu.Unlock()
+				return
+			}
+			p := queue[0]
+			queue = queue[1:]
+			mu.Unlock()
+			err := d.s.streamChunk(ctx, u, p, len(parts), d.username, 0, p.Size, body.section(p.Offset, p.Size), progress, true)
+			if err == nil {
+				continue
+			}
+			mu.Lock()
+			var unavailable accounts.ErrNoAccount
+			if failed == nil && running > 1 && errors.As(err, &unavailable) {
+				// No account has room for another part, and nothing of this one
+				// was sent. Leave it to a worker whose part ends.
+				queue = append(queue, p)
+			} else if failed == nil {
+				failed = err
+				cancel()
+			}
+			running--
+			mu.Unlock()
+			return
+		}
+	}
+	var extra sync.WaitGroup
+	for range len(parts) - 1 {
+		if !d.s.extraUploadSlot(ctx, d.owner) {
+			break
+		}
+		mu.Lock()
+		running++
+		mu.Unlock()
+		extra.Go(func() {
+			defer d.s.releaseUploadSlot(d.owner)
+			work()
+		})
+	}
+	work()
+	extra.Wait()
+	return failed
 }

@@ -42,7 +42,7 @@ envs=(PATH="$PATH" GOTMPDIR="$GOTMPDIR" GOFLAGS="$flags" GOMAXPROCS="${GOMAXPROC
 [ -n "${GOCACHE:-}" ] && envs+=(GOCACHE="$GOCACHE")
 # Forward optional variables only when set (config rejects unknown or empty
 # TELEGRAMDRIVE_* variables).
-for v in TEST_POSTGRES_DSN TELEGRAMDRIVE_LIVE; do
+for v in TEST_POSTGRES_DSN TEST_REQUIRE_TOOLS TELEGRAMDRIVE_LIVE; do
   if [ -n "${!v+x}" ]; then envs+=("$v=${!v}"); fi
 done
 

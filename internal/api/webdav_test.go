@@ -168,7 +168,7 @@ func testRcloneWebDAV(t *testing.T, handler http.Handler, testPassword string) {
 	t.Helper()
 	rclone, err := exec.LookPath("rclone")
 	if err != nil {
-		t.Skip("rclone executable unavailable")
+		skipWithoutTool(t, "rclone executable unavailable")
 	}
 	var copied, moved, ranged, chunked atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

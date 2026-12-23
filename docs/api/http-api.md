@@ -250,7 +250,7 @@ each top-level item.
 | --- | --- |
 | Omitted, `""` or `"fail"` | Reject collisions with `409 name_conflict`. Moving an item to its current parent remains a no-op. |
 | `"keep_both"` | Try numbered names through 1000, e.g. `report (1).pdf`, `.env (1)` or `folder (1)`. Excessive paths return `400 path_too_long`. |
-| `"replace"` | Replace a different file with a file. Directories, self-replacement and active reservations return `409 name_conflict`. Publication queues permanent deletion of the old file. A pending upload or copy keeps the old file until publication. |
+| `"replace"` | Replace a different file with a file. Moving an item to its current parent remains a no-op. Directories and active reservations return `409 name_conflict`, as does copying a file onto itself. Publication queues permanent deletion of the old file. A pending upload or copy keeps the old file until publication. |
 | `"skip"` | Move and copy only. Omit conflicting items from `nodes` and return their source IDs in `skipped`, e.g. `{"nodes":[],"skipped":["42"]}`. Empty `skipped` is omitted. |
 
 Unsupported policies return `400 invalid_request` for move and copy or

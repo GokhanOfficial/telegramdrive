@@ -70,6 +70,7 @@ func Handler(next http.Handler, assets fs.FS, kratosURL string) http.Handler {
 	}
 	index, _ := fs.ReadFile(assets, "index.html")
 	started := time.Now()
+	packed := &gzipCache{files: make(map[string]*gzipFile)}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if IsReserved(r.URL.EscapedPath()) || (kratosPath != "" && strings.HasPrefix(r.URL.Path, kratosPath)) || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
 			next.ServeHTTP(w, r)
@@ -92,6 +93,9 @@ func Handler(next http.Handler, assets fs.FS, kratosURL string) http.Handler {
 							h.Set("Cache-Control", "no-cache")
 						}
 						h.Set("Content-Type", contentType(name))
+						if data := packed.negotiate(w, r, name, st.Size(), func() ([]byte, error) { return fs.ReadFile(assets, name) }); data != nil {
+							rs = bytes.NewReader(data)
+						}
 						http.ServeContent(w, r, name, st.ModTime(), rs)
 						return
 					}
@@ -118,7 +122,11 @@ func Handler(next http.Handler, assets fs.FS, kratosURL string) http.Handler {
 			}
 			return
 		}
-		http.ServeContent(w, r, "index.html", started, bytes.NewReader(index))
+		page := index
+		if data := packed.negotiate(w, r, "index.html", int64(len(index)), func() ([]byte, error) { return index, nil }); data != nil {
+			page = data
+		}
+		http.ServeContent(w, r, "index.html", started, bytes.NewReader(page))
 	})
 }
 

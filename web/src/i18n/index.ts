@@ -4,7 +4,6 @@ import { en } from "./en";
 import { tr } from "./tr";
 import type { Locale } from "@/api/types";
 
-export const LOCALES: Locale[] = ["en", "tr"];
 const KEY = "tgd.locale";
 
 export function isLocale(v: unknown): v is Locale {

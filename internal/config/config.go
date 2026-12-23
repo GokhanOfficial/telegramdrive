@@ -210,7 +210,7 @@ func defaults() map[string]any {
 		"spool.dir":                    "",
 		"spool.max-bytes":              int64(5 << 30),
 		"memory.upload-buffer-bytes":   int64(256 << 20),
-		"runtime.download-prefetch":    2,
+		"runtime.download-prefetch":    4,
 		"runtime.channel-max-messages": int64(1_000_000),
 		"runtime.part-bytes":           int64(2000 << 20),
 		"runtime.chunk-bytes":          int64(16 << 20),

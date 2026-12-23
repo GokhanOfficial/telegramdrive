@@ -158,8 +158,8 @@ func (d protocolDrive) s3Put(w http.ResponseWriter, r *http.Request, body *s3aut
 			return err
 		}
 		defer part.release()
-		req.size, req.s3ETag = part.size, hex.EncodeToString(part.md5[:])
-		if _, err := d.put(r.Context(), req, part.reader(), progress); err != nil {
+		req.size, req.s3ETag, req.staged = part.size, hex.EncodeToString(part.md5[:]), part
+		if _, err := d.put(r.Context(), req, nil, progress); err != nil {
 			return err
 		}
 		for name, checksum := range part.checksums {

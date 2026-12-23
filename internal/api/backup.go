@@ -74,7 +74,7 @@ func (s *server) backup(ctx context.Context, _ *jobs.Job) error {
 		return err
 	}
 	if s.db.Dialect == db.SQLite {
-		if _, err := s.db.ExecContext(ctx, "VACUUM INTO ?", name); err != nil {
+		if err := s.db.VacuumInto(ctx, name); err != nil {
 			return err
 		}
 	} else if err := s.dumpPostgres(ctx, name); err != nil {

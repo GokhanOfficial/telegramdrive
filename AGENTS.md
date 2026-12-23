@@ -6,7 +6,7 @@ Self-hosted cloud drive backed by Telegram channels (Go single binary + embedded
 - Layout: `cmd/telegramdrive` (`serve`, `recover`, `admin`, `healthcheck`), `internal/*`, `web/` (embedded via `go:embed`).
 - All Telegram operations go through the `tg.Storage` interface (`fake` backend for offline tests).
 - Ory Kratos is the only identity and browser-session system (`internal/kratos`, `internal/api/identity.go`): the server asks `/sessions/whoami` and never stores passwords or sessions. WebDAV, S3 and signed links keep their own credentials. The bundled Kratos lives in `deploy/kratos`; test it with `scripts/test-kratos.sh`.
-- Default database is SQLite; PostgreSQL is optional. Migrations live in `migrations/{sqlite,postgres}` and are **append-only** after first release.
+- Default database is SQLite; PostgreSQL is optional. Migrations live in `internal/db/migrations/{sqlite,postgres}` and are **append-only** after first release.
 - Language: code, comments, and repo docs are in English; UI supports EN + TR.
 - Container images are built by GitHub Actions (`.github/workflows/docker.yml`) and published to GHCR; do not add a `build:` section to `deploy/docker-compose.yml`.
 

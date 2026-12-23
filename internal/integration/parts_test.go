@@ -125,7 +125,7 @@ func TestEncryptedPartsIndependentlyUploadedReadBack(t *testing.T) {
 
 		// ph over the real ciphertext: SegmentHasher's boundaries must be
 		// those of segments encrypted one at a time.
-		h, err := contenthash.NewSegmentHasher(p.PlainSize, true, p.No == 1, nil)
+		h, err := contenthash.NewSegmentHasher(p.PlainSize, true, p.No == 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -164,11 +164,15 @@ func TestEncryptedPartsIndependentlyUploadedReadBack(t *testing.T) {
 	streamEnd := crypto.StoredSize(size)
 	read := func(off, n int64) []byte {
 		t.Helper()
-		sOff, sLen := dec.StoredRange(off, n)
-		sLen = min(sOff+sLen, streamEnd) - sOff
+		const block = crypto.BlockSize + crypto.TagSize
+		start := crypto.HeaderSize + off/crypto.BlockSize*block
+		end := min(crypto.HeaderSize+((off+n-1)/crypto.BlockSize+1)*block, streamEnd)
 		var stored []byte
-		for _, sp := range plan.LocateStored(parts, sOff, sLen) {
-			stored = append(stored, readStored(t, ctx, st, refs[sp.PartNo], sp.Offset, sp.Length)...)
+		for _, p := range parts {
+			from, to := max(start, p.StoredOffset), min(end, p.StoredOffset+p.StoredSize)
+			if from < to {
+				stored = append(stored, readStored(t, ctx, st, refs[p.No], from-p.StoredOffset, to-from)...)
+			}
 		}
 		got, err := dec.OpenBlocks(stored, off/crypto.BlockSize, off, n, size)
 		if err != nil {

@@ -369,7 +369,7 @@ func verify(ctx context.Context, storage tg.Storage, acct tg.AccountID, doc *doc
 		return false, nil
 	}
 	header := doc.meta.Encrypted && doc.meta.Part == 1
-	hasher, err := contenthash.NewSegmentHasher(doc.plain, doc.meta.Encrypted, header, nil)
+	hasher, err := contenthash.NewSegmentHasher(doc.plain, doc.meta.Encrypted, header)
 	if err != nil {
 		return false, err
 	}

@@ -293,7 +293,6 @@ export const tr: Messages = {
     title_other: "{{count}} öğe zaten var",
     heading: "“{{name}}” bu klasörde zaten var",
     existing: "Mevcut",
-    incoming: "Gelen",
     folder: "Klasör",
     replace: "Üzerine yaz",
     keepBoth: "İkisini de sakla",
@@ -381,7 +380,6 @@ export const tr: Messages = {
     cancel: "İçe aktarmayı iptal et",
     showFiles: "Dosyaları göster",
     hideFiles: "Dosyaları gizle",
-    started: "İçe aktarma başladı.",
     cancelled: "İçe aktarma iptal edildi.",
   },
   move: {

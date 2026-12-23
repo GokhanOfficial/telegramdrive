@@ -217,7 +217,7 @@ func TestForeignGrantsCannotReadOrCopy(t *testing.T) {
 			VALUES ('11111111111111111111111111111111',1,'private','file',1,'test-hash',?,?)`, now, now)
 		phase1SQL(t, d, `INSERT INTO file_parts (node_id,part_no,channel_id,message_id,plain_offset,plain_size,stored_size,part_hash)
 			VALUES (1,1,1,1,0,1,1,'test-part-hash')`)
-		if readers, err := s.channelReaders(ctx, 1, new(int64(2))); err != nil || len(readers) != 0 {
+		if readers, _, err := s.channelReaders(ctx, 1, new(int64(2))); err != nil || len(readers) != 0 {
 			t.Errorf("foreign reader selected: %v, err=%v", readers, err)
 		}
 		if err := d.InTx(ctx, func(tx *sql.Tx) error {

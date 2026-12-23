@@ -96,7 +96,3 @@ export function dayDate(d: Pick<BandwidthDay, "date">): Date {
   const [y, mo, da] = d.date.split("-").map(Number);
   return new Date(Date.UTC(y || 1970, (mo || 1) - 1, da || 1));
 }
-
-export function sumDays(days: readonly BandwidthDay[]): { up: number; down: number } {
-  return days.reduce((a, d) => ({ up: a.up + d.uploaded_bytes, down: a.down + d.downloaded_bytes }), { up: 0, down: 0 });
-}

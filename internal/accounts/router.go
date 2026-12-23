@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -35,9 +36,9 @@ const ReservationRetry = 30 * time.Second
 // Router picks the account for each part upload. It is safe for concurrent
 // use by several upload streams: Pick reserves the part's bytes against
 // the account's remaining quota, so concurrent picks never overbook an
-// account. Each Reservation must be settled with Commit (the upload
-// succeeded) or Release (it did not); settling is idempotent, so a deferred
-// Release after a Commit is safe.
+// account. Each Reservation must be settled with CommitWith (the
+// part is routed) or Release (it is not); settling is idempotent, so a deferred
+// Release after a CommitWith is safe.
 //
 // Reservations live in memory: they are only coherent for Picks made
 // through one Router, so a process must share a single Router.
@@ -68,34 +69,16 @@ type Reservation struct {
 
 type reservation struct {
 	r       *Router
-	mu      sync.Mutex // serialises Commit and Release of this reservation
+	mu      sync.Mutex // serialises CommitWith and Release of this reservation
 	settled bool
 }
 
-// Commit records the finished upload on the account (see
-// Store.RecordUpload) and drops the reservation. If recording fails the
-// reservation is kept and the error returned; call Commit again or
-// Release. Once the reservation is settled (committed or released), Commit
-// does nothing and returns nil.
-func (x Reservation) Commit(ctx context.Context) error {
-	return x.commit(func() error { return x.res.r.st.RecordUpload(ctx, x.Account.ID, x.Bytes) })
-}
-
 // CommitWith checks and charges quota in the same transaction as caller
-// metadata, before the caller sends any bytes.
+// metadata, before the caller sends any bytes, and drops the reservation. If
+// that fails the reservation is kept and the error returned; call CommitWith
+// again or Release. Once the reservation is settled (committed or released),
+// CommitWith does nothing and returns nil.
 func (x Reservation) CommitWith(ctx context.Context, update func(*sql.Tx) error) error {
-	return x.commit(func() error {
-		store := x.res.r.st
-		return store.db.InTx(ctx, func(tx *sql.Tx) error {
-			if err := update(tx); err != nil {
-				return err
-			}
-			return store.chargeUpload(ctx, tx, x.Account.ID, x.Bytes)
-		})
-	})
-}
-
-func (x Reservation) commit(record func() error) error {
 	if x.res == nil {
 		return nil
 	}
@@ -106,7 +89,13 @@ func (x Reservation) commit(record func() error) error {
 	}
 	// Record before dropping the reservation: in between, a Pick counts the
 	// bytes twice, which is safe; the other order could overbook.
-	if err := record(); err != nil {
+	store := x.res.r.st
+	if err := store.db.InTx(ctx, func(tx *sql.Tx) error {
+		if err := update(tx); err != nil {
+			return err
+		}
+		return store.chargeUpload(ctx, tx, x.Account.ID, x.Bytes)
+	}); err != nil {
 		return err
 	}
 	x.res.settled = true
@@ -145,8 +134,12 @@ func (r *Router) Pick(ctx context.Context, class plan.Class, bytes int64) (Reser
 	return r.PickEligible(ctx, class, bytes, nil)
 }
 
-// PickEligible restricts consideration to accounts with access to a destination.
-func (r *Router) PickEligible(ctx context.Context, class plan.Class, bytes int64, eligible map[int64]bool) (Reservation, error) {
+// PickEligible is Pick among the accounts in active, which maps the accounts
+// that can take the part to how many parts each is sending now. Within a
+// preference group the least busy account wins before remaining quota decides:
+// an account sends no faster with several parts than with one. A nil map
+// considers every account.
+func (r *Router) PickEligible(ctx context.Context, class plan.Class, bytes int64, active map[int64]int) (Reservation, error) {
 	if bytes < 0 {
 		return Reservation{}, fmt.Errorf("accounts: pick: negative size %d", bytes)
 	}
@@ -156,7 +149,7 @@ func (r *Router) PickEligible(ctx context.Context, class plan.Class, bytes int64
 	now := dbTime(r.clock())
 
 	// The lock spans the read so that the usage and reservations we compare
-	// against are consistent: Commit records usage before it drops the
+	// against are consistent: CommitWith records usage before it drops the
 	// reservation, so a Pick may count an upload twice (conservative) but
 	// never miss it.
 	r.mu.Lock()
@@ -169,20 +162,25 @@ func (r *Router) PickEligible(ctx context.Context, class plan.Class, bytes int64
 	var (
 		best          *AccountStatus
 		bestRank      int
+		bestBusy      int
 		bestRemaining int64
 		retryAt       time.Time
 	)
 	for i := range list {
 		a := &list[i]
 		rank, ok := classRank(class, a)
-		if !ok || !a.Enabled || (eligible != nil && !eligible[a.ID]) {
+		if !ok || !a.Enabled {
+			continue
+		}
+		busy, eligible := active[a.ID]
+		if active != nil && !eligible {
 			continue
 		}
 		remaining := a.DailyQuota - a.UsedToday - r.reserved[a.ID]
 		paused := a.PausedUntil.After(now)
 		if !paused && remaining >= bytes {
-			if best == nil || rank < bestRank || (rank == bestRank && remaining > bestRemaining) {
-				best, bestRank, bestRemaining = a, rank, remaining
+			if best == nil || cmp.Or(cmp.Compare(rank, bestRank), cmp.Compare(busy, bestBusy), cmp.Compare(bestRemaining, remaining)) < 0 {
+				best, bestRank, bestBusy, bestRemaining = a, rank, busy, remaining
 			}
 			continue
 		}

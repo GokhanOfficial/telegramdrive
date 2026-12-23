@@ -264,86 +264,6 @@ func TestPlanErrors(t *testing.T) {
 	checkInvariants(t, p, 3*seg, true, l)
 }
 
-func TestLocateStoredAcrossParts(t *testing.T) {
-	// Part 2 must be longer than 200 bytes for the range to stay inside it.
-	p := mustPlan(t, 2097152000+4096, true, false, DefaultLimits())
-	if len(p) != 2 {
-		t.Fatalf("%d parts, want 2", len(p))
-	}
-	end := p[0].StoredSize
-	got := LocateStored(p, end-100, 300)
-	want := []Span{{1, end - 100, 100}, {2, 0, 200}}
-	assertSpans(t, got, want)
-}
-
-func TestLocateStored(t *testing.T) {
-	l := Limits{BotMaxStored: 3*seg + 4096, PremiumMaxStored: 3*seg + 4096, SplitPartStored: 3*seg + 4096}
-	p := mustPlan(t, 10*seg+5, true, false, l)
-	if len(p) < 4 {
-		t.Fatalf("want >= 4 parts, got %d", len(p))
-	}
-	total := p[len(p)-1].StoredOffset + p[len(p)-1].StoredSize
-
-	// Header region of part 1.
-	assertSpans(t, LocateStored(p, 0, crypto.HeaderSize), []Span{{1, 0, crypto.HeaderSize}})
-	assertSpans(t, LocateStored(p, 10, 200), []Span{{1, 10, 200}})
-
-	// Entirely inside a middle part.
-	assertSpans(t, LocateStored(p, p[1].StoredOffset+7, 1000), []Span{{2, 7, 1000}})
-
-	// Spanning many parts.
-	off := p[0].StoredOffset + p[0].StoredSize - 1
-	length := p[1].StoredSize + p[2].StoredSize + 2
-	assertSpans(t, LocateStored(p, off, length), []Span{
-		{1, p[0].StoredSize - 1, 1},
-		{2, 0, p[1].StoredSize},
-		{3, 0, p[2].StoredSize},
-		{4, 0, 1},
-	})
-
-	// Range ending exactly on a part boundary must not touch the next part.
-	assertSpans(t, LocateStored(p, 0, p[0].StoredSize), []Span{{1, 0, p[0].StoredSize}})
-	assertSpans(t, LocateStored(p, p[1].StoredOffset, p[1].StoredSize), []Span{{2, 0, p[1].StoredSize}})
-
-	// Whole stream covers every part completely.
-	all := LocateStored(p, 0, total)
-	if len(all) != len(p) {
-		t.Fatalf("whole stream: %d spans, want %d", len(all), len(p))
-	}
-	for i, s := range all {
-		if s.PartNo != p[i].No || s.Offset != 0 || s.Length != p[i].StoredSize {
-			t.Fatalf("whole stream span %d = %+v", i, s)
-		}
-	}
-
-	// Zero length → empty, non-nil-error-free result.
-	if s := LocateStored(p, 5, 0); len(s) != 0 {
-		t.Fatalf("zero length: %+v", s)
-	}
-	// Range running past the end is clipped to the stream.
-	last := p[len(p)-1]
-	assertSpans(t, LocateStored(p, total-3, 100), []Span{{last.No, last.StoredSize - 3, 3}})
-	// Range starting at or after the end, or negative, yields nothing.
-	if s := LocateStored(p, total, 10); len(s) != 0 {
-		t.Fatalf("past end: %+v", s)
-	}
-	if s := LocateStored(p, -1, 10); len(s) != 0 {
-		t.Fatalf("negative offset: %+v", s)
-	}
-}
-
-func assertSpans(t *testing.T, got, want []Span) {
-	t.Helper()
-	if len(got) != len(want) {
-		t.Fatalf("spans = %+v, want %+v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("span %d = %+v, want %+v (all: %+v)", i, got[i], want[i], got)
-		}
-	}
-}
-
 // TestPlanRejectsLimitsTelegramCannotHonour: a part above Telegram's piece
 // limits could never be uploaded (SavePiece rejects it after the bytes were
 // streamed), and a Premium limit below the bot limit would route a part to
@@ -385,8 +305,8 @@ func TestPlanParallelSplitsLargeFilesAcrossAccounts(t *testing.T) {
 		parts int
 	}{
 		{"single account keeps one part", 1900 * mib, false, 1, 1},
-		{"below threshold keeps one part", ParallelMinSize - 1, true, 4, 1},
-		{"threshold splits in two", ParallelMinSize, false, 4, 2},
+		{"below threshold keeps one part", l.ParallelMinSize - 1, true, 4, 1},
+		{"threshold splits in two", l.ParallelMinSize, false, 4, 2},
 		{"one GiB across four bots", 1024 * mib, true, 4, 4},
 		{"parts stay at least 256 MiB", 900 * mib, false, 8, 3},
 		{"bot count caps the split", 1900*mib + 5, true, 2, 2},
@@ -409,8 +329,8 @@ func TestPlanParallelSplitsLargeFilesAcrossAccounts(t *testing.T) {
 				return
 			}
 			for _, p := range parts[:len(parts)-1] {
-				if p.PlainSize < ParallelPartMin && len(parts) > len(mustPlan(t, tc.size, tc.enc, false, l)) {
-					t.Fatalf("part %d holds %d bytes, below %d", p.No, p.PlainSize, int64(ParallelPartMin))
+				if p.PlainSize < l.ParallelPartMin && len(parts) > len(mustPlan(t, tc.size, tc.enc, false, l)) {
+					t.Fatalf("part %d holds %d bytes, below %d", p.No, p.PlainSize, l.ParallelPartMin)
 				}
 				if p.Class != ClassBot {
 					t.Fatalf("part %d class %v", p.No, p.Class)

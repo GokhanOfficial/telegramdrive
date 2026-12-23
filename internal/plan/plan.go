@@ -38,12 +38,17 @@ type Limits struct {
 	BotMaxStored     int64 // largest part a bot may upload
 	PremiumMaxStored int64 // largest part a Premium user session may upload
 	SplitPartStored  int64 // target stored size of non-last parts when splitting
+
+	// PlanParallel: the smallest file it splits and the smallest plaintext
+	// part it creates when splitting a file Plan would keep in fewer parts.
+	ParallelMinSize, ParallelPartMin int64
 }
 
 // DefaultLimits returns Telegram's limits: 2000 MiB for bots, 4000 MiB for
 // Premium, and bot-sized split parts.
 func DefaultLimits() Limits {
-	return Limits{BotMaxStored: 2097152000, PremiumMaxStored: 4194304000, SplitPartStored: 2097152000}
+	return Limits{BotMaxStored: 2097152000, PremiumMaxStored: 4194304000, SplitPartStored: 2097152000,
+		ParallelMinSize: 512 << 20, ParallelPartMin: 256 << 20}
 }
 
 // Part is one Telegram document of a file. Numbering starts at 1.
@@ -54,12 +59,6 @@ type Part struct {
 	StoredOffset int64 // offset in the concatenated stored stream (part 1 starts with the header when encrypted)
 	StoredSize   int64
 	Class        Class
-}
-
-// Span is a byte range within one part's stored bytes.
-type Span struct {
-	PartNo         int
-	Offset, Length int64
 }
 
 const segment = int64(contenthash.SegmentSize)
@@ -120,28 +119,20 @@ func Plan(size int64, encrypted, premiumAvailable bool, l Limits) ([]Part, error
 	}), nil
 }
 
-const (
-	// ParallelMinSize is the smallest file PlanParallel splits for parallel
-	// upload.
-	ParallelMinSize = 512 << 20
-	// ParallelPartMin is the smallest plaintext part PlanParallel creates
-	// when splitting a file Plan would keep in fewer parts.
-	ParallelPartMin = 256 << 20
-)
-
-// PlanParallel is Plan for clients that upload a file's parts concurrently,
-// such as the resumable browser API. A file of at least ParallelMinSize bytes
+// PlanParallel is Plan for uploads that send a file's parts concurrently: the
+// resumable browser API and files staged on disk. A file of at least
+// l.ParallelMinSize bytes
 // that Plan keeps in fewer than ways parts is split on segment boundaries into
-// at most ways parts of about equal size, each at least ParallelPartMin bytes
+// at most ways parts of about equal size, each at least l.ParallelPartMin bytes
 // except the last, so each part can upload through a different account.
 // Every part stays within l.SplitPartStored and uses Plan's split class.
 // ways below 2 or a smaller file returns Plan's result.
 func PlanParallel(size int64, encrypted, premiumAvailable bool, l Limits, ways int) ([]Part, error) {
 	parts, err := Plan(size, encrypted, premiumAvailable, l)
-	if err != nil || ways < 2 || size < ParallelMinSize {
+	if err != nil || ways < 2 || size < l.ParallelMinSize {
 		return parts, err
 	}
-	n := min(int64(ways), size/ParallelPartMin)
+	n := min(int64(ways), size/l.ParallelPartMin)
 	if int64(len(parts)) >= n {
 		return parts, nil
 	}
@@ -181,33 +172,4 @@ func split(size int64, encrypted bool, class Class, segments func(first bool) in
 // is guaranteed by Plan's limit validation).
 func maxSegments(limit int64, encrypted, first bool) int64 {
 	return (limit - storedSize(0, encrypted, first)) / storedSize(segment, encrypted, false)
-}
-
-// LocateStored maps the stored-stream range [storedOff, storedOff+storedLen)
-// onto the parts, returning one span per touched part in order. The range is
-// clipped to the end of the stream; a zero or negative length, a negative
-// offset, or an offset at or past the end yields no spans.
-//
-// parts must be ordered by No and contiguous in the stored stream (each
-// StoredOffset is the previous part's StoredOffset+StoredSize, starting at
-// 0), as Plan returns them; LocateStored does not check this.
-func LocateStored(parts []Part, storedOff, storedLen int64) []Span {
-	if storedOff < 0 || storedLen <= 0 {
-		return []Span{}
-	}
-	end := storedOff + storedLen
-	spans := []Span{}
-	for _, p := range parts {
-		pEnd := p.StoredOffset + p.StoredSize
-		if pEnd <= storedOff {
-			continue
-		}
-		if p.StoredOffset >= end {
-			break
-		}
-		from := max(storedOff, p.StoredOffset)
-		to := min(end, pEnd)
-		spans = append(spans, Span{PartNo: p.No, Offset: from - p.StoredOffset, Length: to - from})
-	}
-	return spans
 }

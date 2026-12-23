@@ -2,9 +2,13 @@ package api
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
+	"sync"
 	"time"
+
+	"github.com/GokhanOfficial/telegramdrive/internal/accounts"
 )
 
 const maxUploadSize = 8 << 40
@@ -21,7 +25,8 @@ func (d protocolDrive) put(ctx context.Context, req uploadRequest, body io.Reade
 }
 
 // uploadWhole requires the caller to hold an upload slot, including while
-// buffering a bounded editor request. Empty files complete in beginUpload.
+// buffering a bounded editor request. Empty files complete in beginUpload. It
+// ignores body when req.staged is set; a staged request has no verify.
 func (d protocolDrive) uploadWhole(ctx context.Context, req uploadRequest, body io.Reader, readDeadline func()) (*node, bool, error) {
 	req.streamOwner = d.s.streamOwner
 	if task := req.telegramImport; task != nil {
@@ -83,6 +88,12 @@ func (d protocolDrive) uploadWhole(ctx context.Context, req uploadRequest, body 
 	// account admission throughout.
 	// With a body digest to verify, every part is posted only after the
 	// whole body passed it, so a corrupt request never reaches the channel.
+	if req.staged != nil {
+		if err := d.uploadStaged(ctx, u, parts, req.staged, readDeadline); err != nil {
+			return nil, false, err
+		}
+		parts = nil
+	}
 	for i := range parts {
 		p := &parts[i]
 		if err := d.s.streamChunk(ctx, u, p, len(parts), d.username, 0, p.Size, body, readDeadline, req.verify == nil); err != nil {
@@ -123,4 +134,86 @@ func (d protocolDrive) uploadWhole(ctx context.Context, req uploadRequest, body 
 	}
 	done = err == nil
 	return n, u.Replace != nil, err
+}
+
+// stagedBody is a complete file on disk. Sections can be read concurrently.
+type stagedBody interface {
+	section(off, n int64) io.Reader
+}
+
+// uploadStaged sends the parts of a staged file, several at once while there
+// are free upload slots: a bot uploads no faster with more pieces in flight,
+// so only parts on different accounts add speed. The caller's slot carries the
+// first worker, and each further worker holds a slot of its own.
+func (d protocolDrive) uploadStaged(ctx context.Context, u upload, parts []uploadPart, body stagedBody, progress func()) error {
+	return sendParts(ctx, parts, func(ctx context.Context) (func(), bool) {
+		return func() { d.s.releaseUploadSlot(d.owner) }, d.s.extraUploadSlot(ctx, d.owner)
+	}, func(ctx context.Context, p *uploadPart) error {
+		return d.s.streamChunk(ctx, u, p, len(parts), d.username, 0, p.Size, body.section(p.Offset, p.Size), progress, true)
+	})
+}
+
+// sendParts calls send for every part from the calling goroutine and from as
+// many more as admit allows. send must fail with accounts.ErrNoAccount only
+// before it sent anything. Such a part is left to a worker whose own part ends;
+// it fails the upload once no other part is on its way. Any other error stops
+// all workers, and the first one is returned.
+func sendParts(ctx context.Context, parts []uploadPart, admit func(context.Context) (release func(), ok bool), send func(context.Context, *uploadPart) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		mu      sync.Mutex
+		queue   = make([]*uploadPart, len(parts))
+		running = 1
+		sent    int
+		failed  error
+	)
+	for i := range parts {
+		queue[i] = &parts[i]
+	}
+	work := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		defer func() { running-- }()
+		for failed == nil && len(queue) > 0 {
+			p, before := queue[0], sent
+			queue = queue[1:]
+			mu.Unlock()
+			err := send(ctx, p)
+			mu.Lock()
+			var unavailable accounts.ErrNoAccount
+			switch {
+			case err == nil:
+				sent++
+			case failed != nil:
+				return
+			case errors.As(err, &unavailable) && running > 1:
+				queue = append(queue, p)
+				return
+			case errors.As(err, &unavailable) && sent > before:
+				// The last other worker finished meanwhile and freed its account.
+				queue = append(queue, p)
+			default:
+				failed = err
+				cancel()
+			}
+		}
+	}
+	var extra sync.WaitGroup
+	for range len(parts) - 1 {
+		release, ok := admit(ctx)
+		if !ok {
+			break
+		}
+		mu.Lock()
+		running++
+		mu.Unlock()
+		extra.Go(func() {
+			defer release()
+			work()
+		})
+	}
+	work()
+	extra.Wait()
+	return failed
 }

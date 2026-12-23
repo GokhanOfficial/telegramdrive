@@ -51,7 +51,7 @@ func FuzzOpenBlocks(f *testing.F) {
 			if err != nil {
 				return nil, err
 			}
-			storedOff, storedLen := d.StoredRange(int64(off), int64(length))
+			storedOff, storedLen := storedRange(int64(off), int64(length))
 			end := min(storedOff+storedLen, int64(len(data)))
 			return d.OpenBlocks(data[storedOff:end], int64(off/BlockSize), int64(off), int64(length), int64(len(plain)))
 		}
@@ -68,9 +68,7 @@ func FuzzOpenBlocks(f *testing.F) {
 			flip := int(flipAt % uint32(len(modified)))
 			modified[flip] ^= flipMask
 			storedOff, storedLen := int64(HeaderSize), int64(0)
-			if d, err := NewDecryptor(mk, storedStream[:HeaderSize]); err == nil {
-				storedOff, storedLen = d.StoredRange(int64(off), int64(length))
-			}
+			storedOff, storedLen = storedRange(int64(off), int64(length))
 			inRead := flip < HeaderSize || int64(flip) >= storedOff && int64(flip) < storedOff+storedLen
 			got, err := openWindow(modified)
 			if inRead {

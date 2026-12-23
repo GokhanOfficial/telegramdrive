@@ -461,10 +461,10 @@ func (d protocolDrive) s3Complete(w http.ResponseWriter, r *http.Request, body *
 		_, _ = md.Write(part.md5[:])
 	}
 	req := u.req
-	req.size = total
+	req.size, req.staged = total, s3StagedParts(parts)
 	req.s3ETag = hex.EncodeToString(md.Sum(nil)) + "-" + strconv.Itoa(len(parts))
 	return s3KeepaliveRespond(w, r, func() error {
-		_, err := d.put(r.Context(), req, s3PartsReader(parts), progress)
+		_, err := d.put(r.Context(), req, nil, progress)
 		published = err == nil
 		return err
 	}, func() any {
@@ -557,10 +557,19 @@ func (k *s3Keepalive) stop() bool {
 	return k.committed
 }
 
-func s3PartsReader(parts []s3StagedPart) io.Reader {
-	streams := make([]io.Reader, 0, len(parts))
+// s3StagedParts is the object that the staged parts of an upload form.
+type s3StagedParts []s3StagedPart
+
+func (parts s3StagedParts) section(off, n int64) io.Reader {
+	var streams []io.Reader
 	for _, part := range parts {
-		streams = append(streams, part.reader())
+		if off < part.size && n > 0 {
+			take := min(n, part.size-off)
+			streams = append(streams, part.section(off, take))
+			n -= take
+			off = part.size
+		}
+		off -= part.size
 	}
 	return io.MultiReader(streams...)
 }
@@ -618,7 +627,7 @@ func s3CompleteChecksums(ctx context.Context, headers http.Header, u *s3Multipar
 	}
 	if len(full) != 0 {
 		buf := make([]byte, spoolBuffer)
-		reader := s3PartsReader(parts)
+		reader := s3StagedParts(parts).section(0, maxUploadSize)
 		for {
 			if err := ctx.Err(); err != nil {
 				return err

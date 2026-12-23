@@ -325,14 +325,6 @@ export function Select<T extends string>({
 
 // ---- Small display pieces -----------------------------------------------------
 
-export function Kbd({ children }: { children: ReactNode }) {
-  return (
-    <kbd className="inline-flex h-5 min-w-5 items-center justify-center rounded border border-line-strong bg-raised px-1 text-2xs text-ink-2 tabular">
-      {children}
-    </kbd>
-  );
-}
-
 export function Spinner({ className }: { className?: string }) {
   return <Loader2 className={cn("size-4 animate-spin text-ink-3", className)} aria-hidden />;
 }

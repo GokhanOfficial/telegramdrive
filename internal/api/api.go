@@ -33,6 +33,7 @@ type server struct {
 	activeMu    sync.Mutex
 	activeParts map[int64]int
 	partLocks   [128]sync.Mutex
+	routeLocks  [16]sync.Mutex // by owner, see routePart
 	uploadSlots sync.Mutex
 	// Guarded by uploadSlots: slots held per user and users recently refused.
 	uploadUsers   map[int64]int
@@ -72,6 +73,7 @@ type server struct {
 	sessions      *kratos.Sessions
 	inviteMu      sync.Mutex
 
+	reads         readBalancer
 	downloadCache *chunkcache.Cache
 	pieceBuffers  chan *pieceBuffers
 }

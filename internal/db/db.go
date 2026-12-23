@@ -41,6 +41,8 @@ func (d Dialect) String() string {
 type DB struct {
 	*sql.DB
 	Dialect Dialect
+
+	sqliteDSN string // for connections outside the pool
 }
 
 // sqliteParams are appended to every SQLite DSN.
@@ -96,12 +98,37 @@ func openSQLite(dsn string) (*DB, error) {
 	if strings.Contains(dsn, "?") {
 		sep = "&"
 	}
-	s, err := sql.Open("sqlite", dsn+sep+sqliteParams)
+	dsn += sep + sqliteParams
+	s, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("db: open sqlite: %w", err)
 	}
 	s.SetMaxOpenConns(1)
-	return &DB{DB: s, Dialect: SQLite}, nil
+	return &DB{DB: s, Dialect: SQLite, sqliteDSN: dsn}, nil
+}
+
+// VacuumInto writes a compacted copy of the SQLite database to path, which
+// must be missing or empty. It reads one snapshot over a connection of its
+// own: copying takes as long as the database is large, and on the pool's only
+// connection every request would wait for it.
+func (d *DB) VacuumInto(ctx context.Context, path string) error {
+	if d.Dialect != SQLite {
+		return errors.New("db: VACUUM INTO needs sqlite")
+	}
+	source := d.DB
+	// An in-memory database exists only inside its connection.
+	if !strings.Contains(d.sqliteDSN, ":memory:") && !strings.Contains(d.sqliteDSN, "mode=memory") {
+		own, err := sql.Open("sqlite", d.sqliteDSN)
+		if err != nil {
+			return fmt.Errorf("db: open sqlite: %w", err)
+		}
+		defer own.Close()
+		source = own
+	}
+	if _, err := source.ExecContext(ctx, "VACUUM INTO ?", path); err != nil {
+		return fmt.Errorf("db: vacuum into: %w", err)
+	}
+	return nil
 }
 
 func openPostgres(dsn string) (*DB, error) {

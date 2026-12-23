@@ -5,6 +5,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"io"
 	"os"
@@ -44,10 +45,15 @@ type stagedUpload struct {
 	heldSlot bool
 }
 
-func (f *stagedUpload) reader() io.Reader {
-	var counter [aes.BlockSize]byte
-	return &cipher.StreamReader{S: cipher.NewCTR(f.block, counter[:]),
-		R: io.NewSectionReader(f.file, 0, f.size)}
+func (f *stagedUpload) reader() io.Reader { return f.section(0, f.size) }
+
+// section reads n bytes from off. Sections can be read concurrently.
+func (f *stagedUpload) section(off, n int64) io.Reader {
+	var counter, skipped [aes.BlockSize]byte
+	binary.BigEndian.PutUint64(counter[aes.BlockSize-8:], uint64(off/aes.BlockSize))
+	stream := cipher.NewCTR(f.block, counter[:])
+	stream.XORKeyStream(skipped[:off%aes.BlockSize], skipped[:off%aes.BlockSize])
+	return &cipher.StreamReader{S: stream, R: io.NewSectionReader(f.file, off, n)}
 }
 
 func (f *stagedUpload) release() {
@@ -62,19 +68,19 @@ func (f *stagedUpload) release() {
 	f.spool.mu.Unlock()
 }
 
-func (s *uploadSpool) open(ctx context.Context, body io.Reader, readDeadline func()) (io.Reader, int64, func(), error) {
+func (s *uploadSpool) open(ctx context.Context, body io.Reader, readDeadline func()) (*stagedUpload, error) {
 	f, err := s.stage(ctx, body, maxUploadSize, true, readDeadline)
 	if err != nil {
 		if errors.Is(err, errStageSize) {
-			return nil, 0, nil, errSpoolFull
+			return nil, errSpoolFull
 		}
 		if errors.Is(err, errSpoolFull) || errors.Is(err, errSpoolBusy) ||
 			errors.Is(err, errSpoolIO) || errors.Is(err, errSpoolDisabled) {
-			return nil, 0, nil, err
+			return nil, err
 		}
-		return nil, 0, nil, bodyReadError(err)
+		return nil, bodyReadError(err)
 	}
-	return f.reader(), f.size, f.release, nil
+	return f, nil
 }
 
 func (s *uploadSpool) stage(ctx context.Context, body io.Reader, limit int64, holdSlot bool, readDeadline func()) (*stagedUpload, error) {

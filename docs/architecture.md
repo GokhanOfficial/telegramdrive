@@ -67,7 +67,7 @@ Package layout: `cmd/telegramdrive` (`serve`, `recover`, `admin`, `healthcheck`)
 
 ## 5. Data Model (SQLite & PostgreSQL)
 
-Portable SQL only (`RETURNING`, `ON CONFLICT`), with dialect-specific migrations in `migrations/sqlite` and `migrations/postgres` managed by `goose`. SQLite uses pure-Go `modernc.org/sqlite` in WAL mode with `busy_timeout` and a single writer connection; PostgreSQL uses `pgx`.
+Portable SQL only (`RETURNING`, `ON CONFLICT`), with dialect-specific migrations in `internal/db/migrations/sqlite` and `internal/db/migrations/postgres` managed by `goose`. SQLite uses pure-Go `modernc.org/sqlite` in WAL mode with `busy_timeout` and a single connection for all requests and jobs, so one slow statement holds up everything; only the backup copy opens its own. SQLite has no planner statistics here: recursive tree queries put the recursive table first with `CROSS JOIN` (see `subtree` in `internal/api/move.go`). PostgreSQL uses `pgx`.
 
 Core tables:
 - `users` (tied to a Kratos identity by `kratos_id`), `user_oidc_identities` (read-only, matches accounts from the former OIDC sign-in), `application_passwords`, `s3_credentials`, `invites`
@@ -121,8 +121,8 @@ Renames, moves, file flag changes and restores from the trash bump `caption_rev`
 
 ## 7. Upload, Download, Jobs & Auth
 
-- **Uploads:** `POST /api/uploads` checks global deduplication via 8 MiB segment digests (proof of possession); otherwise returns a part plan for chunked `PUT /api/uploads/{id}/parts/{no}?offset=` streaming directly into Telegram 512 KiB `upload.saveBigFilePart` pieces with backpressure and DB-checkpointed resume. S3 and unknown-length WebDAV PUTs share the optional bounded spool (`spool.enabled: true`, 5 GiB default cap, 256 MiB free-space floor, 2 concurrent slots, immediately unlinked & ephemerally encrypted temp files).
-- **Downloads:** `GET /api/nodes/{id}/content` (Range-capable), streaming ZIP (`GET /api/zip`), WebDAV `GET`, and S3 `GET` map plaintext byte ranges to aligned 1 MiB Telegram `upload.getFile` fetches with parallel prefetch and an optional Linux LRU disk cache (`download-cache`).
+- **Uploads:** `POST /api/uploads` checks global deduplication via 8 MiB segment digests (proof of possession); otherwise returns a part plan for chunked `PUT /api/uploads/{id}/parts/{no}?offset=` streaming directly into Telegram 512 KiB `upload.saveBigFilePart` pieces with backpressure and DB-checkpointed resume. S3 and unknown-length WebDAV PUTs share the optional bounded spool (`spool.enabled: true`, 5 GiB default cap, 256 MiB free-space floor, 2 concurrent slots, immediately unlinked & ephemerally encrypted temp files). A file that is complete on disk (S3 multipart, unknown-length PUT, archive jobs) and at least 512 MiB is split over the bots like a browser upload; its parts are sent at the same time while at most half of the upload slots are in use and nobody else waits for one. New parts go to the least busy account of the preferred kind.
+- **Downloads:** `GET /api/nodes/{id}/content` (Range-capable), streaming ZIP (`GET /api/zip`), WebDAV `GET`, and S3 `GET` map plaintext byte ranges to aligned 1 MiB Telegram `upload.getFile` fetches with parallel prefetch (4 windows by default) and an optional Linux LRU disk cache (`download-cache`). Reads use the first bot of the channel and spill over to the next one once it has 4 in progress; user sessions are only a fallback.
 - **Jobs:** Single DB-backed queue (`FOR UPDATE SKIP LOCKED` on PostgreSQL; immediate transactions on SQLite) with leases, heartbeats, exponential backoff, `FLOOD_WAIT`-aware `run_at`, and `dedupe_key` coalescing.
 - **Auth:** Ory Kratos is the only identity and browser-session system.
   - The login page runs the Kratos browser flows as JSON, either on a central Kratos (CORS) or under `/_auth/`, where the server forwards an allowlist of self-service calls to the bundled Kratos. Registration is not on that list: accounts come from invitation links.

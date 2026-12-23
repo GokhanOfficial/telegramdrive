@@ -12,30 +12,30 @@ import (
 
 func TestUploadSpoolSharedLimits(t *testing.T) {
 	spool := uploadSpool{config: config.SpoolConfig{Enabled: true, Dir: t.TempDir(), MaxBytes: 10}}
-	open := func(value string) (io.Reader, int64, func(), error) {
+	open := func(value string) (*stagedUpload, error) {
 		return spool.open(t.Context(), strings.NewReader(value), func() {})
 	}
-	first, n, releaseFirst, err := open("1234567")
-	if err != nil || n != 7 {
-		t.Fatalf("open first spool: n=%d, err=%v", n, err)
+	first, err := open("1234567")
+	if err != nil || first.size != 7 {
+		t.Fatalf("open first spool: %+v, err=%v", first, err)
 	}
-	defer releaseFirst()
-	if _, _, _, err := open("1234"); !errors.Is(err, errSpoolFull) {
+	defer first.release()
+	if _, err := open("1234"); !errors.Is(err, errSpoolFull) {
 		t.Fatalf("aggregate byte cap: %v", err)
 	}
-	second, n, releaseSecond, err := open("abc")
-	if err != nil || n != 3 {
-		t.Fatalf("failed spool leaked its reservation: n=%d, err=%v", n, err)
+	second, err := open("abc")
+	if err != nil || second.size != 3 {
+		t.Fatalf("failed spool leaked its reservation: %+v, err=%v", second, err)
 	}
-	defer releaseSecond()
-	if _, _, _, err := open(""); !errors.Is(err, errSpoolBusy) {
+	defer second.release()
+	if _, err := open(""); !errors.Is(err, errSpoolBusy) {
 		t.Fatalf("concurrency cap: %v", err)
 	}
 	for _, item := range []struct {
-		reader io.Reader
-		want   string
+		file *stagedUpload
+		want string
 	}{{first, "1234567"}, {second, "abc"}} {
-		out, err := io.ReadAll(item.reader)
+		out, err := io.ReadAll(item.file.reader())
 		if err != nil || string(out) != item.want {
 			t.Fatalf("read spool: %q, %v", out, err)
 		}

@@ -72,7 +72,7 @@ func (s *uploadSpool) open(ctx context.Context, body io.Reader, readDeadline fun
 			errors.Is(err, errSpoolIO) || errors.Is(err, errSpoolDisabled) {
 			return nil, 0, nil, err
 		}
-		return nil, 0, nil, errChunkBody
+		return nil, 0, nil, bodyReadError(err)
 	}
 	return f.reader(), f.size, f.release, nil
 }

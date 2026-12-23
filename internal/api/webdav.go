@@ -177,6 +177,9 @@ func (d protocolDrive) davTransfer(w http.ResponseWriter, r *http.Request, path 
 	davWritten(w, replaced)
 }
 
+// davBodyTimeout is how long a PUT waits for the client's next segment.
+var davBodyTimeout = time.Minute
+
 func (d protocolDrive) davPut(w http.ResponseWriter, r *http.Request, path []string) {
 	if len(path) == 0 {
 		davError(w, r, errCollection)
@@ -196,7 +199,7 @@ func (d protocolDrive) davPut(w http.ResponseWriter, r *http.Request, path []str
 	var body io.Reader = meter
 	controller := http.NewResponseController(w)
 	defer controller.SetReadDeadline(time.Time{})
-	deadline := func() { _ = controller.SetReadDeadline(time.Now().Add(time.Minute)) }
+	deadline := func() { _ = controller.SetReadDeadline(time.Now().Add(davBodyTimeout)) }
 	if size < 0 {
 		var release func()
 		var err error
@@ -206,6 +209,11 @@ func (d protocolDrive) davPut(w http.ResponseWriter, r *http.Request, path []str
 			return
 		}
 		defer release()
+		// The client is done. From here net/http reads the connection to notice
+		// a disconnect, and a deadline expiring under that read would cancel
+		// the request while only Telegram is still busy.
+		deadline = func() {}
+		_ = controller.SetReadDeadline(time.Time{})
 	}
 	mtime := time.Now().UTC().Truncate(time.Second)
 	if raw := r.Header.Get("X-OC-Mtime"); raw != "" {

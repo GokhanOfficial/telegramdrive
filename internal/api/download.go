@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,7 +28,57 @@ type downloadPart struct {
 	hash                 string
 	ref                  tg.MessageRef
 	account              *int64
-	readers              []tg.AccountID
+	readers              []tg.AccountID // bots first
+	bots                 int            // how many of readers are bots
+}
+
+// readsPerAccount is how many Telegram reads of an account run at once. More
+// draw flood waits (docs/telegram-limits.md).
+const readsPerAccount = 4
+
+// readBalancer spreads concurrent downloads over a channel's bots. The zero
+// value is ready to use. A nil balancer always takes the first reader.
+type readBalancer struct {
+	mu     sync.Mutex
+	active map[tg.AccountID]int
+}
+
+// take picks the first bot with a free read and counts the read until
+// release. Further bots, which may have to connect first, are used only while
+// the earlier ones are busy; when all are, the one with the fewest reads. With
+// no bots the first reader is used: user sessions never share the load.
+func (b *readBalancer) take(readers []tg.AccountID, bots int) int {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	best := 0
+	for i, id := range readers[:bots] {
+		if b.active[id] < readsPerAccount {
+			best = i
+			break
+		}
+		if b.active[id] < b.active[readers[best]] {
+			best = i
+		}
+	}
+	if b.active == nil {
+		b.active = make(map[tg.AccountID]int)
+	}
+	b.active[readers[best]]++
+	return best
+}
+
+func (b *readBalancer) release(id tg.AccountID) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.active[id]--; b.active[id] == 0 {
+		delete(b.active, id)
+	}
 }
 
 type downloadReader struct {
@@ -37,6 +88,7 @@ type downloadReader struct {
 	closed      bool
 	ctx         context.Context
 	storage     tg.Storage
+	reads       *readBalancer
 	diskCache   *chunkcache.Cache
 	owner       int64
 	uid         string
@@ -276,10 +328,18 @@ func (f *downloadReader) fetchWindow(ctx context.Context, index int, offset int6
 	}
 	var data []byte
 	var err error
-	for _, id := range p.readers {
+	readers, bots := slices.Clone(p.readers), p.bots
+	for len(readers) > 0 {
+		i := f.reads.take(readers, bots)
+		id := readers[i]
 		data, err = f.storage.ReadRange(ctx, id, p.ref, offset, tg.MaxReadLimit)
+		f.reads.release(id)
 		if err == nil || ctx.Err() != nil {
 			break
+		}
+		readers = slices.Delete(readers, i, i+1)
+		if i < bots {
+			bots--
 		}
 	}
 	if err == nil && int64(len(data)) == size {
@@ -340,7 +400,7 @@ func (s *server) enablePrefetch(ctx context.Context, r *downloadReader) error {
 	if err != nil {
 		return err
 	}
-	r.prefetch = int(settingValue(settings, "download-prefetch", int64(2)))
+	r.prefetch = int(settingValue(settings, "download-prefetch", int64(4)))
 	if r.prefetch > 0 {
 		r.ahead = make(map[windowKey]*pendingWindow, r.prefetch)
 	}
@@ -416,7 +476,7 @@ func (s *server) downloadParts(ctx context.Context, id int64) ([]downloadPart, e
 
 	for i := range parts {
 		p := &parts[i]
-		p.readers, err = s.channelReaders(ctx, p.channelID, p.account)
+		p.readers, p.bots, err = s.channelReaders(ctx, p.channelID, p.account)
 		if err != nil {
 			return nil, err
 		}
@@ -424,31 +484,42 @@ func (s *server) downloadParts(ctx context.Context, id int64) ([]downloadPart, e
 	return parts, nil
 }
 
-func (s *server) channelReaders(ctx context.Context, channelID int64, fallback *int64) ([]tg.AccountID, error) {
-	return s.channelAccounts(ctx, channelID, fallback, false)
+func (s *server) channelAccounts(ctx context.Context, channelID int64, fallback *int64, botsOnly bool) ([]tg.AccountID, error) {
+	ids, bots, err := s.channelReaders(ctx, channelID, fallback)
+	if botsOnly {
+		ids = ids[:bots]
+	}
+	return ids, err
 }
 
-func (s *server) channelAccounts(ctx context.Context, channelID int64, fallback *int64, botsOnly bool) ([]tg.AccountID, error) {
-	rows, err := s.db.QueryContext(ctx, s.db.Rebind(`SELECT a.id FROM accounts a
+// channelReaders returns the accounts that can use a channel now, bots first,
+// and how many of them are bots.
+func (s *server) channelReaders(ctx context.Context, channelID int64, fallback *int64) ([]tg.AccountID, int, error) {
+	rows, err := s.db.QueryContext(ctx, s.db.Rebind(`SELECT a.id, a.kind = 'bot' FROM accounts a
 		JOIN account_channels ac ON ac.account_id = a.id
 		JOIN channels c ON c.id = ac.channel_id AND c.owner_user_id = a.owner_user_id
 		WHERE c.id = ? AND ac.is_admin = TRUE AND a.enabled = TRUE
-		AND (a.kind = 'bot' OR (? = FALSE AND a.is_premium = TRUE))
+		AND (a.kind = 'bot' OR a.is_premium = TRUE)
 		AND (a.paused_until IS NULL OR a.paused_until <= ?)
-		ORDER BY CASE WHEN a.kind = 'bot' THEN 0 WHEN a.id = ? THEN 1 ELSE 2 END, a.id`), channelID, botsOnly, time.Now().UTC(), fallback)
+		ORDER BY CASE WHEN a.kind = 'bot' THEN 0 WHEN a.id = ? THEN 1 ELSE 2 END, a.id`), channelID, time.Now().UTC(), fallback)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 	var ids []tg.AccountID
+	bots := 0
 	for rows.Next() {
 		var id tg.AccountID
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
+		var bot bool
+		if err := rows.Scan(&id, &bot); err != nil {
+			return nil, 0, err
 		}
 		ids = append(ids, id)
+		if bot {
+			bots++
+		}
 	}
-	return ids, rows.Err()
+	return ids, bots, rows.Err()
 }
 
 func (s *server) openDownload(ctx context.Context, owner, id int64) (node, *downloadReader, error) {
@@ -463,7 +534,7 @@ func (s *server) openDownload(ctx context.Context, owner, id int64) (node, *down
 	if _, _, err := s.ancestors(ctx, s.db, owner, parent); err != nil {
 		return n, nil, err
 	}
-	reader := &downloadReader{ctx: ctx, storage: s.storage, size: n.Size,
+	reader := &downloadReader{ctx: ctx, storage: s.storage, reads: &s.reads, size: n.Size,
 		diskCache: s.downloadCache, owner: owner, uid: n.UID}
 	if n.Size == 0 {
 		return n, reader, nil

@@ -72,6 +72,7 @@ type server struct {
 	sessions      *kratos.Sessions
 	inviteMu      sync.Mutex
 
+	reads         readBalancer
 	downloadCache *chunkcache.Cache
 	pieceBuffers  chan *pieceBuffers
 }

@@ -73,7 +73,7 @@ func (s *server) kratosProxy(prefix string) http.Handler {
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, kratosProxyMaxBody)
 			// Kratos has no brute-force protection of its own.
-			if path == "/self-service/login" && !s.countAttempt("login:"+clientIP(r)) {
+			if path == "/self-service/login" && !s.attempts.admit("login:"+clientNetwork(r), time.Now()) {
 				rateLimited(w)
 				return
 			}

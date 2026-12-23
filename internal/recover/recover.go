@@ -3,6 +3,7 @@
 package recover
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -10,7 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -33,7 +34,12 @@ type Options struct {
 }
 
 type Result struct {
-	Files   int
+	Files int
+	// Superseded counts older files whose path belongs to a newer recovered
+	// file, usually overwritten versions still in the trash. They are neither
+	// verified nor imported, and their messages stay in the channel.
+	Superseded int
+	// Skipped counts invalid, incomplete or conflicting entries.
 	Skipped int
 }
 
@@ -44,9 +50,11 @@ type document struct {
 	header []byte
 }
 
-type group struct {
-	parts map[int]*document
-	bad   bool
+// file is a complete set of parts. Each part lists its messages with the
+// authoritative one first.
+type file struct {
+	parts  [][]*document
+	latest *document // newest caption
 }
 
 func Run(ctx context.Context, database *db.DB, storage tg.Storage, acct tg.AccountID, opts Options) (Result, error) {
@@ -127,7 +135,7 @@ func Run(ctx context.Context, database *db.DB, storage tg.Storage, acct tg.Accou
 		}
 	}
 
-	files := make(map[string]*group)
+	files := make(map[string]map[int][]*document)
 	for _, doc := range documents {
 		meta, err := caption.Parse(doc.Caption, master)
 		if err != nil {
@@ -144,96 +152,47 @@ func Run(ctx context.Context, database *db.DB, storage tg.Storage, acct tg.Accou
 			continue
 		}
 		doc.meta = meta
-		g := files[meta.ID]
-		if g == nil {
-			g = &group{parts: make(map[int]*document)}
-			files[meta.ID] = g
+		if files[meta.ID] == nil {
+			files[meta.ID] = make(map[int][]*document)
 		}
-		if g.parts[meta.Part] != nil {
-			g.bad = true
-		}
-		g.parts[meta.Part] = doc
+		files[meta.ID][meta.Part] = append(files[meta.ID][meta.Part], doc)
 	}
 	if master != nil && opts.SaveKey != nil {
 		if err := opts.SaveKey(*master); err != nil {
 			return result, err
 		}
 	}
-	uids := make([]string, 0, len(files))
-	for uid := range files {
-		uids = append(uids, uid)
+	// Import the newest captions first: every way to take a path (upload,
+	// rename, restore) writes the caption after anything still in the trash
+	// had that path, so the first file to verify there is the live one.
+	order := make([]*file, 0, len(files))
+	for _, parts := range files {
+		if f := assemble(parts); f != nil {
+			order = append(order, f)
+		} else {
+			result.Skipped++
+		}
 	}
-	sort.Strings(uids)
-	for _, uid := range uids {
-		group := files[uid]
-		first := group.parts[1]
-		if group.bad || first == nil || len(group.parts) != first.meta.Parts {
-			result.Skipped++
+	slices.SortFunc(order, func(a, b *file) int { return newestFirst(a.latest, b.latest) })
+	paths := make(claims)
+	for _, f := range order {
+		meta := f.parts[0][0].meta
+		if paths.conflict(meta.User, meta.Path) {
+			result.Superseded++
 			continue
 		}
-		var parts []*document
-		latest := first
-		var offset int64
-		valid := true
-		for no := 1; no <= first.meta.Parts; no++ {
-			p := group.parts[no]
-			if p == nil || p.meta.User != first.meta.User ||
-				p.meta.Size != first.meta.Size || p.meta.MTime != first.meta.MTime ||
-				p.meta.Encrypted != first.meta.Encrypted || p.meta.Parts != first.meta.Parts || p.meta.Offset != offset {
-				valid = false
-				break
-			}
-			next := first.meta.Size
-			if no < first.meta.Parts {
-				if group.parts[no+1] == nil {
-					valid = false
-					break
-				}
-				next = group.parts[no+1].meta.Offset
-				if next%contenthash.SegmentSize != 0 {
-					valid = false
-					break
-				}
-			}
-			p.plain = next - offset
-			if p.plain <= 0 || next > first.meta.Size {
-				valid = false
-				break
-			}
-			offset = next
-			parts = append(parts, p)
-			if captionTime(p).After(captionTime(latest)) {
-				latest = p
-			}
-		}
-		if !valid || offset != first.meta.Size {
-			result.Skipped++
-			continue
-		}
-		// A caption sync can stop between parts. Use the same revision
-		// for all mutable metadata, leaving part-specific fields intact.
-		first.meta.Path = latest.meta.Path
-		first.meta.Starred = latest.meta.Starred
-		first.meta.Archived = latest.meta.Archived
-		first.meta.Hidden = latest.meta.Hidden
-		if first.meta.Encrypted && master == nil {
+		if meta.Encrypted && master == nil {
 			return result, errors.New("encrypted content requires a passphrase and a matching vault message")
 		}
-		for _, p := range parts {
-			verified, err := verify(ctx, storage, acct, p, master)
-			if err != nil {
-				return result, err
-			}
-			if !verified {
-				valid = false
-				break
-			}
+		parts, err := verifyFile(ctx, storage, acct, f, master)
+		if err != nil {
+			return result, err
 		}
-		if !valid {
+		if parts == nil {
 			result.Skipped++
 			continue
 		}
-		err := database.InTx(ctx, func(tx *sql.Tx) error {
+		err = database.InTx(ctx, func(tx *sql.Tx) error {
 			return insert(ctx, database, tx, parts, tops, vaultMessages)
 		})
 		if errors.Is(err, errCollision) {
@@ -243,6 +202,7 @@ func Run(ctx context.Context, database *db.DB, storage tg.Storage, acct tg.Accou
 		if err != nil {
 			return result, err
 		}
+		paths.add(meta.User, meta.Path)
 		result.Files++
 	}
 	value := []byte("null")
@@ -252,6 +212,107 @@ func Run(ctx context.Context, database *db.DB, storage tg.Storage, acct tg.Accou
 	_, err := database.ExecContext(ctx, database.Rebind(`INSERT INTO settings (key,value_json,updated_at)
 		VALUES ('setup.vault',?,?) ON CONFLICT (key) DO NOTHING`), string(value), time.Now().UTC())
 	return result, err
+}
+
+// assemble orders the messages of one file by part and checks that their
+// captions describe a complete file. It returns nil if they do not.
+func assemble(messages map[int][]*document) *file {
+	if len(messages[1]) == 0 {
+		return nil
+	}
+	for _, copies := range messages {
+		orderCopies(copies)
+	}
+	first := messages[1][0]
+	if len(messages) != first.meta.Parts {
+		return nil
+	}
+	f := &file{latest: first}
+	var offset int64
+	for no := 1; no <= first.meta.Parts; no++ {
+		if len(messages[no]) == 0 {
+			return nil
+		}
+		p := messages[no][0]
+		if p.meta.User != first.meta.User ||
+			p.meta.Size != first.meta.Size || p.meta.MTime != first.meta.MTime ||
+			p.meta.Encrypted != first.meta.Encrypted || p.meta.Parts != first.meta.Parts || p.meta.Offset != offset {
+			return nil
+		}
+		next := first.meta.Size
+		if no < first.meta.Parts {
+			if len(messages[no+1]) == 0 {
+				return nil
+			}
+			next = messages[no+1][0].meta.Offset
+			if next%contenthash.SegmentSize != 0 {
+				return nil
+			}
+		}
+		p.plain = next - offset
+		if p.plain <= 0 || next > first.meta.Size {
+			return nil
+		}
+		offset = next
+		f.parts = append(f.parts, messages[no])
+		if captionTime(p).After(captionTime(f.latest)) {
+			f.latest = p
+		}
+	}
+	// A caption sync can stop between parts. Use the same revision
+	// for all mutable metadata, leaving part-specific fields intact.
+	first.meta.Path = f.latest.meta.Path
+	first.meta.Starred = f.latest.meta.Starred
+	first.meta.Archived = f.latest.meta.Archived
+	first.meta.Hidden = f.latest.meta.Hidden
+	return f
+}
+
+// orderCopies puts the message that speaks for a repeated part first. The
+// newest caption wins, but forwarding a message copies its caption and must
+// not make an old version look new, so the earliest message with that caption
+// is the one used, and the others are only fallbacks for its content.
+func orderCopies(copies []*document) {
+	slices.SortFunc(copies, newestFirst)
+	original := 0
+	for i, doc := range copies {
+		if doc.Caption == copies[0].Caption {
+			original = i
+		}
+	}
+	copies[0], copies[original] = copies[original], copies[0]
+}
+
+// newestFirst compares by the time the caption was written. Telegram dates
+// have a resolution of one second; within one second and channel the later
+// message is the newer one. The order between channels is only deterministic.
+func newestFirst(a, b *document) int {
+	return cmp.Or(captionTime(b).Compare(captionTime(a)),
+		cmp.Compare(b.Ref.Channel, a.Ref.Channel), cmp.Compare(b.Ref.MessageID, a.Ref.MessageID))
+}
+
+// claims holds the paths taken by recovered files. The value is true for a
+// file and false for a folder.
+type claims map[[2]string]bool
+
+// conflict reports whether a file at path would need a name that is taken.
+func (c claims) conflict(user, path string) bool {
+	if _, taken := c[[2]string{user, path}]; taken {
+		return true
+	}
+	for i := strings.LastIndexByte(path, '/'); i > 0; i = strings.LastIndexByte(path[:i], '/') {
+		if c[[2]string{user, path[:i]}] {
+			return true
+		}
+	}
+	return false
+}
+
+func (c claims) add(user, path string) {
+	c[[2]string{user, path}] = true
+	for i := strings.LastIndexByte(path, '/'); i > 0; i = strings.LastIndexByte(path[:i], '/') {
+		c[[2]string{user, path[:i]}] = false
+	}
 }
 
 func captionTime(d *document) time.Time {
@@ -276,6 +337,31 @@ func retry(ctx context.Context, call func() error) error {
 		case <-timer.C:
 		}
 	}
+}
+
+// verifyFile returns one message with the expected content for each part, or
+// nil if a part has none.
+func verifyFile(ctx context.Context, storage tg.Storage, acct tg.AccountID, f *file, master *tgcrypto.MasterKey) ([]*document, error) {
+	parts := make([]*document, 0, len(f.parts))
+	for _, copies := range f.parts {
+		found := false
+		for _, candidate := range copies {
+			doc := *candidate
+			doc.meta, doc.plain = copies[0].meta, copies[0].plain
+			var err error
+			if found, err = verify(ctx, storage, acct, &doc, master); err != nil {
+				return nil, err
+			}
+			if found {
+				parts = append(parts, &doc)
+				break
+			}
+		}
+		if !found {
+			return nil, nil
+		}
+	}
+	return parts, nil
 }
 
 func verify(ctx context.Context, storage tg.Storage, acct tg.AccountID, doc *document, master *tgcrypto.MasterKey) (bool, error) {

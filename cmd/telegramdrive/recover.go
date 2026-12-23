@@ -129,7 +129,8 @@ func newRecoverCmd() *cobra.Command {
 		}
 		defer d.Close()
 		result, err := recover.Run(ctx, d, storage, 1, opts)
-		fmt.Fprintf(cmd.OutOrStdout(), "Recovered %d files, skipped %d invalid or conflicting entries\n", result.Files, result.Skipped)
+		fmt.Fprintf(cmd.OutOrStdout(), "Recovered %d files, skipped %d older versions replaced by a newer file and %d invalid or conflicting entries\n",
+			result.Files, result.Superseded, result.Skipped)
 		return err
 	}
 	cmd.Flags().StringVarP(&configPath, "config", "c", "", "path to a YAML config file")

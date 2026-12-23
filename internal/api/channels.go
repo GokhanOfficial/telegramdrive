@@ -70,6 +70,26 @@ func (s *server) deleteChannel(w http.ResponseWriter, r *http.Request, u user, _
 	}
 }
 
+// deletePosted runs a query that deletes part rows whose messages are gone
+// from the channel. message_count drops by the rows removed, in the same
+// transaction: recordPostedPart and recovery counted each of them once, and
+// so a repeated run cannot subtract a message twice.
+func (s *server) deletePosted(ctx context.Context, channel int64, query string, args ...any) error {
+	return s.db.InTx(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, s.db.Rebind(query), args...)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, s.db.Rebind(`UPDATE channels SET message_count =
+			CASE WHEN message_count > ? THEN message_count - ? ELSE 0 END WHERE id = ?`), n, n, channel)
+		return err
+	})
+}
+
 type channelAccountRef struct {
 	ID       string  `json:"id"`
 	Label    string  `json:"label"`

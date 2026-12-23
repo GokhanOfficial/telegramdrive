@@ -594,7 +594,13 @@ func (s *server) purgeUpload(ctx context.Context, run *sweep, id int64) error {
 			}
 			run.channelOK(*p.Channel)
 		}
-		if _, err := s.db.ExecContext(ctx, s.db.Rebind("DELETE FROM upload_parts WHERE upload_id = ? AND part_no = ?"), id, p.No); err != nil {
+		const remove = "DELETE FROM upload_parts WHERE upload_id = ? AND part_no = ?"
+		if p.Channel != nil && p.Message != nil {
+			err = s.deletePosted(ctx, *p.Channel, remove, id, p.No)
+		} else {
+			_, err = s.db.ExecContext(ctx, s.db.Rebind(remove), id, p.No) // never posted, so never counted
+		}
+		if err != nil {
 			return err
 		}
 	}

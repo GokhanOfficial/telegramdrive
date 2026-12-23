@@ -393,8 +393,8 @@ func (s *server) purgeTree(ctx context.Context, run *sweep, owner, root int64) e
 			for _, id := range messages {
 				args = append(args, id)
 			}
-			if _, err := s.db.ExecContext(ctx, s.db.Rebind("DELETE FROM file_parts WHERE channel_id = ? AND message_id IN (?"+
-				strings.Repeat(",?", len(messages)-1)+")"), args...); err != nil {
+			if err := s.deletePosted(ctx, channel, "DELETE FROM file_parts WHERE channel_id = ? AND message_id IN (?"+
+				strings.Repeat(",?", len(messages)-1)+")", args...); err != nil {
 				return err
 			}
 		}

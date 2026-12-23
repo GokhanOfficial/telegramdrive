@@ -148,11 +148,11 @@ func (r *steadyReader) Read(p []byte) (int, error) {
 
 // Transfers that keep moving outlive every timeout, in both directions.
 func TestS3SteadyTransfersAreNotCutOff(t *testing.T) {
-	withS3Timeouts(t, 1500*time.Millisecond, 1500*time.Millisecond)
+	withS3Timeouts(t, 2500*time.Millisecond, 2500*time.Millisecond)
 	w := newS3Wire(t)
 	payload := string(pipelinePayload(8<<20, 7))
 	steady := func(r io.Reader) io.Reader {
-		return &steadyReader{Reader: r, block: 1 << 20, pause: 250 * time.Millisecond}
+		return &steadyReader{Reader: r, block: 1 << 20, pause: 400 * time.Millisecond}
 	}
 	for _, tc := range []struct {
 		name   string

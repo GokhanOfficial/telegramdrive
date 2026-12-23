@@ -32,6 +32,8 @@ services:
       # Same origin: the app itself forwards /_auth/ to Kratos.
       KRATOS_PUBLIC_URL: /_auth
       KRATOS_INTERNAL_URL: http://kratos:4433
+      # Must equal what user.sh gives an administrator in the kratos service.
+      ADMIN_ROLE_NAME: ${ADMIN_ROLE_NAME:-admin}
     networks: [default, auth]
     ports:
       - "127.0.0.1:${TD_HTTP_PORT:-8080}:8080"
@@ -74,7 +76,6 @@ services:
     entrypoint: ["/bin/sh", "/etc/kratos/start.sh"]
     environment:
       TD_PUBLIC_URL: ${TD_PUBLIC_URL:-http://localhost:${TD_HTTP_PORT:-8080}}
-      # What user.sh gives an administrator; the app reads the same line of .env.
       ADMIN_ROLE_NAME: ${ADMIN_ROLE_NAME:-admin}
       DSN: sqlite:///var/lib/sqlite/db.sqlite?_fk=true&mode=rwc
       SQA_OPT_OUT: "true" # no usage statistics to Ory

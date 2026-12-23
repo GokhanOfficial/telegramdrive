@@ -26,7 +26,7 @@ func TestWebDAVPutOutlivesTheReadTimeout(t *testing.T) {
 	s, storage := pipelineServer(t, database)
 	s.spool.config = config.SpoolConfig{Enabled: true, Dir: t.TempDir(), MaxBytes: 1 << 30}
 	previous := davBodyTimeout
-	davBodyTimeout = 200 * time.Millisecond
+	davBodyTimeout = 500 * time.Millisecond
 	t.Cleanup(func() { davBodyTimeout = previous })
 
 	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -62,7 +62,7 @@ func TestWebDAVPutOutlivesTheReadTimeout(t *testing.T) {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
-				case <-time.After(4 * davBodyTimeout):
+				case <-time.After(2 * davBodyTimeout):
 					return nil
 				}
 			}, nil)

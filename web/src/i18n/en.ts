@@ -1356,7 +1356,7 @@ export const en = {
     vault_required: "Unlock the drive first.",
     cannot_delete_self: "You can't delete your own account.",
     user_in_use: "This user still has files, Telegram accounts, storage channels or active uploads. Clear those first, or disable the account instead.",
-    channel_in_use: "This channel is still in use: stored files, active uploads or a recovery record being published. Set it to inactive to stop new uploads instead.",
+    channel_in_use: "This channel is still in use: stored files or unfinished uploads. Set it to inactive to stop new uploads instead.",
     import_active: "This import can no longer be canceled.",
     import_upload: "This upload is managed by an import.",
     invalid_import: "Check the source chat, selected files and destination folder.",

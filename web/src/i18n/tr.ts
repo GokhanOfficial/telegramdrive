@@ -1355,7 +1355,7 @@ export const tr: Messages = {
     vault_required: "Önce drive kilidini açın.",
     cannot_delete_self: "Kendi hesabınızı silemezsiniz.",
     user_in_use: "Bu kullanıcının hâlâ dosyaları, Telegram hesapları, depolama kanalları ya da süren yüklemeleri var. Önce bunları temizleyin ya da hesabı devre dışı bırakın.",
-    channel_in_use: "Bu kanal hâlâ kullanımda: kayıtlı dosyalar, süren yüklemeler ya da yayımlanmakta olan bir kurtarma kaydı var. Yeni yüklemeleri durdurmak için bunun yerine kanalı devre dışı bırakın (Etkin değil).",
+    channel_in_use: "Bu kanal hâlâ kullanımda: kayıtlı dosyalar ya da bitmemiş yüklemeler var. Yeni yüklemeleri durdurmak için bunun yerine kanalı devre dışı bırakın (Etkin değil).",
     import_active: "Bu içe aktarma artık iptal edilemez.",
     import_upload: "Bu yükleme bir içe aktarma tarafından yönetiliyor.",
     invalid_import: "Kaynak sohbeti, seçilen dosyaları ve hedef klasörü denetleyin.",

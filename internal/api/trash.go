@@ -151,7 +151,11 @@ func (s *server) restoreNodes(w http.ResponseWriter, r *http.Request, auth user,
 			if conflict || reserved {
 				return errNameConflict
 			}
-			if _, err := tx.ExecContext(ctx, s.db.Rebind(`UPDATE nodes SET trashed_at = NULL, trash_root_id = NULL
+			// A newer version of the path can still be in the trash. Rewrite the
+			// restored captions so that recovery finds this one newest. Recovered
+			// nodes start at revision 0, and revision 1 means never edited.
+			if _, err := tx.ExecContext(ctx, s.db.Rebind(`UPDATE nodes SET trashed_at = NULL, trash_root_id = NULL,
+				caption_rev = caption_rev + CASE WHEN kind <> 'file' THEN 0 WHEN caption_rev = 0 THEN 2 ELSE 1 END
 				WHERE user_id = ? AND (id = ? OR trash_root_id = ?)`), owner, id, id); err != nil {
 				return err
 			}

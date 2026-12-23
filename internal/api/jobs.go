@@ -202,6 +202,9 @@ func (s *server) syncCaptions(ctx context.Context, _ *jobs.Job) error {
 			return err
 		}
 		target.meta.Path = path + "/" + name
+		if target.revision > 1 { // Revision 1 is the caption of the upload itself.
+			target.meta.Edited = time.Now().Unix()
+		}
 		encoded, err := s.encodeCaption(ctx, target.meta)
 		if err != nil {
 			if errors.Is(err, caption.ErrPathTooLong) || errors.Is(err, caption.ErrMetaInvalid) ||

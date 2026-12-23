@@ -91,12 +91,13 @@ Core tables:
 - Line 1: full virtual path. Line 2: versioned machine line (`#tgd1`).
 - In plain-caption mode, `ch` is omitted for encrypted files so plaintext identity is not leaked in captions.
 - Optional `f=` lists file flags in the order `s` (starred), `a` (archived), `h` (hidden). No flags means no field. Recovery takes flags and path from the latest part caption. Directory flags only exist in the database.
+- Optional `ed=<unix seconds>` is written last in plain captions that were edited after the upload (rename, move, flags, restore, caption mode change). It only makes the text differ, because Telegram ignores an edit that changes nothing and keeps the old edit date; readers ignore it. Encrypted captions differ through their nonce and never carry it, so it takes nothing from the path budget.
 - Encrypted caption mode seals line 1 + line 2 with the master key as `#tgd1e <base64>`.
 - New paths allow 407 UTF-8 bytes, reserving room for all three flags in encrypted mode. Legacy paths up to 413 bytes remain readable. Sync checks the actual encrypted length before publishing.
 - Zero-byte files and empty folders have no Telegram message; they live in the database (requiring DB backups to preserve).
 
 ### 6.3 Caption sync
-Renames, moves and file flag changes bump `caption_rev` atomically in SQL. A coalescing background worker edits Telegram captions where `caption_rev_applied < nodes.caption_rev`, keeping renames restart-safe.
+Renames, moves, file flag changes and restores from the trash bump `caption_rev` atomically in SQL. A coalescing background worker edits Telegram captions where `caption_rev_applied < nodes.caption_rev`, keeping renames restart-safe. Files in the trash are not edited: their caption keeps the old path until they are restored.
 
 ### 6.4 Content hash, part hash & routing
 - **Content hash (`ch`):** BLAKE3 over the concatenated BLAKE3 digests of consecutive 8 MiB plaintext segments (computable in parallel in the browser WASM worker and on the server).
@@ -111,6 +112,12 @@ Renames, moves and file flag changes bump `caption_rev` atomically in SQL. A coa
 
 ### 6.6 Recovery
 `telegramdrive recover --db <new> --channel <id>... --bot-token|--session ... [--passphrase]` scans messages by ID range (bots probe the top message ID via `channels.getMessages`), parses/decrypts captions, verifies part hashes, and rebuilds each user's tree (importing unknown users disabled).
+
+- **Which version wins:** files are imported by the time their caption was last written (Telegram edit date, or post date), newest first. Uploading, renaming and restoring all write the caption, so the live file at a path is newer than versions of it in the trash. Dates have a resolution of one second; ties go to the higher message ID within a channel. If the newest version fails verification, the next older one is recovered.
+- **Superseded files:** an older file whose path (or a folder in it) belongs to an already recovered file is not downloaded or imported. The command reports these separately from invalid entries and leaves their messages alone.
+- **Trash:** captions do not record deletion, so a trashed file whose path is free comes back as a live file.
+- **Repeated messages:** when several messages carry the same file ID and part (for example a forward inside the channel), the newest caption counts, dated by the earliest message with that text. The other messages are used only if that message fails verification.
+- **Limits:** a rename, move or restore that caption sync has not published yet is unknown to recovery. If the original message was deleted and only a forwarded copy remains, the copy's post date counts.
 
 ## 7. Upload, Download, Jobs & Auth
 

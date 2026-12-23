@@ -105,6 +105,8 @@ services:
   #   POSTGRES_PASSWORD=<strong password>
   #   TELEGRAMDRIVE_DATABASE_DRIVER=postgres
   #   TELEGRAMDRIVE_DATABASE_DSN=postgres://telegramdrive:<same password>@postgres:5432/telegramdrive?sslmode=disable
+  # Changing the major: set PG_MAJOR in the Dockerfile (the app's pg_dump) and
+  # the client installed in ci.yml to match.
   postgres:
     image: postgres:17-alpine
     profiles: [postgres]

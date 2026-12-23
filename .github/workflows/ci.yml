@@ -1,9 +1,9 @@
 name: ci
 
+# Pushes, tags, the schedule and manual image builds run these jobs through
+# docker.yml (workflow_call), which publishes only after all of them passed.
 on:
-  push:
-    paths-ignore: ['**.md', 'docs/**', '.github/dependabot.yml']
-    branches: [main, "feat/**"]
+  workflow_call:
   pull_request:
     paths-ignore: ['**.md', 'docs/**', '.github/dependabot.yml']
   workflow_dispatch:
@@ -11,8 +11,10 @@ on:
 permissions:
   contents: read
 
+# In a called workflow github.workflow is the caller's name, so the literal
+# prefix keeps this group apart from docker.yml's own `docker-<ref>`.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -86,20 +88,41 @@ jobs:
         with:
           go-version: "1.27.4"
           cache: true
+      # The rclone and pg_dump tests must run here, not skip.
+      - name: install rclone and the PostgreSQL client
+        env:
+          RCLONE_VERSION: v1.76.1
+          # rclone-v1.76.1-linux-amd64.zip in the release's SHA256SUMS.
+          RCLONE_SHA256: 76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31
+        run: |
+          set -euo pipefail
+          zip="rclone-$RCLONE_VERSION-linux-amd64.zip"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$zip" "https://downloads.rclone.org/$RCLONE_VERSION/$zip"
+          echo "$RCLONE_SHA256  $RUNNER_TEMP/$zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/$zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/${zip%.zip}" >> "$GITHUB_PATH"
+          # Same major as the service above, from the signed PGDG repository.
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y -qq --no-install-recommends postgresql-client-17
+          echo /usr/lib/postgresql/17/bin >> "$GITHUB_PATH"
       - name: vet
         run: make ci-vet
       - name: test
+        env:
+          TEST_REQUIRE_TOOLS: "1"
         run: make ci-test
       - name: build artifacts (linux/amd64)
         run: make ci-artifacts
       - name: export build cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         run: |
           go build ./... && go test -run '^$' ./... >/dev/null
           tar -C "$(go env GOCACHE)" -cf - . | zstd -T0 -10 -o gocache.tar.zst
           ls -lh gocache.tar.zst
       - uses: actions/upload-artifact@v7
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         with:
           name: gocache-go1.27.4-linux-amd64-trimpath
           path: gocache.tar.zst

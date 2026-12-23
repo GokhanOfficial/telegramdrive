@@ -7,6 +7,7 @@ Thank you for your interest in contributing to TelegramDrive!
 - **Go 1.26+** (CI runs with Go 1.27.4)
 - **Node.js 22+** (for `web/`)
 - Optional: PostgreSQL 17 if you want to run dual-dialect DB tests (`TEST_POSTGRES_DSN`)
+- Optional: rclone 1.76.1 (WebDAV/S3 client tests) and the PostgreSQL 17 client, `pg_dump` and `pg_restore` (backup round trip). Without them those tests skip locally; CI sets `TEST_REQUIRE_TOOLS=1`, which makes a missing tool a failure
 
 ## Standard Local Workflow
 
@@ -26,6 +27,8 @@ npm run build
 ```
 
 Rebuild the Go binary after `npm run build` to embed the updated `web/dist` assets via `web/embed.go`.
+
+To check a container image you built (on a development machine, never a production host): `scripts/smoke-image.sh <image>`.
 
 ## Building on Low-Memory Hosts (< 4 GB RAM)
 

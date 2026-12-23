@@ -3,11 +3,15 @@
 # scripts/safe-go can reuse CI's compile of github.com/gotd/td.
 set -euo pipefail
 branch="${1:-$(git rev-parse --abbrev-ref HEAD)}"
-run=$(gh run list --branch "$branch" --workflow ci --status success --limit 1 --json databaseId -q '.[0].databaseId')
-[ -n "$run" ] || { echo "no successful CI run on $branch" >&2; exit 1; }
+name=gocache-go1.27.4-linux-amd64-trimpath
+# The artifact comes from ci.yml's jobs, which run inside docker.yml's runs on
+# push, so look it up by name rather than by workflow.
+run=$(BRANCH="$branch" gh api "repos/{owner}/{repo}/actions/artifacts?name=$name&per_page=100" \
+  --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_branch == env.BRANCH)][0].workflow_run.id // empty')
+[ -n "$run" ] || { echo "no CI build cache for $branch" >&2; exit 1; }
 dir="$HOME/.cache/telegramdrive-ci"
 rm -rf "$dir.new" && mkdir -p "$dir.new/gocache"
-gh run download "$run" -n gocache-go1.27.4-linux-amd64-trimpath -D "$dir.new"
+gh run download "$run" -n "$name" -D "$dir.new"
 zstd -dc "$dir.new/gocache.tar.zst" | tar -C "$dir.new/gocache" -xf -
 rm "$dir.new/gocache.tar.zst"
 rm -rf "$dir" && mv "$dir.new" "$dir"

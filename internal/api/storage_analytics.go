@@ -106,6 +106,16 @@ type storageSummaryResponse struct {
 	Monthly     []storageMonth    `json:"monthly"`
 }
 
+// rootDirectories maps each reachable live directory to its root folder. See
+// subtree for the CROSS JOIN.
+const rootDirectories = `WITH RECURSIVE directories (id, root_id) AS (
+	SELECT id, id FROM nodes
+	WHERE user_id = ? AND parent_id IS NULL AND kind = 'dir' AND trashed_at IS NULL
+	UNION ALL
+	SELECT child.id, directories.root_id FROM directories CROSS JOIN nodes child
+	WHERE child.parent_id = directories.id AND child.user_id = ? AND child.kind = 'dir' AND child.trashed_at IS NULL
+) `
+
 func (s *server) storageSummary(w http.ResponseWriter, r *http.Request, auth user, _ string) {
 	now := time.Now().UTC()
 	owner, _ := strconv.ParseInt(auth.ID, 10, 64)
@@ -131,17 +141,8 @@ func (s *server) storageSummary(w http.ResponseWriter, r *http.Request, auth use
 		months[row.Month] = &row.storageUsage
 	}
 
-	// Map each reachable live directory to its root folder. Trashed files
-	// are still scanned so their bytes can be charged to trash.
-	rows, err := s.db.QueryContext(r.Context(), s.db.Rebind(`WITH RECURSIVE directories (id, root_id) AS (
-		SELECT id, id FROM nodes
-		WHERE user_id = ? AND parent_id IS NULL AND kind = 'dir' AND trashed_at IS NULL
-		UNION ALL
-		SELECT child.id, directories.root_id FROM nodes child
-		JOIN directories ON child.parent_id = directories.id
-		WHERE child.user_id = ? AND child.kind = 'dir' AND child.trashed_at IS NULL
-	)
-	SELECT n.id, n.parent_id, n.name, n.kind, n.size, COALESCE(n.mime, ''), n.encrypted, n.created_at,
+	// Trashed files are still scanned so their bytes can be charged to trash.
+	rows, err := s.db.QueryContext(r.Context(), s.db.Rebind(rootDirectories+`SELECT n.id, n.parent_id, n.name, n.kind, n.size, COALESCE(n.mime, ''), n.encrypted, n.created_at,
 		n.trashed_at IS NOT NULL, (`+trashBrowseEntry+`), directories.root_id
 	FROM nodes n LEFT JOIN directories ON directories.id = n.parent_id
 	WHERE n.user_id = ?`), owner, owner, owner)

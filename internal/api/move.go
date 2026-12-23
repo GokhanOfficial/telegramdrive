@@ -18,11 +18,16 @@ var errCycle = errors.New("cannot move a directory inside itself")
 
 // subtree includes the root and every descendant, including trashed nodes
 // whose original paths also change.
+//
+// CROSS JOIN keeps the recursive table in SQLite's outer loop. With a plain
+// JOIN the planner, which has no statistics, picks an index on user_id and
+// reads all of the user's nodes once per item of the subtree. PostgreSQL
+// treats both forms alike. Every recursive tree query needs this.
 const subtree = `WITH RECURSIVE subtree(id, suffix) AS (
 	SELECT id, CAST('' AS TEXT) FROM nodes WHERE id = ? AND user_id = ?
 	UNION ALL
 	SELECT n.id, subtree.suffix || '/' || n.name
-	FROM nodes n JOIN subtree ON n.parent_id = subtree.id WHERE n.user_id = ?
+	FROM subtree CROSS JOIN nodes n WHERE n.parent_id = subtree.id AND n.user_id = ?
 ) `
 
 func (s *server) lockTree(ctx context.Context, tx *sql.Tx, owner int64) error {

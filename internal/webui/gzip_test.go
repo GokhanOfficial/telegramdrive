@@ -34,7 +34,8 @@ func TestGzip(t *testing.T) {
 		// The second request is served from the cache.
 		for range 2 {
 			rec := get(http.MethodGet, target, "Accept-Encoding", "br, gzip;q=0.8")
-			if rec.Code != 200 || rec.Header().Get("Content-Encoding") != "gzip" || rec.Header().Get("Vary") != "Accept-Encoding" {
+			if rec.Code != 200 || rec.Header().Get("Content-Encoding") != "gzip" || rec.Header().Get("Vary") != "Accept-Encoding" ||
+				rec.Header().Get("Accept-Ranges") != "" { // offsets in the compressed bytes cannot be resumed
 				t.Fatalf("%s: %d %v", target, rec.Code, rec.Header())
 			}
 			if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(rec.Body.Len()) || rec.Body.Len() >= len(want) {
@@ -57,6 +58,7 @@ func TestGzip(t *testing.T) {
 	for name, header := range map[string][]string{
 		"no Accept-Encoding": nil,
 		"refused":            {"Accept-Encoding", "gzip;q=0, *"},
+		"refused with a tab": {"Accept-Encoding", "gzip;\tq=0"},
 		"other codings":      {"Accept-Encoding", "br, zstd"},
 	} {
 		rec := get(http.MethodGet, "/assets/app-1.js", header...)
@@ -76,5 +78,10 @@ func TestGzip(t *testing.T) {
 	first := get(http.MethodGet, "/", "Accept-Encoding", "gzip")
 	if rec := get(http.MethodGet, "/", "Accept-Encoding", "gzip", "If-Modified-Since", first.Header().Get("Last-Modified")); rec.Code != http.StatusNotModified || rec.Body.Len() != 0 {
 		t.Errorf("revalidation: %d with %d bytes", rec.Code, rec.Body.Len())
+	}
+	// An answer without a body must not announce the length of one.
+	if rec := get(http.MethodGet, "/", "Accept-Encoding", "gzip", "If-Match", `"other"`); rec.Code != http.StatusPreconditionFailed ||
+		rec.Header().Get("Content-Length") != "" || rec.Header().Get("Content-Encoding") != "" {
+		t.Errorf("failed precondition: %d %v", rec.Code, rec.Header())
 	}
 }

@@ -373,6 +373,14 @@ func (s *server) beginUpload(ctx context.Context, owner int64, req uploadRequest
 		ways := 1
 		if req.parallel || req.staged != nil {
 			ways = uploaders
+			if ways > 1 && u.Size >= limits.ParallelMinSize {
+				// More parts than the channels have room for could never be posted.
+				room, err := s.channelRoom(ctx, tx, owner, settingValue(defs, "channel-max-messages", defaultChannelMaxMessages))
+				if err != nil {
+					return err
+				}
+				ways = int(min(int64(ways), room))
+			}
 		}
 		parts, err = plan.PlanParallel(u.Size, u.Encrypted, premium, limits, ways)
 		if err != nil {

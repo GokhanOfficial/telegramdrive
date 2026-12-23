@@ -401,6 +401,10 @@ func (s *server) enablePrefetch(ctx context.Context, r *downloadReader) error {
 		return err
 	}
 	r.prefetch = int(settingValue(settings, "download-prefetch", int64(4)))
+	if slices.ContainsFunc(r.parts, func(p downloadPart) bool { return p.bots == 0 }) {
+		// Only a person's own session can read this file. Go easy on it.
+		r.prefetch = min(r.prefetch, 2)
+	}
 	if r.prefetch > 0 {
 		r.ahead = make(map[windowKey]*pendingWindow, r.prefetch)
 	}

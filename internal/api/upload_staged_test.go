@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GokhanOfficial/telegramdrive/internal/accounts"
 	"github.com/GokhanOfficial/telegramdrive/internal/config"
 	"github.com/GokhanOfficial/telegramdrive/internal/contenthash"
 	"github.com/GokhanOfficial/telegramdrive/internal/db"
@@ -146,12 +147,12 @@ func TestStagedUploadSendsPartsThroughSeveralBots(t *testing.T) {
 		if !bytes.Equal(got, data) || len(parts) != 3 {
 			t.Fatalf("stored %d bytes in %d parts", len(got), len(parts))
 		}
-		accounts := make(map[int64]bool)
+		senders := make(map[int64]bool)
 		for _, p := range parts {
-			accounts[*p.account] = true
+			senders[*p.account] = true
 		}
-		if len(accounts) != 3 {
-			t.Fatalf("parts were sent by %v", accounts)
+		if len(senders) != 3 {
+			t.Fatalf("parts were sent by %v", senders)
 		}
 	})
 }
@@ -197,6 +198,58 @@ func TestStagedUploadReportsTheFirstFailure(t *testing.T) {
 		var state string
 		if err := s.db.QueryRowContext(t.Context(), "SELECT state FROM upload_sessions").Scan(&state); err != nil || state != "cancelled" {
 			t.Fatalf("session is %q, %v", state, err)
+		}
+	})
+}
+
+// A worker finds no account while the only other one still sends, and that one
+// is gone before the first can put its part back.
+func TestSendPartsRetriesAfterTheLastOtherWorker(t *testing.T) {
+	var mu sync.Mutex
+	attempts, started, firstSent := 0, make(chan struct{}), make(chan struct{})
+	admit := func(context.Context) (func(), bool) { return func() {}, true }
+	send := func(_ context.Context, p *uploadPart) error {
+		if p.No == 1 {
+			<-started
+			close(firstSent)
+			return nil
+		}
+		mu.Lock()
+		attempts++
+		first := attempts == 1
+		mu.Unlock()
+		if first {
+			close(started)
+			<-firstSent
+			time.Sleep(50 * time.Millisecond) // let the other worker leave
+			return accounts.ErrNoAccount{}
+		}
+		return nil
+	}
+	if err := sendParts(t.Context(), []uploadPart{{No: 1}, {No: 2}}, admit, send); err != nil || attempts != 2 {
+		t.Fatalf("err = %v after %d attempts", err, attempts)
+	}
+
+	// With no other part on its way there is nothing to wait for.
+	calls := 0
+	err := sendParts(t.Context(), []uploadPart{{No: 1}, {No: 2}}, func(context.Context) (func(), bool) { return nil, false },
+		func(context.Context, *uploadPart) error { calls++; return accounts.ErrNoAccount{} })
+	if !errors.As(err, new(accounts.ErrNoAccount)) || calls != 1 {
+		t.Fatalf("err = %v after %d calls", err, calls)
+	}
+}
+
+func TestStagedUploadFitsTheChannelRoom(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		data := pipelinePayload(3*contenthash.SegmentSize, 5)
+		s := stagedServer(t, database, 3, func(context.Context, tg.AccountID) error { return nil })
+		correctnessSQL(t, s, "INSERT INTO settings (key,value_json,updated_at) VALUES ('runtime.channel-max-messages','10',?)", time.Now().UTC())
+		correctnessSQL(t, s, "UPDATE channels SET message_count = 9")
+		if err := putStaged(t, s, data); err != nil {
+			t.Fatal(err)
+		}
+		if got, parts := readStagedFile(t, s); !bytes.Equal(got, data) || len(parts) != 1 {
+			t.Fatalf("stored %d bytes in %d parts, want one part for the last free post", len(got), len(parts))
 		}
 	})
 }

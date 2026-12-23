@@ -146,57 +146,70 @@ type stagedBody interface {
 // so only parts on different accounts add speed. The caller's slot carries the
 // first worker, and each further worker holds a slot of its own.
 func (d protocolDrive) uploadStaged(ctx context.Context, u upload, parts []uploadPart, body stagedBody, progress func()) error {
+	return sendParts(ctx, parts, func(ctx context.Context) (func(), bool) {
+		return func() { d.s.releaseUploadSlot(d.owner) }, d.s.extraUploadSlot(ctx, d.owner)
+	}, func(ctx context.Context, p *uploadPart) error {
+		return d.s.streamChunk(ctx, u, p, len(parts), d.username, 0, p.Size, body.section(p.Offset, p.Size), progress, true)
+	})
+}
+
+// sendParts calls send for every part from the calling goroutine and from as
+// many more as admit allows. send must fail with accounts.ErrNoAccount only
+// before it sent anything. Such a part is left to a worker whose own part ends;
+// it fails the upload once no other part is on its way. Any other error stops
+// all workers, and the first one is returned.
+func sendParts(ctx context.Context, parts []uploadPart, admit func(context.Context) (release func(), ok bool), send func(context.Context, *uploadPart) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var (
 		mu      sync.Mutex
 		queue   = make([]*uploadPart, len(parts))
 		running = 1
+		sent    int
 		failed  error
 	)
 	for i := range parts {
 		queue[i] = &parts[i]
 	}
 	work := func() {
-		for {
-			mu.Lock()
-			if failed != nil || len(queue) == 0 {
-				running--
-				mu.Unlock()
-				return
-			}
-			p := queue[0]
+		mu.Lock()
+		defer mu.Unlock()
+		defer func() { running-- }()
+		for failed == nil && len(queue) > 0 {
+			p, before := queue[0], sent
 			queue = queue[1:]
 			mu.Unlock()
-			err := d.s.streamChunk(ctx, u, p, len(parts), d.username, 0, p.Size, body.section(p.Offset, p.Size), progress, true)
-			if err == nil {
-				continue
-			}
+			err := send(ctx, p)
 			mu.Lock()
 			var unavailable accounts.ErrNoAccount
-			if failed == nil && running > 1 && errors.As(err, &unavailable) {
-				// No account has room for another part, and nothing of this one
-				// was sent. Leave it to a worker whose part ends.
+			switch {
+			case err == nil:
+				sent++
+			case failed != nil:
+				return
+			case errors.As(err, &unavailable) && running > 1:
 				queue = append(queue, p)
-			} else if failed == nil {
+				return
+			case errors.As(err, &unavailable) && sent > before:
+				// The last other worker finished meanwhile and freed its account.
+				queue = append(queue, p)
+			default:
 				failed = err
 				cancel()
 			}
-			running--
-			mu.Unlock()
-			return
 		}
 	}
 	var extra sync.WaitGroup
 	for range len(parts) - 1 {
-		if !d.s.extraUploadSlot(ctx, d.owner) {
+		release, ok := admit(ctx)
+		if !ok {
 			break
 		}
 		mu.Lock()
 		running++
 		mu.Unlock()
 		extra.Go(func() {
-			defer d.s.releaseUploadSlot(d.owner)
+			defer release()
 			work()
 		})
 	}

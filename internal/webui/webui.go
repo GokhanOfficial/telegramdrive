@@ -93,8 +93,8 @@ func Handler(next http.Handler, assets fs.FS, kratosURL string) http.Handler {
 							h.Set("Cache-Control", "no-cache")
 						}
 						h.Set("Content-Type", contentType(name))
-						if data := packed.negotiate(w, r, name, st.Size(), func() ([]byte, error) { return fs.ReadFile(assets, name) }); data != nil {
-							rs = bytes.NewReader(data)
+						if packed.serve(w, r, name, st.Size(), st.ModTime(), func() ([]byte, error) { return fs.ReadFile(assets, name) }) {
+							return
 						}
 						http.ServeContent(w, r, name, st.ModTime(), rs)
 						return
@@ -122,11 +122,10 @@ func Handler(next http.Handler, assets fs.FS, kratosURL string) http.Handler {
 			}
 			return
 		}
-		page := index
-		if data := packed.negotiate(w, r, "index.html", int64(len(index)), func() ([]byte, error) { return index, nil }); data != nil {
-			page = data
+		if packed.serve(w, r, "index.html", int64(len(index)), started, func() ([]byte, error) { return index, nil }) {
+			return
 		}
-		http.ServeContent(w, r, "index.html", started, bytes.NewReader(page))
+		http.ServeContent(w, r, "index.html", started, bytes.NewReader(index))
 	})
 }
 

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // compressible lists the types gzip shrinks. Fonts and images are compressed
@@ -31,17 +32,16 @@ type gzipFile struct {
 	data []byte // nil when compressing does not help
 }
 
-// negotiate returns the gzip form of a file and sets the headers that go with
-// it, or nil when the file must be sent as it is.
-func (c *gzipCache) negotiate(w http.ResponseWriter, r *http.Request, name string, size int64, read func() ([]byte, error)) []byte {
+// serve answers with the gzip form of a file. It returns false, having written
+// nothing, when the file must be sent as it is.
+func (c *gzipCache) serve(w http.ResponseWriter, r *http.Request, name string, size int64, modified time.Time, read func() ([]byte, error)) bool {
 	if size < gzipMinSize || !slices.Contains(compressible, strings.ToLower(path.Ext(name))) {
-		return nil
+		return false
 	}
-	h := w.Header()
-	h.Add("Vary", "Accept-Encoding")
+	w.Header().Add("Vary", "Accept-Encoding")
 	// Ranges count bytes of the plain file.
 	if r.Header.Get("Range") != "" || !acceptsGzip(r.Header.Values("Accept-Encoding")) {
-		return nil
+		return false
 	}
 	c.mu.Lock()
 	f := c.files[name]
@@ -64,12 +64,28 @@ func (c *gzipCache) negotiate(w http.ResponseWriter, r *http.Request, name strin
 		}
 	})
 	if f.data == nil {
-		return nil
+		return false
 	}
-	h.Set("Content-Encoding", "gzip")
-	// http.ServeContent leaves the length out of encoded responses.
-	h.Set("Content-Length", strconv.Itoa(len(f.data)))
-	return f.data
+	http.ServeContent(&gzipResponse{w, len(f.data)}, r, name, modified, bytes.NewReader(f.data))
+	return true
+}
+
+// gzipResponse adjusts the headers of http.ServeContent, which knows nothing
+// about the encoding: a range of the compressed bytes cannot be asked for, and
+// only a full answer has the encoding and its length.
+type gzipResponse struct {
+	http.ResponseWriter
+	size int
+}
+
+func (w *gzipResponse) WriteHeader(status int) {
+	h := w.Header()
+	h.Del("Accept-Ranges")
+	if status == http.StatusOK {
+		h.Set("Content-Encoding", "gzip")
+		h.Set("Content-Length", strconv.Itoa(w.size))
+	}
+	w.ResponseWriter.WriteHeader(status)
 }
 
 // acceptsGzip reports whether the Accept-Encoding values allow gzip. A name
@@ -78,11 +94,11 @@ func acceptsGzip(values []string) bool {
 	any := false
 	for _, value := range values {
 		for item := range strings.SplitSeq(value, ",") {
-			coding, params, _ := strings.Cut(item, ";")
-			quality, found := strings.CutPrefix(strings.ToLower(strings.ReplaceAll(params, " ", "")), "q=")
+			coding, params, _ := strings.Cut(strings.Join(strings.Fields(item), ""), ";")
+			quality, found := strings.CutPrefix(strings.ToLower(params), "q=")
 			q, err := strconv.ParseFloat(quality, 64)
 			allowed := !found || (err == nil && q > 0)
-			switch strings.ToLower(strings.TrimSpace(coding)) {
+			switch strings.ToLower(coding) {
 			case "gzip", "x-gzip":
 				return allowed
 			case "*":

@@ -27,3 +27,11 @@ func (s *server) touchPlacement(ctx context.Context, tx *sql.Tx, owner, channel 
 		WHERE id = ?`), owner, channel)
 	return err
 }
+
+// channelRoom returns how many more posts fit in the owner's active channels.
+func (s *server) channelRoom(ctx context.Context, tx *sql.Tx, owner, maxMessages int64) (int64, error) {
+	var room int64
+	err := tx.QueryRowContext(ctx, s.db.Rebind(channelCapacity+`SELECT CAST(COALESCE(SUM(CAST(? AS BIGINT) - occupied), 0) AS BIGINT)
+		FROM channel_capacity WHERE active = TRUE AND occupied < ?`), owner, maxMessages, maxMessages).Scan(&room)
+	return room, err
+}

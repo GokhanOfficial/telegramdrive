@@ -45,6 +45,47 @@ func (s *server) queueImportFiles(ctx context.Context, tx *sql.Tx, owner, id int
 	return err
 }
 
+// maxImportWait bounds the pause between two jobs of a failing import.
+const maxImportWait = 24 * time.Hour
+
+// rearmImports gives imports with unfinished files a new job after theirs
+// went dead, which leaves the items queued with nothing to run them. The nth
+// dead job is followed by a pause of n hours, so an import that keeps failing
+// (or crashing the process) is tried ever less often.
+func (s *server) rearmImports(ctx context.Context, now time.Time) error {
+	ids, err := s.selectIDs(ctx, `SELECT s.id FROM import_sessions s
+ WHERE s.state IN ('listening','queued','running')
+ AND EXISTS(SELECT 1 FROM import_items i WHERE i.session_id=s.id AND i.state IN ('queued','running'))
+ AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.dedupe_key=? || CAST(s.id AS TEXT) AND j.state IN ('pending','running'))
+ ORDER BY s.id`, importJob+":")
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		key := importJob + ":" + strconv.FormatInt(id, 10)
+		var dead int
+		if err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT COUNT(*) FROM jobs WHERE dedupe_key=? AND state='dead'`), key).Scan(&dead); err != nil {
+			return err
+		}
+		if dead > 0 {
+			var recent bool
+			wait := min(time.Duration(dead)*time.Hour, maxImportWait)
+			if err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT EXISTS(SELECT 1 FROM jobs WHERE dedupe_key=? AND state='dead' AND finished_at>?)`),
+				key, now.UTC().Add(-wait)).Scan(&recent); err != nil {
+				return err
+			}
+			if recent {
+				continue
+			}
+		}
+		// The job does nothing if the import is cancelled in the meantime.
+		if _, err := s.jobs.Enqueue(ctx, importJob, id, jobs.Dedupe(key)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *server) pollImports(ctx context.Context, logger *slog.Logger) {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()

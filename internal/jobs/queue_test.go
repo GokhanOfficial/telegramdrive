@@ -1266,6 +1266,22 @@ func TestPruneDonePreservesRecentAndUnsuccessfulJobs(t *testing.T) {
 				t.Errorf("job %d state %q, want %q", id, row.State, want)
 			}
 		}
+
+		if n, err := q.PruneDead(ctx, 72*time.Hour); err != nil || n != 0 {
+			t.Fatalf("pruned %d recently failed jobs, error %v", n, err)
+		}
+		clock.Advance(48 * time.Hour)
+		if n, err := q.PruneDead(ctx, 72*time.Hour); err != nil || n != 1 {
+			t.Fatalf("pruned %d failed jobs, error %v", n, err)
+		}
+		if _, err := q.Get(ctx, dead); !errors.Is(err, jobs.ErrNotFound) {
+			t.Fatalf("old failed job survived: %v", err)
+		}
+		for id, want := range map[int64]string{recent: jobs.StateDone, pending: jobs.StatePending, running: jobs.StateRunning} {
+			if row := getJob(t, q, id); row.State != want {
+				t.Errorf("job %d state %q, want %q", id, row.State, want)
+			}
+		}
 	})
 }
 

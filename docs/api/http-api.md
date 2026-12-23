@@ -46,13 +46,13 @@ the server throttles a request. A 204 response has an empty body.
 | GET, POST, DELETE `/me/accounts/qr/{id}`, `/admin/accounts/qr/{id}` | Polls the attempt, submits the two-step password or registers the account once ready, or cancels the attempt and returns 204. |
 | GET, POST `/me/channels`, `/admin/channels` | Lists channels or registers a positive bare `telegram_id`. Omit the Telegram ID to create a private channel with a Premium account belonging to the owner. Re-registering a channel refreshes verified access. |
 | PATCH `/me/channels/{id}`, `/admin/channels/{id}` | Sets `active` for future writes. Existing files stay readable through the owner's configured bots. |
-| DELETE `/me/channels/{id}`, `/admin/channels/{id}` | Removes an empty channel registration and returns 204. Returns 409 `channel_in_use` when files, unfinished uploads, or pending vault publication use the channel. The Telegram channel and its messages stay in Telegram. |
+| DELETE `/me/channels/{id}`, `/admin/channels/{id}` | Removes an empty channel registration and returns 204. Returns 409 `channel_in_use` when files or unfinished uploads use the channel. The Telegram channel and its messages stay in Telegram. |
 | POST `/me/channels/check`, `/admin/channels/check` | Verifies same-owner Telegram admin grants and returns `checked`, `granted`, `missing`, and `errors` counts. Accepts optional `account_id` and `channel_id`. |
 | POST `/admin/unlock` | Unlocks the in-memory master key with `passphrase` when restart locking is enabled. |
 | PATCH `/admin/vault` | Takes `current_passphrase` and `new_passphrase` to rewrap the same key. Channel vault messages update asynchronously. |
 | GET, PATCH `/admin/settings` | Reads runtime settings or changes a `values` map. YAML and environment overrides appear locked except for `folder-size-minutes`, where they set the editable default. |
 | GET, PUT `/admin/telegram/proxy` | Read or replace the Telegram proxy. See below for credential handling. |
-| GET `/admin/jobs` | Lists work with `state`, `cursor`, and status/error information. |
+| GET `/admin/jobs` | Lists work with `state`, `cursor`, and status/error information. Finished jobs are kept for a day, failed ones for 30 days. |
 
 `encryption_enabled`
 indicates that a vault is configured. `key_locked` indicates that the configured
@@ -205,7 +205,7 @@ Devices settings.
 | GET `/archived` | Lists visible archived nodes and their parent paths. |
 | GET `/hidden` | Lists hidden nodes and their parent paths. |
 | GET `/trash` | Lists trashed roots, original paths and scheduled purge times. |
-| POST `/trash/restore` | Restores `ids` to their original parent and returns `{nodes}`. |
+| POST `/trash/restore` | Restores `ids` to their original parent and returns `{nodes}`. Returns 409 `purging` once permanent deletion of an item has been queued or its retention has ended. |
 | POST `/trash/delete`, `/trash/empty` | Queues permanent Telegram message deletion. Delete takes `ids`. |
 
 Node listings use `{items,next_cursor,total}`. Follow the returned cursor
@@ -250,7 +250,7 @@ each top-level item.
 | --- | --- |
 | Omitted, `""` or `"fail"` | Reject collisions with `409 name_conflict`. Moving an item to its current parent remains a no-op. |
 | `"keep_both"` | Try numbered names through 1000, e.g. `report (1).pdf`, `.env (1)` or `folder (1)`. Excessive paths return `400 path_too_long`. |
-| `"replace"` | Replace a different file with a file. Directories, self-replacement and active reservations return `409 name_conflict`. Publication queues permanent deletion of the old file. A pending upload or copy keeps the old file until publication. |
+| `"replace"` | Replace a different file with a file. Moving an item to its current parent remains a no-op. Directories and active reservations return `409 name_conflict`, as does copying a file onto itself. Publication queues permanent deletion of the old file. A pending upload or copy keeps the old file until publication. |
 | `"skip"` | Move and copy only. Omit conflicting items from `nodes` and return their source IDs in `skipped`, e.g. `{"nodes":[],"skipped":["42"]}`. Empty `skipped` is omitted. |
 
 Unsupported policies return `400 invalid_request` for move and copy or
@@ -485,7 +485,9 @@ by session, chat and message. An empty window becomes `expired`. Pending work
 continues as `queued` or `running`. A session ends as `completed` if any file
 succeeded, `failed` if all failed, or `cancelled` on cancellation. Skipped
 items count toward `total` only. Unavailable destinations have an empty
-`target_path`. Imports fail if the chosen directory disappears.
+`target_path`. Imports fail if the chosen directory disappears. If the worker
+gives up on a session, the server resumes it after an hour, and after an hour
+more each further time, up to a day.
 
 Omitting `encrypt` uses the drive setting. Requesting encryption without
 a configured vault returns HTTP 409. A locked key delays encrypted work.

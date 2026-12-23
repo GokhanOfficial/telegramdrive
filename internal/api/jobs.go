@@ -228,7 +228,13 @@ func (s *server) startJobs(logger *slog.Logger) func() {
 				if _, err := s.jobs.PruneDone(ctx, 24*time.Hour); err != nil && ctx.Err() == nil {
 					logger.Error("prune completed jobs", "error", err)
 				}
+				if _, err := s.jobs.PruneDead(ctx, 30*24*time.Hour); err != nil && ctx.Err() == nil {
+					logger.Error("prune failed jobs", "error", err)
+				}
 				nextPrune = now.Add(time.Hour)
+			}
+			if err := s.rearmImports(ctx, now); err != nil && ctx.Err() == nil {
+				logger.Error("resume Telegram imports", "error", err)
 			}
 			var kinds []string
 			if interval, err := s.folderSizeInterval(ctx); err != nil {
@@ -591,7 +597,13 @@ func (s *server) purgeUpload(ctx context.Context, run *sweep, id int64) error {
 			}
 			run.channelOK(*p.Channel)
 		}
-		if _, err := s.db.ExecContext(ctx, s.db.Rebind("DELETE FROM upload_parts WHERE upload_id = ? AND part_no = ?"), id, p.No); err != nil {
+		const remove = "DELETE FROM upload_parts WHERE upload_id = ? AND part_no = ?"
+		if p.Channel != nil && p.Message != nil {
+			err = s.deletePosted(ctx, *p.Channel, remove, id, p.No)
+		} else {
+			_, err = s.db.ExecContext(ctx, s.db.Rebind(remove), id, p.No) // never posted, so never counted
+		}
+		if err != nil {
 			return err
 		}
 	}

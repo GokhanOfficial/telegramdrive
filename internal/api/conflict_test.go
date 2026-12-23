@@ -397,6 +397,18 @@ func TestConflictMove(t *testing.T) {
 		}
 		waitPurged(t, database, oldE)
 
+		// An item that already has the place and name replaces nothing.
+		for _, id := range []int64{e, photos} {
+			_, _, before, _, _, _ := conflictNodeRow(t, database, id)
+			batch = transferBody(t, h, owner, "move", []int64{id}, dst, "replace")
+			if len(batch.Nodes) != 1 || batch.Nodes[0].ID != strconv.FormatInt(id, 10) {
+				t.Fatalf("replace in place: nodes %+v", batch.Nodes)
+			}
+			if _, _, rev, parent, trashed, purging := conflictNodeRow(t, database, id); rev != before || parent == nil || *parent != dst || trashed || purging {
+				t.Fatalf("replace in place changed node %d: rev %d to %d, parent=%v trashed=%v purging=%v", id, before, rev, parent, trashed, purging)
+			}
+		}
+
 		// replace refuses dir-over-file and file-over-dir.
 		sub := addSrc("sub", "dir")
 		addDst("sub", "file")

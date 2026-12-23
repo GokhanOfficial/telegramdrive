@@ -19,7 +19,7 @@ type channelAdminChecker interface {
 	ChannelAdmin(ctx context.Context, acct tg.AccountID, channel int64) (title string, hash int64, err error)
 }
 
-var errChannelInUse = errors.New("channel is used by files, unfinished uploads or vault publication")
+var errChannelInUse = errors.New("channel is used by files or unfinished uploads")
 
 func (s *server) deleteChannel(w http.ResponseWriter, r *http.Request, u user, _ string) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -32,17 +32,16 @@ func (s *server) deleteChannel(w http.ResponseWriter, r *http.Request, u user, _
 	ctx := r.Context()
 	owner := storageOwnerFilter(r, u)
 	err = s.db.InTx(ctx, func(tx *sql.Tx) error {
-		query := "SELECT vault_sending FROM channels WHERE id = ? AND (? OR owner_user_id = ?)"
+		// A vault message whose send is unresolved does not hold the channel:
+		// like the channel's other messages, it may stay in Telegram.
+		query := "SELECT id FROM channels WHERE id = ? AND (? OR owner_user_id = ?)"
 		if s.db.Dialect == db.Postgres {
 			// Prevent concurrent inserts of references to the channel.
 			query += " FOR UPDATE"
 		}
-		var sending bool
-		if err := tx.QueryRowContext(ctx, s.db.Rebind(query), id, owner == 0, owner).Scan(&sending); err != nil {
+		var locked int64
+		if err := tx.QueryRowContext(ctx, s.db.Rebind(query), id, owner == 0, owner).Scan(&locked); err != nil {
 			return err
-		}
-		if sending {
-			return errChannelInUse
 		}
 		var inUse bool
 		if err := tx.QueryRowContext(ctx, s.db.Rebind(`SELECT
@@ -63,12 +62,32 @@ func (s *server) deleteChannel(w http.ResponseWriter, r *http.Request, u user, _
 	})
 	switch {
 	case errors.Is(err, errChannelInUse):
-		problem(w, http.StatusConflict, "channel_in_use", "Channel is used by files, unfinished uploads or vault publication")
+		problem(w, http.StatusConflict, "channel_in_use", "Channel is used by files or unfinished uploads")
 	case err != nil:
 		failed(w, r, err)
 	default:
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+// deletePosted runs a query that deletes part rows whose messages are gone
+// from the channel. message_count drops by the rows removed, in the same
+// transaction: recordPostedPart and recovery counted each of them once, and
+// so a repeated run cannot subtract a message twice.
+func (s *server) deletePosted(ctx context.Context, channel int64, query string, args ...any) error {
+	return s.db.InTx(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, s.db.Rebind(query), args...)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, s.db.Rebind(`UPDATE channels SET message_count =
+			CASE WHEN message_count > ? THEN message_count - ? ELSE 0 END WHERE id = ?`), n, n, channel)
+		return err
+	})
 }
 
 type channelAccountRef struct {

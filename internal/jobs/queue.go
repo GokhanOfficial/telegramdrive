@@ -411,13 +411,23 @@ func (q *Queue) Complete(ctx context.Context, id int64, owner string) error {
 // PruneDone removes successful jobs that finished before the retention window
 // in bounded batches so large backlogs do not hold long write locks.
 func (q *Queue) PruneDone(ctx context.Context, olderThan time.Duration) (int64, error) {
+	return q.prune(ctx, StateDone, olderThan)
+}
+
+// PruneDead removes failed jobs like PruneDone. Keep them long enough for an
+// administrator to see the failure.
+func (q *Queue) PruneDead(ctx context.Context, olderThan time.Duration) (int64, error) {
+	return q.prune(ctx, StateDead, olderThan)
+}
+
+func (q *Queue) prune(ctx context.Context, state string, olderThan time.Duration) (int64, error) {
 	cutoff := q.now().Add(-olderThan)
 	const batchSize = 1000
 	var total int64
 	for {
 		result, err := q.db.ExecContext(ctx, q.db.Rebind(`DELETE FROM jobs WHERE id IN (
-			SELECT id FROM jobs WHERE state = 'done' AND finished_at IS NOT NULL AND finished_at < ? LIMIT ?
-		)`), cutoff, batchSize)
+			SELECT id FROM jobs WHERE state = ? AND finished_at IS NOT NULL AND finished_at < ? LIMIT ?
+		)`), state, cutoff, batchSize)
 		if err != nil {
 			return total, err
 		}

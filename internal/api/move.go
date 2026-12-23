@@ -52,7 +52,7 @@ func (s *server) relocateWithConflict(ctx context.Context, tx *sql.Tx, owner, id
 	if name == "" {
 		name = n.Name
 	}
-	if target == parent && name == n.Name && (policy == "" || policy == "fail" || policy == "skip") {
+	if target == parent && name == n.Name && policy != "keep_both" {
 		return n, nil
 	}
 	path, prefix, err := s.ancestors(ctx, tx, owner, target)

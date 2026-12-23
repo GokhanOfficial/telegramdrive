@@ -124,7 +124,7 @@ func s3UploadRequest(r *http.Request, path s3Path) (uploadRequest, error) {
 		overwrite: r.Header.Get("If-None-Match") != "*"}, nil
 }
 
-func (d protocolDrive) s3Put(w http.ResponseWriter, r *http.Request, body *s3auth.Body, path s3Path, deadline func()) error {
+func (d protocolDrive) s3Put(w http.ResponseWriter, r *http.Request, body *s3auth.Body, path s3Path, progress func()) error {
 	req, err := s3UploadRequest(r, path)
 	if err != nil {
 		return err
@@ -143,7 +143,7 @@ func (d protocolDrive) s3Put(w http.ResponseWriter, r *http.Request, body *s3aut
 			return err
 		}
 	} else if r.ContentLength > 0 {
-		etag, checksums, err := d.s3StreamPut(r, body, req, deadline)
+		etag, checksums, err := d.s3StreamPut(r, body, req, progress)
 		if err != nil {
 			return err
 		}
@@ -153,13 +153,13 @@ func (d protocolDrive) s3Put(w http.ResponseWriter, r *http.Request, body *s3aut
 		}
 	} else {
 		// Unknown length: stage the body to learn its size.
-		part, err := d.s.s3Stage(r, d.owner, body, maxUploadSize, "", deadline)
+		part, err := d.s.s3Stage(r, d.owner, body, maxUploadSize, "", progress)
 		if err != nil {
 			return err
 		}
 		defer part.release()
 		req.size, req.s3ETag = part.size, hex.EncodeToString(part.md5[:])
-		if _, err := d.put(r.Context(), req, part.reader(), func() {}); err != nil {
+		if _, err := d.put(r.Context(), req, part.reader(), progress); err != nil {
 			return err
 		}
 		for name, checksum := range part.checksums {

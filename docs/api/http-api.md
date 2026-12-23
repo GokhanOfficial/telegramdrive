@@ -756,7 +756,11 @@ upload under the part cap and fits the configured aggregate spool budget.
   WebDAV share the aggregate `spool.max-bytes` limit (5 GiB by default),
   a 256 MiB free-space floor, and two concurrent staging slots. Temporary
   files are unlinked immediately and encrypted with per-file ephemeral keys.
-  The server admits up to 16 concurrent S3 requests per process. Control
+  The server admits up to 16 concurrent S3 requests per process. A transfer
+  has no total time limit, but a client that takes more than a minute to send
+  or receive 1 MiB is disconnected; a stalled upload gets a 408
+  `RequestTimeout`. Time the server spends on Telegram does not count. A
+  request that makes no progress for an hour is cancelled. Control
   XML is capped at 1 MiB. A full spool returns 507 and temporary concurrency
   or multipart metadata exhaustion returns 503.
 - Multipart supports initiation, upload and replacement of parts, paginated

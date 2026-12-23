@@ -298,6 +298,9 @@ func (s *server) provisionChannel(ctx context.Context, owner, telegramID int64) 
 			if !errors.Is(err, tg.ErrOutcomeUnknown) {
 				writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				_, _ = s.db.ExecContext(writeCtx, s.db.Rebind("DELETE FROM settings WHERE key = ?"), intent)
+				if _, paused := pauseEnd(err); paused || errors.Is(err, tg.ErrAuthRevoked) {
+					_ = s.router.Report(writeCtx, creator, err)
+				}
 				cancel()
 			}
 			return channel{}, err
@@ -436,25 +439,32 @@ func (s *server) rolloverChannels(ctx context.Context, _ *jobs.Job) error {
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	var provisionErr error
+	var run sweep
+	var unknown error
 	for _, entry := range owners {
 		for n := entry.count; n < activeChannelsPerUser; n++ {
 			_, err := s.provisionChannel(ctx, entry.owner, 0)
 			if errors.Is(err, errProvisionPending) || errors.Is(err, errNoProvisioner) {
 				break
 			}
+			if stop := stopError(ctx, err); stop != nil {
+				return stop
+			}
 			if err != nil {
-				provisionErr = errors.Join(provisionErr, err)
+				if errors.Is(err, tg.ErrOutcomeUnknown) {
+					unknown = err
+				}
+				run.fail(fmt.Errorf("channel for user %d: %w", entry.owner, err))
 				break
 			}
 		}
 	}
-	if errors.Is(provisionErr, tg.ErrOutcomeUnknown) {
+	if unknown != nil {
 		// The owner's durable intent blocks blind retries. Later runs can
 		// still provision channels for other owners.
-		return jobs.Permanent{Cause: provisionErr}
+		return jobs.Permanent{Cause: unknown}
 	}
-	return provisionErr
+	return run.result()
 }
 
 func (s *server) updateChannel(w http.ResponseWriter, r *http.Request, u user, _ string) {

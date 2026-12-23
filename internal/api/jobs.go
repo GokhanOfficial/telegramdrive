@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -39,6 +40,146 @@ var maintenanceEvery = map[string]time.Duration{
 	accountHealthJob:   time.Minute, // deduplicated against a run an hour ahead
 }
 
+const (
+	// quickRetries is how many failed runs a maintenance job retries with the
+	// queue's backoff before it settles on its schedule.
+	quickRetries = 6
+	// maxChannelFailures bounds the calls a run spends on a channel that
+	// keeps failing for a reason that does not name the channel or account.
+	maxChannelFailures = 10
+)
+
+// maintain runs a sweep that some channel may keep failing forever. After
+// quickRetries it waits for the next scheduled run instead of using up the
+// queue's attempts, so the failure stays visible on one retrying job rather
+// than on a growing list of dead ones.
+func maintain(kind string, run jobs.Handler) jobs.Handler {
+	return func(ctx context.Context, j *jobs.Job) error {
+		err := run(ctx, j)
+		if err == nil || ctx.Err() != nil || j.Attempts < quickRetries {
+			return err
+		}
+		var permanent jobs.Permanent
+		if _, paused := pauseEnd(err); paused || errors.As(err, &permanent) {
+			return err
+		}
+		return jobs.RetryAfter{At: time.Now().Add(maintenanceEvery[kind]), Cause: err}
+	}
+}
+
+// sweep collects the failures of one maintenance run. A run attempts every
+// item once and goes on past failures, so one unusable message, channel or
+// account does not hold up the others.
+type sweep struct {
+	failures int
+	err      error     // first failure that waiting for an account cannot fix
+	paused   error     // failure whose pause ends first
+	retryAt  time.Time // when that pause ends
+	broken   map[int64]bool
+	streak   map[int64]int // failures of a channel in a row
+}
+
+// fail records a failed item.
+func (r *sweep) fail(err error) {
+	r.failures++
+	at, paused := pauseEnd(err)
+	switch {
+	case !paused && r.err == nil:
+		r.err = err
+	case paused && (r.paused == nil || at.Before(r.retryAt)):
+		r.paused, r.retryAt = err, at
+	}
+}
+
+// failChannel records a failed call to a channel. An error that any other
+// call to the channel would meet as well leaves the channel out of the rest
+// of the run.
+func (r *sweep) failChannel(channel int64, err error) {
+	r.fail(err)
+	_, paused := pauseEnd(err)
+	broken := paused || errors.Is(err, tg.ErrForbidden) || errors.Is(err, tg.ErrAuthRevoked)
+	if !broken && !errors.Is(err, tg.ErrNotFound) && !errors.Is(err, tg.ErrOutcomeUnknown) {
+		if r.streak == nil {
+			r.streak = make(map[int64]int)
+		}
+		r.streak[channel]++
+		broken = r.streak[channel] >= maxChannelFailures
+	}
+	if broken {
+		if r.broken == nil {
+			r.broken = make(map[int64]bool)
+		}
+		r.broken[channel] = true
+	}
+}
+
+func (r *sweep) channelOK(channel int64) { delete(r.streak, channel) }
+
+// result is the run's outcome for the job queue. Pauses decide when to retry
+// only if nothing else failed.
+func (r *sweep) result() error {
+	switch {
+	case r.failures == 0:
+		return nil
+	case r.err != nil:
+		return fmt.Errorf("%d failed, first: %w", r.failures, r.err)
+	default:
+		return jobs.RetryAfter{At: r.retryAt, Cause: fmt.Errorf("%d waiting for an account: %w", r.failures, r.paused)}
+	}
+}
+
+// pauseEnd reports when err says the operation can be tried again.
+func pauseEnd(err error) (time.Time, bool) {
+	var after jobs.RetryAfter
+	var unavailable accounts.ErrNoAccount
+	var flood tg.FloodWait
+	switch {
+	case errors.As(err, &after):
+		return after.At, true
+	case errors.As(err, &unavailable) && !unavailable.RetryAt.IsZero():
+		return unavailable.RetryAt, true
+	case errors.As(err, &flood):
+		return time.Now().Add(flood.RetryDelay()), true
+	}
+	return time.Time{}, false
+}
+
+// fatalError marks a failure, usually of the database, that concerns every
+// item of a run and not just the current one.
+type fatalError struct{ error }
+
+func (e fatalError) Unwrap() error { return e.error }
+
+// stopError returns the error that must end a run after an item returned
+// err, or nil if the run may go on.
+func stopError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err() // shutdown or a lost lease
+	}
+	var fatal fatalError
+	if errors.As(err, &fatal) {
+		return err
+	}
+	return nil
+}
+
+func (s *server) selectIDs(ctx context.Context, query string, args ...any) ([]int64, error) {
+	rows, err := s.db.QueryContext(ctx, s.db.Rebind(query), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // captionsDirty reports whether caption sync has a part to edit.
 func (s *server) captionsDirty(ctx context.Context) (bool, error) {
 	var dirty bool
@@ -63,8 +204,16 @@ func (s *server) startJobs(logger *slog.Logger) func() {
 	go func() {
 		defer running.Done()
 		jobs.Run(ctx, s.jobs, map[string]jobs.Handler{
-			folderSizeJob: s.refreshFolderSizes,
-			captionJob:    s.syncCaptions, expiredUploadJob: s.expireUploads, accountHealthJob: s.checkAccounts, trashPurgeJob: s.purgeTrash, vaultPublishJob: s.publishVaults, copyJob: s.runCopy, dbBackupJob: s.backup, finalizeUploadJob: s.finalizeReadyUpload, channelRolloverJob: s.rolloverChannels,
+			captionJob:         maintain(captionJob, s.syncCaptions),
+			expiredUploadJob:   maintain(expiredUploadJob, s.expireUploads),
+			trashPurgeJob:      maintain(trashPurgeJob, s.purgeTrash),
+			vaultPublishJob:    maintain(vaultPublishJob, s.publishVaults),
+			channelRolloverJob: maintain(channelRolloverJob, s.rolloverChannels),
+			folderSizeJob:      s.refreshFolderSizes,
+			accountHealthJob:   s.checkAccounts,
+			dbBackupJob:        s.backup,
+			copyJob:            s.runCopy,
+			finalizeUploadJob:  s.finalizeReadyUpload,
 		}, jobs.WorkerOpts{Concurrency: 2, Logger: logger})
 	}()
 	go func() {
@@ -144,17 +293,30 @@ type captionTarget struct {
 	meta          caption.Meta
 }
 
-const nextCaptionQuery = `SELECT n.id, p.channel_id, c.telegram_id, p.message_id, p.account_id,
+// captionQuery selects the next out-of-date part after a (node, part) cursor,
+// leaving out the given number of channels.
+func captionQuery(broken int) string {
+	query := `SELECT n.id, p.channel_id, c.telegram_id, p.message_id, p.account_id,
 		n.caption_rev, u.username, n.uid, p.part_no, (SELECT COUNT(*) FROM file_parts p2 WHERE p2.node_id = n.id),
 		p.plain_offset, n.size, n.modified_at, p.part_hash, COALESCE(n.content_hash, ''), n.encrypted,
 		n.is_starred, n.is_archived, n.is_hidden
 		FROM file_parts p JOIN nodes n ON p.node_id = n.id JOIN users u ON u.id = n.user_id
 		JOIN channels c ON c.id = p.channel_id AND c.owner_user_id = n.user_id
-		WHERE p.caption_rev_applied < n.caption_rev AND n.trashed_at IS NULL ORDER BY p.node_id, p.part_no LIMIT 1`
+		WHERE p.caption_rev_applied < n.caption_rev AND n.trashed_at IS NULL AND (p.node_id, p.part_no) > (?, ?)`
+	if broken > 0 {
+		query += " AND p.channel_id NOT IN (?" + strings.Repeat(",?", broken-1) + ")"
+	}
+	return query + " ORDER BY p.node_id, p.part_no LIMIT 1"
+}
 
-func (s *server) nextCaption(ctx context.Context) (captionTarget, error) {
+// nextCaption returns the next part to edit after the last one attempted.
+func (s *server) nextCaption(ctx context.Context, last captionTarget, broken map[int64]bool) (captionTarget, error) {
+	args := []any{last.node, last.meta.Part}
+	for channel := range broken {
+		args = append(args, channel)
+	}
 	var target captionTarget
-	err := s.db.QueryRowContext(ctx, nextCaptionQuery).
+	err := s.db.QueryRowContext(ctx, s.db.Rebind(captionQuery(len(broken))), args...).
 		Scan(&target.node, &target.channel, &target.ref.Channel, &target.ref.MessageID, &target.account,
 			&target.revision, &target.meta.User, &target.meta.ID, &target.meta.Part, &target.meta.Parts,
 			&target.meta.Offset, &target.meta.Size, newTimeUnix(&target.meta.MTime), &target.meta.PartHash,
@@ -175,62 +337,103 @@ func (t unixTime) Scan(v any) error {
 }
 
 func (s *server) syncCaptions(ctx context.Context, _ *jobs.Job) error {
+	var run sweep
+	var target captionTarget
 	for {
-		target, err := s.nextCaption(ctx)
+		var err error
+		target, err = s.nextCaption(ctx, target, run.broken)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			return run.result()
 		}
 		if err != nil {
 			return err
 		}
-		var parent *int64
-		var name string
-		var owner int64
-		if err := s.db.QueryRowContext(ctx, s.db.Rebind("SELECT parent_id, name, user_id FROM nodes WHERE id = ?"), target.node).
-			Scan(&parent, &name, &owner); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
+		encoded, err := s.targetCaption(ctx, target)
+		if errors.Is(err, sql.ErrNoRows) {
+			// The file or one of its folders is gone or in the trash.
+			run.fail(fmt.Errorf("caption of node %d: folder path: %w", target.node, err))
+			continue
+		}
+		if errors.Is(err, caption.ErrPathTooLong) || errors.Is(err, caption.ErrMetaInvalid) ||
+			errors.Is(err, caption.ErrPathInvalid) || errors.Is(err, caption.ErrNameInvalid) {
+			slog.Warn("caption sync: skipping unencodable part", "node_id", target.node, "part_no", target.meta.Part, "err", err)
+			if err := s.captionApplied(ctx, target); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err // settings, database or a locked master key
+		}
+		// Message ids are channel-wide, so "not found" from one account holds
+		// against accounts without access. An account that failed for another
+		// reason might still have reached the message: ask again later.
+		var missing, unanswered bool
+		err = s.withChannelAccount(ctx, target.channel, target.account, false, func(account tg.AccountID) error {
+			err := s.storage.EditCaption(ctx, account, target.ref, encoded)
+			if errors.Is(err, tg.ErrNotFound) {
+				missing = true
+			} else if !errors.Is(err, tg.ErrForbidden) {
+				unanswered = true
 			}
 			return err
+		})
+		if stop := stopError(ctx, err); stop != nil {
+			return stop
 		}
-		parentID := int64(0)
-		if parent != nil {
-			parentID = *parent
+		switch {
+		case err == nil:
+			run.channelOK(target.channel)
+		case missing && !unanswered:
+			slog.Warn("caption sync: message is gone, its caption cannot be updated",
+				"node_id", target.node, "part_no", target.meta.Part, "channel_id", target.channel, "message_id", target.ref.MessageID)
+			run.channelOK(target.channel)
+		case missing:
+			// The channel itself still answers: keep syncing its other parts.
+			run.fail(err)
+			continue
+		default:
+			run.failChannel(target.channel, err)
+			continue
 		}
-		_, path, err := s.ancestors(ctx, s.db, owner, parentID)
-		if err != nil {
-			return err
-		}
-		target.meta.Path = path + "/" + name
-		encoded, err := s.encodeCaption(ctx, target.meta)
-		if err != nil {
-			if errors.Is(err, caption.ErrPathTooLong) || errors.Is(err, caption.ErrMetaInvalid) ||
-				errors.Is(err, caption.ErrPathInvalid) || errors.Is(err, caption.ErrNameInvalid) {
-				slog.Warn("caption sync: skipping unencodable part", "node_id", target.node, "part_no", target.meta.Part, "err", err)
-				if _, uerr := s.db.ExecContext(ctx, s.db.Rebind(`UPDATE file_parts SET caption_rev_applied = ?
-					WHERE node_id = ? AND part_no = ? AND caption_rev_applied < ?`), target.revision, target.node, target.meta.Part, target.revision); uerr != nil {
-					return uerr
-				}
-				continue
-			}
-			return err
-		}
-		if err := s.withChannelAccount(ctx, target.channel, target.account, false, func(account tg.AccountID) error {
-			return s.storage.EditCaption(ctx, account, target.ref, encoded)
-		}); err != nil {
-			return err
-		}
-		if _, err := s.db.ExecContext(ctx, s.db.Rebind(`UPDATE file_parts SET caption_rev_applied = ?
-			WHERE node_id = ? AND part_no = ? AND caption_rev_applied < ?`), target.revision, target.node, target.meta.Part, target.revision); err != nil {
+		if err := s.captionApplied(ctx, target); err != nil {
 			return err
 		}
 	}
 }
 
+// targetCaption encodes the caption target's message should have.
+func (s *server) targetCaption(ctx context.Context, target captionTarget) (string, error) {
+	var parent, owner int64
+	var name string
+	if err := s.db.QueryRowContext(ctx, s.db.Rebind("SELECT COALESCE(parent_id, 0), name, user_id FROM nodes WHERE id = ?"), target.node).
+		Scan(&parent, &name, &owner); err != nil {
+		return "", err
+	}
+	_, path, err := s.ancestors(ctx, s.db, owner, parent)
+	if err != nil {
+		return "", err
+	}
+	target.meta.Path = path + "/" + name
+	return s.encodeCaption(ctx, target.meta)
+}
+
+// captionApplied records that target's revision needs no further edit.
+func (s *server) captionApplied(ctx context.Context, target captionTarget) error {
+	_, err := s.db.ExecContext(ctx, s.db.Rebind(`UPDATE file_parts SET caption_rev_applied = ?
+		WHERE node_id = ? AND part_no = ? AND caption_rev_applied < ?`), target.revision, target.node, target.meta.Part, target.revision)
+	return err
+}
+
+// withChannelAccount makes call with the channel's accounts in turn until one
+// succeeds. If all fail, a pause outweighs other errors: the FloodWait of an
+// account paused just now, or, when the rest have no access, an
+// accounts.ErrNoAccount with the end of an earlier pause. Otherwise the last
+// account's error is returned.
 func (s *server) withChannelAccount(ctx context.Context, channel int64, fallback *int64, botsOnly bool, call func(tg.AccountID) error) error {
 	ids, err := s.channelAccounts(ctx, channel, fallback, botsOnly)
 	if err != nil {
-		return err
+		return fatalError{err}
 	}
 	err = tg.ErrForbidden
 	for _, account := range ids {
@@ -244,10 +447,33 @@ func (s *server) withChannelAccount(ctx context.Context, channel int64, fallback
 			err = callErr
 		}
 		if errors.As(callErr, &flood) || errors.Is(callErr, tg.ErrAuthRevoked) {
-			_ = s.router.Report(ctx, int64(account), callErr)
+			if reportErr := s.router.Report(ctx, int64(account), callErr); reportErr != nil {
+				// Without the recorded pause the account could be called early.
+				return fatalError{errors.Join(callErr, reportErr)}
+			}
+		}
+		if stopError(ctx, callErr) != nil {
+			return callErr
 		}
 	}
-	return err
+	if !errors.Is(err, tg.ErrForbidden) && !errors.Is(err, tg.ErrAuthRevoked) {
+		return err
+	}
+	var until time.Time
+	pauseErr := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT a.paused_until FROM accounts a
+		JOIN account_channels ac ON ac.account_id = a.id
+		JOIN channels c ON c.id = ac.channel_id AND c.owner_user_id = a.owner_user_id
+		WHERE c.id = ? AND ac.is_admin = TRUE AND a.enabled = TRUE
+		AND (a.kind = 'bot' OR (? = FALSE AND a.is_premium = TRUE)) AND a.paused_until > ?
+		ORDER BY a.paused_until LIMIT 1`), channel, botsOnly, time.Now().UTC()).Scan(&until)
+	switch {
+	case pauseErr == nil:
+		return fmt.Errorf("%w: %w", err, accounts.ErrNoAccount{RetryAt: until})
+	case errors.Is(pauseErr, sql.ErrNoRows):
+		return err
+	default:
+		return fatalError{pauseErr}
+	}
 }
 
 func (s *server) cancelUpload(w http.ResponseWriter, r *http.Request, auth user, _ string) {
@@ -298,39 +524,39 @@ func (s *server) expireUploads(ctx context.Context, _ *jobs.Job) error {
 	}); err != nil {
 		return err
 	}
+	var run sweep
 	var cursor int64
-	var retry error
 	for {
 		var id int64
 		err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT id FROM upload_sessions
 			WHERE id > ? AND (state = 'cancelled' OR (state = 'uploading' AND expires_at <= ?))
 			ORDER BY id LIMIT 1`), cursor, now).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
-			return retry
+			return run.result()
 		}
 		if err != nil {
-			return errors.Join(retry, err)
+			return err
 		}
 		cursor = id
 		release, err := s.lockUpload(ctx, id, false)
-		if err == nil && release != nil {
-			err = s.purgeUpload(ctx, id)
-			release()
-		}
 		if err != nil {
-			// Keep the first error for visibility and move on to later sessions.
-			// A retryable pause should still control the maintenance schedule.
-			err = retryAccountJob(err)
-			var flood tg.FloodWait
-			var after jobs.RetryAfter
-			if retry == nil || errors.As(err, &flood) || errors.As(err, &after) {
-				retry = err
-			}
+			return err
+		}
+		if release == nil {
+			continue
+		}
+		err = s.purgeUpload(ctx, &run, id)
+		release()
+		if err != nil {
+			return err
 		}
 	}
 }
 
-func (s *server) purgeUpload(ctx context.Context, id int64) error {
+// purgeUpload deletes the posts of an abandoned upload, then the upload. It
+// records failed posts in run, keeps their rows for a later run, and returns
+// only errors that must end the run.
+func (s *server) purgeUpload(ctx context.Context, run *sweep, id int64) error {
 	var u upload
 	u.ID = id
 	err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT uid, state, user_id FROM upload_sessions WHERE id = ?`), id).Scan(&u.UID, &u.State, &u.Owner)
@@ -344,20 +570,30 @@ func (s *server) purgeUpload(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
-	var pending error
+	pending := false
 	for _, p := range parts {
 		if p.Channel != nil && (p.Message != nil || p.Sending) {
-			if err := s.deleteUploadPost(ctx, u, &p); err != nil {
-				pending = errors.Join(pending, retryAccountJob(err))
+			if run.broken[*p.Channel] {
+				pending = true
 				continue
 			}
+			err := s.deleteUploadPost(ctx, u, &p)
+			if stop := stopError(ctx, err); stop != nil {
+				return stop
+			}
+			if err != nil {
+				run.failChannel(*p.Channel, err)
+				pending = true
+				continue
+			}
+			run.channelOK(*p.Channel)
 		}
 		if _, err := s.db.ExecContext(ctx, s.db.Rebind("DELETE FROM upload_parts WHERE upload_id = ? AND part_no = ?"), id, p.No); err != nil {
-			return errors.Join(pending, err)
+			return err
 		}
 	}
-	if pending != nil {
-		return pending
+	if pending {
+		return nil
 	}
 	_, err = s.db.ExecContext(ctx, s.db.Rebind("DELETE FROM upload_sessions WHERE id = ?"), id)
 	return err

@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -220,9 +222,9 @@ func (s *server) schedulePurge(w http.ResponseWriter, r *http.Request, auth user
 
 func (s *server) purgingQuery() string {
 	if s.db.Dialect == db.SQLite {
-		return "SELECT id, user_id FROM nodes WHERE purging = 1 ORDER BY id LIMIT 1"
+		return "SELECT id, user_id FROM nodes WHERE purging = 1 AND id > ? ORDER BY id LIMIT 1"
 	}
-	return "SELECT id, user_id FROM nodes WHERE purging = TRUE ORDER BY id LIMIT 1"
+	return "SELECT id, user_id FROM nodes WHERE purging = TRUE AND id > $1 ORDER BY id LIMIT 1"
 }
 
 func (s *server) purgeTrash(ctx context.Context, _ *jobs.Job) error {
@@ -235,39 +237,32 @@ func (s *server) purgeTrash(ctx context.Context, _ *jobs.Job) error {
 		AND (trash_root_id = id OR trash_root_id IS NULL)`), time.Now().UTC().Add(-retention)); err != nil {
 		return err
 	}
+	var run sweep
+	var cursor int64
 	for {
 		var id, owner int64
-		err := s.db.QueryRowContext(ctx, s.purgingQuery()).Scan(&id, &owner)
+		err := s.db.QueryRowContext(ctx, s.purgingQuery(), cursor).Scan(&id, &owner)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			return run.result()
 		}
 		if err != nil {
 			return err
 		}
-		if err := s.purgeTree(ctx, owner, id); err != nil {
+		cursor = id
+		if err := s.purgeTree(ctx, &run, owner, id); err != nil {
 			return err
 		}
 	}
 }
 
-func (s *server) purgeTree(ctx context.Context, owner, root int64) error {
-	rows, err := s.db.QueryContext(ctx, s.db.Rebind(subtree+"SELECT id FROM subtree ORDER BY LENGTH(suffix) DESC, id DESC"), root, owner, owner)
+// purgeTree deletes the subtree's messages, then its nodes. A part's row goes
+// only once Telegram has deleted its message, and the nodes only once all
+// parts are gone, so a root that could not be finished keeps exactly the work
+// that is left. Failures are recorded in run; purgeTree returns only errors
+// that must end the run.
+func (s *server) purgeTree(ctx context.Context, run *sweep, owner, root int64) error {
+	ids, err := s.selectIDs(ctx, subtree+"SELECT id FROM subtree ORDER BY LENGTH(suffix) DESC, id DESC", root, owner, owner)
 	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return err
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if err := rows.Close(); err != nil {
 		return err
 	}
 	type deletion struct {
@@ -287,7 +282,8 @@ func (s *server) purgeTree(ctx context.Context, owner, root int64) error {
 			return err
 		}
 		if copying {
-			return jobs.RetryAfter{At: time.Now().Add(time.Minute), Cause: errors.New("copy of trashed file is still pending")}
+			run.fail(jobs.RetryAfter{At: time.Now().Add(time.Minute), Cause: errors.New("copy of trashed file is still pending")})
+			return nil
 		}
 		// Resolve an eligible account once per deletion group below. Validate
 		// channel ownership before making any Telegram calls.
@@ -309,8 +305,8 @@ func (s *server) purgeTree(ctx context.Context, owner, root int64) error {
 				return err
 			}
 			if !owned {
-				parts.Close()
-				return tg.ErrForbidden
+				run.fail(fmt.Errorf("purge of node %d: %w: channel of another user", root, tg.ErrForbidden))
+				return parts.Close()
 			}
 			g := groups[channel]
 			if g == nil {
@@ -327,22 +323,41 @@ func (s *server) purgeTree(ctx context.Context, owner, root int64) error {
 			return err
 		}
 	}
+	complete := true
 	for channel, g := range groups {
-		for start := 0; start < len(g.ids); start += tg.MaxDeleteIDs {
-			messageIDs := g.ids[start:min(len(g.ids), start+tg.MaxDeleteIDs)]
-			if err := s.withChannelAccount(ctx, channel, g.account, false, func(acct tg.AccountID) error {
-				return s.storage.DeleteMessages(ctx, acct, g.telegram, messageIDs)
-			}); err != nil {
+		for messages := range slices.Chunk(g.ids, tg.MaxDeleteIDs) {
+			if run.broken[channel] {
+				complete = false
+				break
+			}
+			err := s.withChannelAccount(ctx, channel, g.account, false, func(acct tg.AccountID) error {
+				return s.storage.DeleteMessages(ctx, acct, g.telegram, messages)
+			})
+			if stop := stopError(ctx, err); stop != nil {
+				return stop
+			}
+			if err != nil {
+				run.failChannel(channel, fmt.Errorf("purge of node %d: %w", root, err))
+				complete = false
+				continue
+			}
+			run.channelOK(channel)
+			args := []any{channel}
+			for _, id := range messages {
+				args = append(args, id)
+			}
+			if _, err := s.db.ExecContext(ctx, s.db.Rebind("DELETE FROM file_parts WHERE channel_id = ? AND message_id IN (?"+
+				strings.Repeat(",?", len(messages)-1)+")"), args...); err != nil {
 				return err
 			}
 		}
 	}
+	if !complete {
+		return nil
+	}
 	for start := 0; start < len(ids); start += batch {
 		in, args := purgeBatch(ids[start:min(len(ids), start+batch)])
 		if err := s.db.InTx(ctx, func(tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, s.db.Rebind("DELETE FROM file_parts WHERE node_id IN "+in), args...); err != nil {
-				return err
-			}
 			if _, err := tx.ExecContext(ctx, s.db.Rebind("UPDATE upload_sessions SET state = 'cancelled' WHERE state = 'uploading' AND parent_id IN "+in), args...); err != nil {
 				return err
 			}

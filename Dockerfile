@@ -12,11 +12,19 @@
 # `//go:embed` directive in the web package picks it up. Without web/ the stage
 # produces an empty web/dist and the Go build is unaffected.
 #
-# Both build stages run on the build machine's platform ($BUILDPLATFORM) and
-# Go cross-compiles for $TARGETPLATFORM, so multi-arch images need no QEMU.
+# pg_dump: automatic PostgreSQL backups need it. The `pgclient` stage installs
+# Alpine's signed postgresql client for the target architecture and keeps only
+# pg_dump, the musl loader and the libraries it links. Its major must be at
+# least the server's, and its archives must restore with the server's own
+# pg_restore, so it follows the postgres image in deploy/docker-compose.yml.
+#
+# All build stages run on the build machine's platform ($BUILDPLATFORM): Go
+# cross-compiles and apk only unpacks, so multi-arch images need no QEMU.
 
 ARG GO_VERSION=1.27.4
 ARG NODE_VERSION=22
+ARG ALPINE_VERSION=3.24
+ARG PG_MAJOR=17
 
 # --- web UI (optional) --------------------------------------------------------
 FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-alpine AS web
@@ -46,8 +54,29 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
       -o /out/telegramdrive ./cmd/telegramdrive \
  && mkdir -p /out/data
 
+# --- pg_dump ------------------------------------------------------------------
+FROM --platform=$BUILDPLATFORM alpine:${ALPINE_VERSION} AS pgclient
+ARG TARGETARCH
+ARG PG_MAJOR
+# --no-scripts: nothing of the target architecture is executed here.
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+      amd64) arch=x86_64 ;; \
+      arm64) arch=aarch64 ;; \
+      *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    apk add --root /target --initdb --arch "$arch" --keys-dir "/usr/share/apk/keys/$arch" \
+      --repositories-file /etc/apk/repositories --no-cache --no-scripts "postgresql${PG_MAJOR}-client"; \
+    mkdir -p /out/lib /out/usr/lib /out/usr/bin; \
+    cp "/target/lib/ld-musl-$arch.so.1" /out/lib/; \
+    for lib in libpq.so.5 libssl.so.3 libcrypto.so.3 libz.so.1 liblz4.so.1 libzstd.so.1; do \
+      cp -L "/target/usr/lib/$lib" /out/usr/lib/; \
+    done; \
+    cp "/target/usr/libexec/postgresql${PG_MAJOR}/pg_dump" /out/usr/bin/
+
 # --- runtime ------------------------------------------------------------------
 FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=pgclient /out/ /
 COPY --from=build /out/telegramdrive /telegramdrive
 COPY --from=build --chown=65532:65532 /out/data /data
 WORKDIR /data

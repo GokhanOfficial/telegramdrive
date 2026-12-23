@@ -485,7 +485,9 @@ by session, chat and message. An empty window becomes `expired`. Pending work
 continues as `queued` or `running`. A session ends as `completed` if any file
 succeeded, `failed` if all failed, or `cancelled` on cancellation. Skipped
 items count toward `total` only. Unavailable destinations have an empty
-`target_path`. Imports fail if the chosen directory disappears.
+`target_path`. Imports fail if the chosen directory disappears. If the worker
+gives up on a session, the server resumes it after an hour, and after an hour
+more each further time, up to a day.
 
 Omitting `encrypt` uses the drive setting. Requesting encryption without
 a configured vault returns HTTP 409. A locked key delays encrypted work.

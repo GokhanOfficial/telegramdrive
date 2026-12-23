@@ -230,6 +230,9 @@ func (s *server) startJobs(logger *slog.Logger) func() {
 				}
 				nextPrune = now.Add(time.Hour)
 			}
+			if err := s.rearmImports(ctx, now); err != nil && ctx.Err() == nil {
+				logger.Error("resume Telegram imports", "error", err)
+			}
 			var kinds []string
 			if interval, err := s.folderSizeInterval(ctx); err != nil {
 				if ctx.Err() == nil {

@@ -127,7 +127,7 @@ Renames, moves, file flag changes and restores from the trash bump `caption_rev`
 - **Auth:** Ory Kratos is the only identity and browser-session system.
   - The login page runs the Kratos browser flows as JSON, either on a central Kratos (CORS) or under `/_auth/`, where the server forwards an allowlist of self-service calls to the bundled Kratos. Registration is not on that list: accounts come from invitation links.
   - Every protected request sends its cookie to `/sessions/whoami`. Only an active session counts. Answers are cached for 20 seconds under the SHA-256 of the cookie, and logout drops the entry at once.
-  - An identity seen for the first time takes over the user it had before Kratos, in one transaction: by `metadata_public.legacy_casdoor_id`, then by verified email. Otherwise it gets a new user. `telegramdrive admin link-user` covers everything else.
+  - An identity seen for the first time takes over the user it had before Kratos, in one transaction, by verified email. Otherwise it gets a new user. `telegramdrive admin link-user` covers everything else.
   - The role follows the identity on every request and fails closed (`ADMIN_ROLE_NAME`, `ADMIN_EMAILS`).
   - Mutations need `X-TGD-CSRF: 1` and a same-origin `Origin`. WebDAV (application passwords), S3 (SigV4) and signed links keep their own credentials.
 

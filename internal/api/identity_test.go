@@ -109,7 +109,7 @@ func TestAdministratorsFailClosed(t *testing.T) {
 			k.AdminEmails = "Listed@example.com, unverified@example.com"
 		})
 		// The former local role grants nothing.
-		legacyAccount(t, database, "former", "admin", "legacy-former", "")
+		legacyAccount(t, database, "former", "admin", "legacy-former", "former@example.com")
 		for name, test := range map[string]struct {
 			identity kratostest.Identity
 			admin    bool
@@ -122,7 +122,7 @@ func TestAdministratorsFailClosed(t *testing.T) {
 			"role list":         {kratostest.Identity{Username: "f", Metadata: map[string]any{"role": []string{"drive-admin"}}}, false},
 			"empty role":        {kratostest.Identity{Username: "g", Metadata: map[string]any{"role": ""}}, false},
 			"unverified listed": {kratostest.Identity{Username: "h", Email: "unverified@example.com"}, false},
-			"former admin":      {kratostest.Identity{Username: "i", Metadata: map[string]any{"legacy_casdoor_id": "legacy-former"}}, false},
+			"former admin":      {kratostest.Identity{Username: "i", Email: "former@example.com", Verified: true}, false},
 		} {
 			cookie := server.SignIn(server.AddIdentity(test.identity))
 			status, code := 403, "forbidden"
@@ -156,7 +156,7 @@ func TestRoleFollowsTheIdentity(t *testing.T) {
 func TestExistingAccountsAreLinkedOnce(t *testing.T) {
 	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
 		handler, server := kratosAPI(t, database, nil)
-		byID := legacyAccount(t, database, "by-id", "admin", "legacy-1", "old@example.com")
+		owner := legacyAccount(t, database, "owner", "admin", "legacy-1", "owner@example.com")
 		byEmail := legacyAccount(t, database, "by-email", "user", "legacy-2", "Friend@Example.com")
 		local := legacyAccount(t, database, "local", "user", "", "")
 		legacyAccount(t, database, "twin-1", "user", "legacy-3", "twin@example.com")
@@ -167,13 +167,12 @@ func TestExistingAccountsAreLinkedOnce(t *testing.T) {
 			cookie := server.SignIn(server.AddIdentity(i))
 			return meOf(t, handler, cookie), cookie
 		}
-		// The recorded ID wins over an email that belongs to someone else.
-		me, cookie := signInAs(kratostest.Identity{Username: "renamed", Email: "friend@example.com", Verified: true,
-			Metadata: map[string]any{"role": "admin", "legacy_casdoor_id": "legacy-1"}})
-		if me.ID != byID || me.Username != "by-id" || me.Role != "admin" {
-			t.Fatalf("legacy ID linked to %+v, want user %s", me, byID)
+		me, cookie := signInAs(kratostest.Identity{Username: "renamed", Email: "owner@example.com", Verified: true,
+			Metadata: map[string]any{"role": "admin"}})
+		if me.ID != owner || me.Username != "owner" || me.Role != "admin" {
+			t.Fatalf("linked to %+v, want user %s", me, owner)
 		}
-		if out := phase1Request(t, handler, cookie, "GET", "/api/nodes/0/children", "", 200, ""); !strings.Contains(out.Body.String(), "files of by-id") {
+		if out := phase1Request(t, handler, cookie, "GET", "/api/nodes/0/children", "", 200, ""); !strings.Contains(out.Body.String(), "files of owner") {
 			t.Fatalf("files are gone: %s", out.Body)
 		}
 		// Unverified addresses are only a claim.
@@ -184,8 +183,7 @@ func TestExistingAccountsAreLinkedOnce(t *testing.T) {
 			t.Fatalf("verified email linked to %+v, want user %s", me, byEmail)
 		}
 		// The account is taken now; a second claim gets its own.
-		if me, _ := signInAs(kratostest.Identity{Username: "late", Email: "friend@example.com", Verified: true,
-			Metadata: map[string]any{"legacy_casdoor_id": "legacy-1"}}); me.ID == byID || me.ID == byEmail {
+		if me, _ := signInAs(kratostest.Identity{Username: "late", Email: "friend@example.com", Verified: true}); me.ID == byEmail {
 			t.Fatalf("linked twice: %+v", me)
 		}
 		// Usernames are chosen by people, so they never link.
@@ -208,9 +206,9 @@ func TestExistingAccountsAreLinkedOnce(t *testing.T) {
 func TestParallelFirstRequestsShareOneAccount(t *testing.T) {
 	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
 		handler, server := kratosAPI(t, database, nil)
-		linked := server.AddIdentity(kratostest.Identity{Username: "a", Metadata: map[string]any{"legacy_casdoor_id": "legacy-1"}})
+		linked := server.AddIdentity(kratostest.Identity{Username: "a", Email: "old@example.com", Verified: true})
 		fresh := server.AddIdentity(testIdentity("fresh", "user"))
-		want := legacyAccount(t, database, "old", "user", "legacy-1", "")
+		want := legacyAccount(t, database, "old", "user", "legacy-1", "old@example.com")
 		var mu sync.Mutex
 		ids := map[string]map[string]bool{linked: {}, fresh: {}}
 		var wg sync.WaitGroup

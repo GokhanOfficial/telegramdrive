@@ -170,9 +170,8 @@ credentials stay with their users. Everyone signs in again.
 3. Set `TD_PUBLIC_URL`, or the central Kratos variables above, copy the new
    `docker-compose.yml` and `kratos/`, and start the stack.
 4. Connect the accounts:
-   - Users of the former OIDC sign-in are matched on their first sign-in: by
-     `metadata_public.legacy_casdoor_id`, which holds the old OIDC subject, or
-     by the same verified email address.
+   - Users of the former OIDC sign-in are matched on their first sign-in by the
+     same verified email address.
    - Local password users need one command each. Create the account, then link
      the identity ID it prints:
 

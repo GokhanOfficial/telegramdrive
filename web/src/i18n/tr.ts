@@ -76,6 +76,7 @@ export const tr: Messages = {
     items_one: "{{count}} öğe",
     items_other: "{{count}} öğe",
     share: "%{{percent}}",
+    shareTiny: "<%1",
     cat: {
       photos: "Fotoğraflar",
       videos: "Videolar",
@@ -209,7 +210,7 @@ export const tr: Messages = {
     encTitle: "Dosyalarınızı koruyun",
     encLead: "Dosya içeriklerinin Telegram'a gitmeden önce şifrelenip şifrelenmeyeceğini seçin. Bu seçim sonradan değiştirilemez.",
     encOn: "Parola ifadesiyle şifrele",
-    encOnBody: "Telegram yalnızca şifreli veriyi saklar. Sunucu her yeniden başlatmada parola ifadesini ister.",
+    encOnBody: "Telegram yalnızca şifreli veriyi saklar. Başka bir sunucuda kurtarmak için parola ifadesi gerekir.",
     encOff: "Şifrelemeden sakla",
     encOffBody: "Kanala erişimi olan herkes dosyalarınızı okuyabilir.",
     passphraseWarn: "Bu parola ifadesi olmadan dosyalarınız kurtarılamaz. Sıfırlama yolu yoktur.",
@@ -1172,6 +1173,14 @@ export const tr: Messages = {
     locked: "Kilitli",
     unlocked: "Kilit açık",
     unlockedNow: "Şifreli dosyalar okunup yazılabiliyor.",
+    keyTitle: "Sunucudaki anahtar",
+    key: { off: "Korunmuyor", on: "Korunuyor", leftover: "Anahtar dosyası hâlâ diskte" },
+    keyBody: {
+      off: "Anahtar, sunucu kendi başına açılabilsin diye veri klasöründe şifrelenmeden durur. Bu klasörü veya bir yedeğini, ayrıca kanalları okuyabilen herkes dosyaların şifresini çözebilir.",
+      on: "Sunucu anahtarı yalnızca parola ifadesiyle şifrelenmiş olarak saklar ve her yeniden başlatmada parola ifadesini ister.",
+      leftover: "Sunucu her yeniden başlatmada parola ifadesini ister, ancak eski şifrelenmemiş anahtar dosyası hâlâ yerinde. İşlemi tamamlamak için dosyayı silin.",
+    },
+    keySteps: "Anahtar nasıl korunur?",
     disabled: "Bu drive şifreleme kullanmıyor; yönetilecek bir parola ifadesi yok.",
   },
   jobs: {

@@ -49,6 +49,7 @@ the server throttles a request. A 204 response has an empty body.
 | DELETE `/me/channels/{id}`, `/admin/channels/{id}` | Removes an empty channel registration and returns 204. Returns 409 `channel_in_use` when files or unfinished uploads use the channel. The Telegram channel and its messages stay in Telegram. |
 | POST `/me/channels/check`, `/admin/channels/check` | Verifies same-owner Telegram admin grants and returns `checked`, `granted`, `missing`, and `errors` counts. Accepts optional `account_id` and `channel_id`. |
 | POST `/admin/unlock` | Unlocks the in-memory master key with `passphrase` when restart locking is enabled. |
+| GET `/admin/vault` | Returns `{require_unlock,key_file_present}`: whether the server needs the passphrase after a restart, and whether an unencrypted master key file exists on its disk. |
 | PATCH `/admin/vault` | Takes `current_passphrase` and `new_passphrase` to rewrap the same key. Channel vault messages update asynchronously. |
 | GET, PATCH `/admin/settings` | Reads runtime settings or changes a `values` map. YAML and environment overrides appear locked except for `folder-size-minutes`, where they set the editable default. |
 | GET, PUT `/admin/telegram/proxy` | Read or replace the Telegram proxy. See below for credential handling. |

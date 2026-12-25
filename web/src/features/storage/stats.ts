@@ -81,6 +81,26 @@ export function percent(part: number, whole: number): number {
   return Math.round(Math.min(100, p));
 }
 
+/**
+ * Each part's whole-number share of the total, or null for "less than 1%".
+ * Largest-remainder rounding keeps the shown numbers from adding up to more
+ * than 100.
+ */
+export function shares(parts: readonly number[]): (number | null)[] {
+  const total = parts.reduce((n, p) => n + p, 0);
+  if (total <= 0) return parts.map(() => 0);
+  const exact = parts.map((p) => (p / total) * 100);
+  const out = exact.map((e) => (e > 0 && e < 1 ? null : Math.floor(e)));
+  const shown = exact.map((_, i) => i).filter((i) => exact[i]! >= 1);
+  // Tiny parts keep what they take from 100; the epsilon absorbs float error.
+  let left = Math.floor(shown.reduce((n, i) => n + exact[i]!, 0) + 1e-6) - shown.reduce((n, i) => n + out[i]!, 0);
+  for (const i of shown.sort((a, b) => (exact[b]! % 1) - (exact[a]! % 1))) {
+    if (left-- <= 0) break;
+    out[i]!++;
+  }
+  return out;
+}
+
 /** Bar height as a 0–1 fraction of the tallest value; non-zero values stay visible. */
 export function barFraction(value: number, max: number): number {
   if (value <= 0 || max <= 0) return 0;

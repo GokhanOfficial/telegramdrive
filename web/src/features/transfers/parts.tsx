@@ -235,14 +235,22 @@ function AccountMeter({ a, now }: { a: AccountStatus; now: number }) {
   const showUsername = Boolean(a.username && a.username.toLowerCase() !== (a.label || "").toLowerCase());
   const Icon = a.kind === "bot" ? Bot : UserRound;
   return (
-    <div className="min-w-0">
+    <div className="flex min-w-0 flex-col">
       <div className="flex items-center gap-1.5 text-xs">
         <Icon className="size-3.5 shrink-0 text-ink-3" />
-        <span className={cn("truncate", a.enabled ? "text-ink" : "text-ink-3 line-through")}>{a.label || a.username || a.id}</span>
-        {showUsername && <span className="truncate text-ink-3">@{a.username}</span>}
+        <span className={cn("truncate", a.enabled ? "text-ink" : "text-ink-3 line-through")} title={a.label || a.username || a.id}>
+          {a.label || a.username || a.id}
+        </span>
         {a.active_parts > 0 && <span className="ml-auto size-1.5 shrink-0 rounded-full bg-accent anim-pulse" aria-label={t("transfers.accountBusy")} />}
       </div>
-      <ProgressBar className="mt-1.5" value={a.used_today} max={a.daily_quota} tone={paused > 0 || missingChannel ? "warn" : ratio > 0.9 ? "danger" : "accent"} label={a.label || a.username || a.id} />
+      {showUsername && (
+        <div className="truncate pl-5 text-2xs text-ink-3" title={`@${a.username}`}>
+          @{a.username}
+        </div>
+      )}
+      <div className="mt-auto pt-1.5">
+        <ProgressBar value={a.used_today} max={a.daily_quota} tone={paused > 0 || missingChannel ? "warn" : ratio > 0.9 ? "danger" : "accent"} label={a.label || a.username || a.id} />
+      </div>
       <div className="mt-1 truncate text-2xs text-ink-2 tabular">
         {paused > 0 ? (
           <span className="text-warn">{t("transfers.floodWait", { time: formatDuration(paused / 1000) })}</span>

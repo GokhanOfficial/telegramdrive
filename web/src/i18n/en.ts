@@ -77,6 +77,7 @@ export const en = {
     items_one: "{{count}} item",
     items_other: "{{count}} items",
     share: "{{percent}}%",
+    shareTiny: "<1%",
     cat: {
       photos: "Photos",
       videos: "Videos",
@@ -210,7 +211,7 @@ export const en = {
     encTitle: "Protect your files",
     encLead: "Choose whether file contents are encrypted before they reach Telegram. This can't be changed later.",
     encOn: "Encrypt with a passphrase",
-    encOnBody: "Telegram stores only ciphertext. The server asks for the passphrase after every restart.",
+    encOnBody: "Telegram stores only ciphertext. You need the passphrase to recover them on another server.",
     encOff: "Store without encryption",
     encOffBody: "Anyone with access to the channel can read your files.",
     passphraseWarn: "Without this passphrase your files can't be recovered. There is no reset.",
@@ -1173,6 +1174,14 @@ export const en = {
     locked: "Locked",
     unlocked: "Unlocked",
     unlockedNow: "Encrypted files can be read and written.",
+    keyTitle: "Key on the server",
+    key: { off: "Not protected", on: "Protected", leftover: "Key file still on disk" },
+    keyBody: {
+      off: "The key is stored unencrypted in the data directory, so the server can start on its own. Anyone who can read that directory or a backup of it, and the channels, can decrypt the files.",
+      on: "The server stores the key only encrypted with the passphrase and asks for the passphrase after every restart.",
+      leftover: "The server asks for the passphrase after every restart, but the old unencrypted key file is still in place. Delete it to finish.",
+    },
+    keySteps: "How to protect the key",
     disabled: "This drive doesn't use encryption, so there is no passphrase to manage.",
   },
   jobs: {

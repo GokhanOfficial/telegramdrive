@@ -106,7 +106,7 @@ Renames, moves, file flag changes and restores from the trash bump `caption_rev`
 
 ### 6.5 Seekable encryption (`TGDE`)
 - Setup passphrase → Argon2id(salt) → KEK wraps a random 32-byte master key.
-- The wrapped master key, salt, and KDF parameters are published as a pinned vault message in each storage channel (`#tgdvault1 <base64>`), while the local wrapped/unwrapped key lives in `<data-dir>/master.key` (`0600`). Optional `crypto.require-unlock: true` keeps the key in memory only until unlocked after restart.
+- The wrapped master key, salt, and KDF parameters are published as a pinned vault message in each storage channel (`#tgdvault1 <base64>`), and the wrapped key is also in the database. By default the raw key lives in `<data-dir>/master.key` (`0600`) as well, so the server starts unattended. With `crypto.require-unlock: true` it is kept in memory only, and an administrator enters the passphrase after each restart.
 - Per file: random 32-byte DEK and 16-byte nonce prefix stored in a 93-byte `TGDE` header at the start of part 1 (wrapped DEK with `XChaCha20-Poly1305` under the master key).
 - Body: 64 KiB plaintext blocks sealed independently with `XChaCha20-Poly1305`, nonce = `prefix || uint64(block_index)`, AAD flagging the final block to detect truncation. Block `i` lives at `header + i * (65536 + 16)` for O(1) random seek.
 

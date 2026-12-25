@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { StorageCategory } from "@/api/types";
-import { barFraction, breakdown, normalizeCategories, percent } from "./stats";
+import { barFraction, breakdown, normalizeCategories, percent, shares } from "./stats";
 
 const trash0 = { bytes: 0, count: 0 };
 
@@ -80,5 +80,20 @@ describe("percent and barFraction", () => {
     expect(barFraction(1, 1_000_000)).toBe(0.03);
     expect(barFraction(0, 10)).toBe(0);
     expect(barFraction(10, 10)).toBe(1);
+  });
+});
+
+describe("shares", () => {
+  it("marks tiny parts instead of rounding them up, so the rest stays within 100", () => {
+    expect(shares([8000, 1880, 60, 50, 10, 0])).toEqual([80, 18, null, null, null, 0]);
+    expect(shares([9_960, 40])).toEqual([99, null]);
+  });
+  it("adds up to 100 when nothing is tiny", () => {
+    expect(shares([1, 1, 1])).toEqual([34, 33, 33]);
+    expect(shares([335, 335, 330])).toEqual([34, 33, 33]);
+    expect(shares([5])).toEqual([100]);
+    expect(shares([29, 71])).toEqual([29, 71]);
+    expect(shares([])).toEqual([]);
+    expect(shares([0, 0])).toEqual([0, 0]);
   });
 });

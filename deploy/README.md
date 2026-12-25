@@ -251,7 +251,7 @@ changes in between. The drive is offline for that time.
 
 **Treat the backup as a secret.** `master.key` is not protected by the
 passphrase, so whoever has the backup and access to the channels can read the
-files. With `crypto.require-unlock` there is no `master.key`; the database
+files. With [`crypto.require-unlock`](#protecting-the-master-key) there is no `master.key`; the database
 holds the wrapped key and you need the passphrase. Keep the passphrase in a
 password manager, not next to the backup.
 
@@ -295,6 +295,37 @@ Check that the files can be read, then copy the directory to another machine:
 for archive in "$backup"/*.tar.gz; do tar -tzf "$archive" > /dev/null && echo "$archive: ok"; done
 docker compose exec -T postgres pg_restore --list < "$backup/telegramdrive.dump" > /dev/null && echo "dump: ok"   # postgres only
 ```
+
+### Protecting the master key
+
+With encryption on, the server keeps the raw key in `data/master.key` so that it
+can start unattended. You can make it ask for the passphrase instead. The key is
+then only stored encrypted with the passphrase, in the database and in the
+storage channels. The cost: after every restart, encrypted files cannot be read
+or written, over WebDAV and S3 either, until an administrator enters the
+passphrase. Admin → Encryption shows which of the two applies.
+
+1. Make a [full backup](#full-backups), and have the passphrase at hand. There is
+   no reset.
+2. Set `TELEGRAMDRIVE_CRYPTO_REQUIRE_UNLOCK=true` in `.env` and apply it:
+
+   ```sh
+   docker compose up -d --wait --pull never telegramdrive   # restarts the app, no upgrade
+   ```
+
+3. Enter the passphrase under Admin → Encryption and open a stored file. If the
+   passphrase is not accepted, set the variable back to `false`: the key file is
+   still in place.
+4. Only after the file opened, delete the raw key:
+
+   ```sh
+   sudo rm data/master.key
+   ```
+
+Older backups still hold the raw key; delete them once you have a new one. To go
+back later, you need that file again: put it back from a backup before you set
+the variable to `false`. `telegram-sessions.key` and `s3.key` stay on the disk
+unencrypted in both modes.
 
 ### Restoring a full backup
 

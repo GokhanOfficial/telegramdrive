@@ -1,24 +1,59 @@
 <p align="center">
-  <img src="assets/icon.svg" width="72" height="72" alt="TelegramDrive">
+  <img src="assets/icon.svg" width="72" height="72" alt="TelegramDrive icon">
 </p>
 
 # TelegramDrive
 
-A self-hosted cloud drive backed by Telegram channels — delivered as a **single static Go binary** with an embedded React Web UI, **WebDAV** (`/webdav/`), and **path-style S3** (`/s3`) endpoints.
+A self-hosted cloud drive for people who want to keep their files in their own Telegram channels and use them from a browser, WebDAV or S3.
 
 [![CI](https://github.com/GokhanOfficial/telegramdrive/actions/workflows/ci.yml/badge.svg)](https://github.com/GokhanOfficial/telegramdrive/actions/workflows/ci.yml)
 [![Docker](https://github.com/GokhanOfficial/telegramdrive/actions/workflows/docker.yml/badge.svg)](https://github.com/GokhanOfficial/telegramdrive/actions/workflows/docker.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-## Why TelegramDrive?
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/file-list-dark.webp">
+  <img src="docs/images/file-list-light.webp" alt="The file list of TelegramDrive: folders and encrypted files with dates and sizes, the folder tree on the left and the storage used below it">
+</picture>
 
-- **Single binary, low footprint:** Go + embedded React 19 SPA (`go:embed`), pure-Go SQLite (WAL) by default or optional PostgreSQL, hardened distroless non-root container (`read_only: true`, 512 MiB memory limit by default).
-- **Seekable encryption at rest (optional):** Per-file `XChaCha20-Poly1305` encryption in 64 KiB blocks (`TGDE` header) wrapped by a passphrase-derived Argon2id master key — supporting O(1) HTTP Range seeks and optional restart unlock (`crypto.require-unlock`).
-- **Database-independent recovery:** Every Telegram document carries a self-describing caption (`#tgd1` / encrypted `#tgd1e`) and channel vault record (`#tgdvault1`), so `telegramdrive recover` can rebuild your file index directly from Telegram channels if the database is lost.
-- **Zero disk spool by default:** Uploads stream with backpressure straight to Telegram 512 KiB pieces with resumable checkpoints. An optional bounded spool (`spool.enabled: true`, hard 5 GiB cap + 256 MiB free-space floor) supports S3 multipart and unknown-length WebDAV PUTs without filling your disk.
-- **Web UI + WebDAV + S3 (`rclone` ready):** Classic file explorer (light/dark themes, EN & TR UI, drag-and-drop folders, virtualized lists, client-side WASM BLAKE3 deduplication) alongside `/webdav/` (application passwords) and `/s3` (SigV4).
-- **Sign-in with Ory Kratos:** Passkeys, passwords, TOTP and recovery codes on the app's own login page. A small Kratos (SQLite) ships in the compose file, or connect the central Kratos you already run. Invite links and per-user storage quotas included.
-- **Hybrid Telegram account pool:** Combine multiple bot tokens and Telegram accounts with per-account daily quotas, RPS limits, `FLOOD_WAIT`-aware job rescheduling, and automatic channel access verification.
+## Features
+
+- Files are stored as documents in your own Telegram channels, uploaded by your bots or Premium accounts.
+- Web interface with folders, search, previews, a trash, and uploads that resume after an interruption.
+- WebDAV (`/webdav/`) and path-style S3 (`/s3`) for rclone and other clients.
+- Optional encryption before anything is sent to Telegram.
+- The file index can be rebuilt from the channels if the database is lost.
+- Several users with invitations, storage quotas, passkeys and two-factor sign-in.
+- One static Go binary with the web interface built in. SQLite by default, PostgreSQL if you prefer.
+
+[How it works](#how-it-works) has the details.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/images/upload-in-progress.webp" alt="A photo folder with an upload panel: three files in progress with speed and time left, one finished, and the daily quota left on each Telegram account"></td>
+    <td width="50%"><img src="docs/images/photo-preview.webp" alt="A drawing of hills at dawn open in the full-screen photo viewer, with zoom, rotate and download buttons"></td>
+  </tr>
+  <tr>
+    <td>Uploads run in parallel over several bots, with the quota left on each.</td>
+    <td>Preview of photos, videos, audio, PDF, text and ZIP files in the browser.</td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/telegram-accounts.webp" alt="The administration page for Telegram accounts: three bots and one Premium account with their daily usage, request rate and channel access"></td>
+    <td><img src="docs/images/storage-usage.webp" alt="The storage page: uploaded and downloaded data over the last 30 days as a bar chart, and the largest files below"></td>
+  </tr>
+  <tr>
+    <td>Telegram accounts with their daily usage and channel access.</td>
+    <td>Bandwidth and the largest files.</td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/images/file-list-phone.webp" width="280" alt="The same file list on a phone, one row per folder or file with a round-cornered add button at the bottom right">
+</p>
+<p align="center">The web interface on a phone.</p>
+
+The pictures show the real interface with invented demo data. The interface is available in English and Turkish, with a light and a dark theme.
 
 ## Quick Start (Docker Compose)
 
@@ -50,6 +85,16 @@ On first visit, the setup wizard guides you through:
 3. Connecting storage channel(s)
 
 See [deploy/README.md](deploy/README.md) for using a central Kratos, upgrading from versions with local passwords or OIDC, PostgreSQL setup, upgrades, backups, and troubleshooting.
+
+## How it works
+
+- **Single binary, low footprint:** Go + embedded React 19 SPA (`go:embed`), pure-Go SQLite (WAL) by default or optional PostgreSQL, hardened distroless non-root container (`read_only: true`, 512 MiB memory limit by default).
+- **Seekable encryption at rest (optional):** Per-file `XChaCha20-Poly1305` encryption in 64 KiB blocks (`TGDE` header) wrapped by a passphrase-derived Argon2id master key — supporting O(1) HTTP Range seeks and optional restart unlock (`crypto.require-unlock`).
+- **Database-independent recovery:** Every Telegram document carries a self-describing caption (`#tgd1` / encrypted `#tgd1e`) and channel vault record (`#tgdvault1`), so `telegramdrive recover` can rebuild your file index directly from Telegram channels if the database is lost.
+- **Zero disk spool by default:** Uploads stream with backpressure straight to Telegram 512 KiB pieces with resumable checkpoints. An optional bounded spool (`spool.enabled: true`, hard 5 GiB cap + 256 MiB free-space floor) supports S3 multipart and unknown-length WebDAV PUTs without filling your disk.
+- **Web UI + WebDAV + S3 (`rclone` ready):** Classic file explorer (light/dark themes, EN & TR UI, drag-and-drop folders, virtualized lists, client-side WASM BLAKE3 deduplication) alongside `/webdav/` (application passwords) and `/s3` (SigV4).
+- **Sign-in with Ory Kratos:** Passkeys, passwords, TOTP and recovery codes on the app's own login page. A small Kratos (SQLite) ships in the compose file, or connect the central Kratos you already run. Invite links and per-user storage quotas included.
+- **Hybrid Telegram account pool:** Combine multiple bot tokens and Telegram accounts with per-account daily quotas, RPS limits, `FLOOD_WAIT`-aware job rescheduling, and automatic channel access verification.
 
 ## Configuration
 

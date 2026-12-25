@@ -1,5 +1,5 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Lock, LockOpen, Plus, RefreshCw, RotateCcw } from "lucide-react";
+import { ExternalLink, Lock, LockOpen, Plus, RefreshCw, RotateCcw } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { admin } from "@/api/endpoints";
@@ -261,6 +261,32 @@ export function SettingsSection() {
 
 // ---- encryption ---------------------------------------------------------------
 
+const KEY_DOCS = "https://github.com/GokhanOfficial/telegramdrive/blob/main/deploy/README.md#protecting-the-master-key";
+
+/** Whether somebody who copies the data directory gets the key with it. */
+function KeyProtection() {
+  const { t } = useTranslation();
+  const q = useQuery({ queryKey: ["admin", "vault"], queryFn: admin.vault });
+  const v = q.data;
+  const state = v && (!v.require_unlock ? "off" : v.key_file_present ? "leftover" : "on");
+  return (
+    <div className="rounded-xl border border-line bg-raised p-5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold">{t("vault.keyTitle")}</h3>
+        {state && <Badge tone={state === "on" ? "ok" : "warn"}>{t(`vault.key.${state}`)}</Badge>}
+      </div>
+      {q.isError && <p className="mt-1 text-sm text-danger">{errorMessage(q.error, t)}</p>}
+      {state && <p className="mt-1 text-sm text-ink-2">{t(`vault.keyBody.${state}`)}</p>}
+      {state && state !== "on" && (
+        <a href={KEY_DOCS} target="_blank" rel="noreferrer" className="mt-3 inline-flex items-center gap-1.5 text-sm font-medium text-accent hover:underline">
+          {t("vault.keySteps")}
+          <ExternalLink className="size-3.5" aria-hidden />
+        </a>
+      )}
+    </div>
+  );
+}
+
 export function EncryptionSection() {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -325,6 +351,7 @@ export function EncryptionSection() {
               </form>
             )}
           </div>
+          <KeyProtection />
           <div className="rounded-xl border border-line bg-raised p-5">
             <h3 className="text-sm font-semibold">{t("vault.rewrapTitle")}</h3>
             <p className="mt-1 text-sm text-ink-2">{t("vault.rewrapLead")}</p>

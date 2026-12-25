@@ -46,6 +46,7 @@ import type {
   StartAccountImportRequest,
   StartBotImportRequest,
   SettingValue,
+  VaultStatus,
   SortKey,
   SortOrder,
   StorageBandwidth,
@@ -266,5 +267,6 @@ export const admin = {
   updateTelegramProxy: (body: TelegramProxyUpdate) => put<TelegramProxyConfig>("/admin/telegram/proxy", body),
   jobs: (state?: JobState, cursor?: string | null) => get<Page<Job>>("/admin/jobs", { state, cursor, limit: 100 }),
   unlock: (passphrase: string) => post<void>("/admin/unlock", { passphrase }),
+  vault: () => get<VaultStatus>("/admin/vault"),
   rewrapVault: (body: { current_passphrase: string; new_passphrase: string }) => patch<void>("/admin/vault", body),
 };

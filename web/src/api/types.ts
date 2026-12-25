@@ -562,6 +562,14 @@ export interface Channel {
 export type SettingType = "bytes" | "int" | "enum";
 export type SettingValue = number | string;
 
+/** GET /admin/vault. */
+export interface VaultStatus {
+  /** The key stays in memory only; the passphrase is needed after a restart. */
+  require_unlock: boolean;
+  /** An unencrypted key file is on the disk of the server. */
+  key_file_present: boolean;
+}
+
 export interface Setting {
   key: string;
   group: string;

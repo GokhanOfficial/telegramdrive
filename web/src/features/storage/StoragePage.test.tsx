@@ -102,6 +102,12 @@ describe("StoragePage", () => {
     expect(screen.getByText("Holiday")).toBeTruthy();
   });
 
+  it("doesn't round a tiny type up to a whole percent", async () => {
+    setup(summary({ categories: [{ kind: "archives", bytes: 99 * GB, count: 7 }, { kind: "photos", bytes: GB / 4, count: 4 }] }));
+    expect(within(await screen.findByRole("button", { name: "Show Photos" })).getByText("4 files · <1%")).toBeTruthy();
+    expect(within(screen.getByRole("button", { name: "Show Archives" })).getByText("7 files · 99%")).toBeTruthy();
+  });
+
   it("shows free space and warns when close to the quota", async () => {
     setup(summary({ quota_bytes: 5.2 * GB }));
     expect(await screen.findByText(/You've used 96% of your storage/)).toBeTruthy();

@@ -90,3 +90,14 @@ it("shows the stored size of folders, and never 0 B for an unknown one", () => {
   rows = texts();
   expect(rows).toEqual(["known2 KB", "empty0 B", "pending", "old-server"]);
 });
+
+it("gives every column of the list a header cell of its own", () => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  media.wide = true;
+  const props = { items, view: "list" as const, selection: emptySelection, menuFor: () => [], onOpen: vi.fn(), onSelection: vi.fn(), label: "Files" };
+  render(<TooltipProvider><NodeBrowser {...props} sort={{ sort: "name", order: "asc" }} onSort={vi.fn()} /></TooltipProvider>);
+  const header = screen.getByRole("button", { name: "Modified" }).parentElement!;
+  const columns = /grid-cols-\[([^\]]+)\]/.exec(header.className)![1]!.split("_").length;
+  // An sr-only element is out of the flow: as a direct child it shifts the headers after it.
+  expect([...header.children].filter((c) => !c.classList.contains("sr-only"))).toHaveLength(columns);
+});

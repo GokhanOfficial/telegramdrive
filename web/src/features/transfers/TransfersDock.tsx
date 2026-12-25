@@ -92,8 +92,8 @@ export function TransfersDock() {
             ))}
           </ul>
           {list.some(isActive) && (
-            <div className="border-t border-line bg-shelf px-4 pt-3 pb-3.5">
-              <AccountQuotas enabled columns={3} />
+            <div className="scroll-thin max-h-[220px] overflow-y-auto border-t border-line bg-shelf px-4 pt-3 pb-3.5">
+              <AccountQuotas enabled columns={2} />
             </div>
           )}
         </>

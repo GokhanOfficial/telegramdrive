@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -86,6 +88,41 @@ func TestPhase1MeVaultStatus(t *testing.T) {
 		check(restarted, true, true)
 		phase1Request(t, restarted, admin, "POST", "/api/admin/unlock", passphrase, 204, "")
 		check(restarted, true, false)
+	})
+}
+
+func TestKeyProtection(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		cfg := &config.Config{}
+		cfg.Crypto.KeyFile = filepath.Join(t.TempDir(), "master.key")
+		handler, admin := phase1API(t, database, cfg)
+		check := func(handler http.Handler, want string) {
+			t.Helper()
+			if got := strings.TrimSpace(phase1Request(t, handler, admin, "GET", "/api/admin/vault", "", 200, "").Body.String()); got != want {
+				t.Fatalf("got %s, want %s", got, want)
+			}
+		}
+		const passphrase = `{"passphrase":"test-only-vault-passphrase"}`
+		phase1Request(t, handler, admin, "POST", "/api/setup/encryption", passphrase, 200, "")
+		check(handler, `{"key_file_present":true,"require_unlock":false}`)
+		phase1Request(t, handler, signIn(t, handler, "guest", "user"), "GET", "/api/admin/vault", "", 403, "")
+
+		// The documented switch: the passphrase alone must unlock the drive
+		// before and after the raw key is deleted.
+		keyFile := cfg.Crypto.KeyFile
+		switched := *cfg
+		switched.Crypto.RequireUnlock = true
+		restarted, closeAPI := New(database, &switched, nil)
+		defer closeAPI()
+		check(restarted, `{"key_file_present":true,"require_unlock":true}`)
+		phase1Request(t, restarted, admin, "POST", "/api/admin/unlock", passphrase, 204, "")
+		if err := os.Remove(keyFile); err != nil {
+			t.Fatal(err)
+		}
+		check(restarted, `{"key_file_present":false,"require_unlock":true}`)
+		again, closeAgain := New(database, &switched, nil)
+		defer closeAgain()
+		phase1Request(t, again, admin, "POST", "/api/admin/unlock", passphrase, 204, "")
 	})
 }
 

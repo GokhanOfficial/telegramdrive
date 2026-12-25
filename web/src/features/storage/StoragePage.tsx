@@ -30,7 +30,7 @@ import { cn } from "@/lib/cn";
 import { formatBytes, formatDate, formatNumber, formatRelative } from "@/lib/format";
 import { BandwidthCard } from "./Bandwidth";
 import { Card } from "./parts";
-import { barFraction, breakdown, CATEGORY_HUE, monthDate, normalizeCategories, percent, type Segment } from "./stats";
+import { barFraction, breakdown, CATEGORY_HUE, monthDate, normalizeCategories, percent, shares, type Segment } from "./stats";
 
 const CATEGORY_ICON: Record<StorageCategoryKind, LucideIcon> = {
   photos: ImageGlyph,
@@ -245,12 +245,12 @@ function Categories({ data, active, onPick }: { data: StorageSummary; active: St
   const { t, i18n } = useTranslation();
   const lang = i18n.language;
   const rows = useMemo(() => normalizeCategories(data.categories), [data.categories]);
-  const total = rows.reduce((n, r) => n + r.bytes, 0);
+  const pct = shares(rows.map((r) => r.bytes));
   const max = rows[0]?.bytes ?? 0;
   return (
     <Card title={t("usage.breakdown")}>
       <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-        {rows.map((r: StorageCategory) => {
+        {rows.map((r: StorageCategory, i) => {
           const name = t(`usage.cat.${r.kind}`);
           const empty = r.count === 0 && r.bytes === 0;
           return (
@@ -273,7 +273,7 @@ function Categories({ data, active, onPick }: { data: StorageSummary; active: St
                     <span className="block truncate text-sm font-medium">{name}</span>
                     <span className="block truncate text-xs text-ink-2 tabular">
                       {t("usage.files", { count: r.count, formatted: formatNumber(r.count, lang) })}
-                      {total > 0 && r.bytes > 0 ? ` · ${t("usage.share", { percent: percent(r.bytes, total) })}` : ""}
+                      {r.bytes > 0 ? ` · ${pct[i] === null ? t("usage.shareTiny") : t("usage.share", { percent: pct[i] })}` : ""}
                     </span>
                   </span>
                   <span className="text-sm font-semibold tabular">{formatBytes(r.bytes, lang)}</span>
@@ -359,7 +359,7 @@ function Growth({ data }: { data: StorageSummary }) {
               const isPeak = m === peak;
               return (
                 <li key={m.month} className="flex h-full min-w-0 flex-1 flex-col justify-end" title={tip} aria-label={tip}>
-                  {isPeak && <span className="mb-1 truncate text-center text-2xs text-ink-2 tabular">{formatBytes(m.bytes, lang)}</span>}
+                  {isPeak && <span className="mb-1 self-center whitespace-nowrap text-2xs text-ink-2 tabular">{formatBytes(m.bytes, lang)}</span>}
                   <div
                     className="w-full rounded-t-md bg-accent transition-[height] duration-500 ease-out"
                     style={{ height: `${barFraction(m.bytes, max) * 100}%`, maxHeight: isPeak ? "calc(100% - 1.25rem)" : "100%" }}

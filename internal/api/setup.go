@@ -256,6 +256,16 @@ func (s *server) unlock(w http.ResponseWriter, r *http.Request, _ user, _ string
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// keyProtection tells the administrator whether the raw master key lies on this
+// server's disk. A file left behind after switching to require-unlock counts.
+func (s *server) keyProtection(w http.ResponseWriter, _ *http.Request, _ user, _ string) {
+	_, err := os.Lstat(s.crypto.KeyFile)
+	respond(w, http.StatusOK, map[string]bool{
+		"require_unlock":   s.crypto.RequireUnlock,
+		"key_file_present": !errors.Is(err, os.ErrNotExist),
+	})
+}
+
 func (s *server) rewrapVault(w http.ResponseWriter, r *http.Request, _ user, _ string) {
 	var body struct {
 		Current string `json:"current_passphrase"`

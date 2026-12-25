@@ -130,6 +130,7 @@ func newAPI(database *db.DB, cfg *config.Config, logger *slog.Logger, runQR qrRu
 	mux.HandleFunc("GET /api/setup", s.setupStatus)
 	mux.HandleFunc("POST /api/setup/encryption", s.authenticated(administrator(s.configureEncryption)))
 	mux.HandleFunc("POST /api/admin/unlock", s.authenticated(administrator(s.unlock)))
+	mux.HandleFunc("GET /api/admin/vault", s.authenticated(administrator(s.keyProtection)))
 	mux.HandleFunc("PATCH /api/admin/vault", s.authenticated(administrator(s.rewrapVault)))
 	mux.HandleFunc("GET /api/auth/config", s.authConfig)
 	mux.HandleFunc("GET /api/invites/{token}", s.inspectInvite)

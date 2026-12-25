@@ -566,7 +566,7 @@ export function NodeBrowser<T extends BrowserNode>(props: NodeBrowserProps<T>) {
         tabIndex={-1}
       />
       <SortHeader label={t("browser.name")} k="name" sort={props.sort} onSort={props.onSort} />
-      {props.showLocation ? <span>{t("browser.location")}</span> : <span className="sr-only">{t("browser.status")}</span>}
+      {props.showLocation ? <span>{t("browser.location")}</span> : <span><span className="sr-only">{t("browser.status")}</span></span>}
       <SortHeader label={t("browser.modified")} k="modified" sort={props.sort} onSort={props.onSort} />
       <SortHeader label={t("browser.size")} k="size" sort={props.sort} onSort={props.onSort} className="justify-self-end" />
       <span />

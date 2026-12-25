@@ -154,14 +154,15 @@ docker image prune -f         # optional: remove superseded images
 registry for a newer image under the same tag. To roll back, set
 `TD_IMAGE_TAG` to the previous `sha-…` tag and run `docker compose up -d`.
 
-Take a backup before upgrading (database migrations run on start).
+Take a [full backup](#full-backups) before upgrading (database migrations run
+on start).
 
 ### From a version with local passwords or OIDC
 
 Ory Kratos replaced both. Files, quotas, application passwords and S3
 credentials stay with their users. Everyone signs in again.
 
-1. Back up `./data`. The migration drops password hashes, so going back means
+1. Make a [full backup](#full-backups). The migration drops password hashes, so going back means
    restoring this backup together with the old image tag.
 2. Remove every `TELEGRAMDRIVE_OIDC_*` line and `TELEGRAMDRIVE_SETUP_TOKEN` from
    `.env` (`oidc:` and `setup:` from a YAML file). The server refuses to start
@@ -198,7 +199,7 @@ newest 7 copies (Admin → Settings → Backups; an interval of 0 turns it off).
 | PostgreSQL | `telegramdrive-<UTC time>.dump` (`pg_dump` custom format) | `pg_restore` |
 
 These are database copies only, on the same disk. They hold no `master.key` and
-no Kratos accounts, so copy `./data` elsewhere as described below. A failed
+no Kratos accounts, so make a [full backup](#full-backups) as well. A failed
 backup appears under Admin → Jobs with its reason.
 
 The image ships `pg_dump` 17, matching the bundled `postgres:17-alpine`. It
@@ -234,40 +235,131 @@ docker compose start telegramdrive
 
 ### Full backups
 
-Everything that cannot be recovered from Telegram lives in `./data`:
+A complete backup has up to four parts:
 
-- `telegramdrive.db` (SQLite, the default) — the file index and settings
-- `master.key` — the wrapped master key; **without it, stored files cannot be
-  decrypted**
+| Part | What it holds |
+|---|---|
+| `data/` | the SQLite database (default setup), and the keys: `master.key` decrypts the stored files, `telegram-sessions.key` the Telegram sessions, `s3.key` the S3 credentials |
+| PostgreSQL dump | the file index and settings, if you use the `postgres` profile |
+| `kratos-data` volume | the accounts, and the secrets that protect their sessions and second factors (bundled Kratos only) |
+| `.env` | the Telegram API credentials, the PostgreSQL password and your settings |
 
-Keep the master key passphrase separately (password manager), not next to the
-backup. A consistent backup:
+The parts belong together: a database without its keys, or keys without their
+database, does not bring the drive back. The commands below therefore stop the
+app and Kratos first and start them only after the last copy, so nothing
+changes in between. The drive is offline for that time.
+
+**Treat the backup as a secret.** `master.key` is not protected by the
+passphrase, so whoever has the backup and access to the channels can read the
+files. With `crypto.require-unlock` there is no `master.key`; the database
+holds the wrapped key and you need the passphrase. Keep the passphrase in a
+password manager, not next to the backup.
+
+Run everything in one shell, in this directory. `data/` belongs to uid 65532,
+hence `sudo`.
 
 ```sh
 cd deploy
-docker compose stop telegramdrive
-tar -czf "telegramdrive-$(date +%F).tar.gz" data
-docker compose start telegramdrive
+umask 077                                   # the backup is readable by you only
+backup="$HOME/telegramdrive-$(date +%F-%H%M)"
+mkdir "$backup"
+
+docker compose stop telegramdrive kratos    # leaves PostgreSQL running
+cp .env "$backup/env"
+sudo tar --numeric-owner --exclude=data/download-cache -czf - data > "$backup/data.tar.gz"
 ```
 
-With the postgres profile, also dump the database:
+With the bundled Kratos:
 
 ```sh
-docker compose exec -T postgres pg_dump -U telegramdrive telegramdrive | gzip > "telegramdrive-db-$(date +%F).sql.gz"
+docker compose run --rm --no-deps -T --entrypoint tar kratos \
+  -C /var/lib/sqlite -czf - . > "$backup/kratos.tar.gz"
 ```
 
-With the bundled Kratos, also save its volume, which holds the accounts and the
-secrets that protect them:
+With the `postgres` profile:
 
 ```sh
-docker compose stop kratos
-docker compose cp kratos:/var/lib/sqlite "kratos-$(date +%F)"
-docker compose start kratos
+docker compose exec -T postgres pg_dump -U telegramdrive -Fc telegramdrive > "$backup/telegramdrive.dump"
 ```
 
-Restore by stopping the stack, replacing `data/` (keep owner 65532), and
-for postgres feeding the manual dump to `psql` in the `postgres` container
-(into an empty database).
+Then start the services again. `start` keeps the current image, while `up -d`
+could pull a newer one.
+
+```sh
+docker compose start kratos telegramdrive   # only telegramdrive with a central Kratos
+```
+
+Check that the files can be read, then copy the directory to another machine:
+
+```sh
+for archive in "$backup"/*.tar.gz; do tar -tzf "$archive" > /dev/null && echo "$archive: ok"; done
+docker compose exec -T postgres pg_restore --list < "$backup/telegramdrive.dump" > /dev/null && echo "dump: ok"   # postgres only
+```
+
+### Restoring a full backup
+
+This replaces the current database, keys and accounts. On a new host, clone the
+repository first and put the saved `env` back as `deploy/.env`. Run the same
+image version that made the backup or a newer one (`TD_IMAGE_TAG`): migrations
+only go forward.
+
+Stop everything and restore `data/`. The old directory is kept until you have
+checked the result.
+
+```sh
+cd deploy
+backup="$HOME/telegramdrive-2026-01-31-0300"   # your backup directory
+
+docker compose down                            # keeps the volumes
+[ ! -e data ] || sudo mv data "data.before-restore-$(date +%F-%H%M%S)"
+sudo tar --numeric-owner -xzpf - < "$backup/data.tar.gz"
+```
+
+SQLite needs nothing more, since the database is inside `data/`.
+
+Bundled Kratos: empty the volume and unpack the archive into it. On a new host
+this also creates the volume.
+
+```sh
+docker compose run --rm --no-deps -T --entrypoint sh kratos \
+  -c 'find /var/lib/sqlite -mindepth 1 -delete && tar -C /var/lib/sqlite -xzf -' < "$backup/kratos.tar.gz"
+```
+
+PostgreSQL: start only the database and load the dump into an empty one.
+
+```sh
+docker compose up -d --wait postgres
+docker compose exec -T postgres dropdb -U telegramdrive --force --if-exists telegramdrive
+docker compose exec -T postgres createdb -U telegramdrive telegramdrive
+docker compose exec -T postgres pg_restore -U telegramdrive -d telegramdrive --exit-on-error \
+  < "$backup/telegramdrive.dump"
+```
+
+Start the stack, with `--profile postgres` if you use it and it is not in
+`COMPOSE_PROFILES`:
+
+```sh
+docker compose up -d --wait
+```
+
+Sign in and open a stored file. If that works, delete
+`data.before-restore-…`.
+
+Backups made with older versions of this guide hold a compressed SQL dump and
+an unpacked Kratos directory. After `dropdb` and `createdb`, load that dump
+with:
+
+```sh
+gunzip -c telegramdrive-db-2026-01-31.sql.gz |
+  docker compose exec -T postgres psql -U telegramdrive -d telegramdrive -q -v ON_ERROR_STOP=1 --single-transaction
+```
+
+and the directory, in place of the Kratos command above, with:
+
+```sh
+tar -C kratos-2026-01-31 -czf - . | docker compose run --rm --no-deps -T --entrypoint sh kratos \
+  -c 'find /var/lib/sqlite -mindepth 1 -delete && tar -C /var/lib/sqlite -xzf -'
+```
 
 ## Using PostgreSQL instead of SQLite
 

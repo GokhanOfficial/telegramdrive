@@ -15,12 +15,12 @@ func TestWhoami(t *testing.T) {
 	server := kratostest.New(t)
 	client := kratos.NewClient(server.URL + "/")
 	id := server.AddIdentity(kratostest.Identity{Email: "Ada@Example.com", Username: "ada", Name: "Ada Lovelace", Verified: true,
-		Metadata: map[string]any{"role": "admin", "legacy_casdoor_id": "legacy-1"}})
+		Metadata: map[string]any{"role": "admin"}})
 	cookie := server.SignIn(id)
 
 	session, err := client.Whoami(t.Context(), cookie.Value)
 	want := kratos.Identity{ID: id, Email: "Ada@Example.com", Username: "ada", Name: "Ada Lovelace",
-		EmailVerified: true, Role: "admin", LegacyCasdoorID: "legacy-1"}
+		EmailVerified: true, Role: "admin"}
 	if err != nil || session.Identity != want || session.ID == "" || time.Since(session.AuthenticatedAt) > time.Minute {
 		t.Fatalf("active session = %+v, %v", session, err)
 	}

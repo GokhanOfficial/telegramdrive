@@ -111,7 +111,7 @@ func (s *server) adoptIdentity(ctx context.Context, id kratos.Identity) error {
 		if err == nil || !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		owner, matched, err := s.legacyUser(ctx, tx, id)
+		owner, err := s.legacyUser(ctx, tx, id)
 		if err != nil {
 			if errors.Is(err, errLinkAmbiguous) {
 				slog.WarnContext(ctx, "identity matches several users; use `telegramdrive admin link-user`", "identity", id.ID)
@@ -126,7 +126,7 @@ func (s *server) adoptIdentity(ctx context.Context, id kratos.Identity) error {
 			WHERE id = ? AND kratos_id IS NULL RETURNING id`), id.ID, owner).Scan(&owner); err != nil {
 			return fmt.Errorf("link user %d: %w", owner, err)
 		}
-		slog.InfoContext(ctx, "existing user linked to identity", "user_id", owner, "identity", id.ID, "matched_by", matched)
+		slog.InfoContext(ctx, "existing user linked to identity", "user_id", owner, "identity", id.ID)
 		return nil
 	})
 }
@@ -139,32 +139,24 @@ func lockUsers(ctx context.Context, database *db.DB, tx *sql.Tx) error {
 	return err
 }
 
-// legacyUser finds the unlinked user this identity had before Kratos: by the
-// subject the operator recorded in metadata_public, then by verified email.
-// Zero means there is none. Usernames never match, since people pick them.
-func (s *server) legacyUser(ctx context.Context, tx *sql.Tx, id kratos.Identity) (int64, string, error) {
-	for _, rule := range []struct{ name, condition, value string }{
-		{"legacy_casdoor_id", "i.subject = ?", id.LegacyCasdoorID},
-		{"email", "LOWER(i.email) = ?", strings.ToLower(id.Email)},
-	} {
-		if rule.value == "" || (rule.name == "email" && !id.EmailVerified) {
-			continue
-		}
-		var count int
-		var owner sql.NullInt64
-		if err := tx.QueryRowContext(ctx, s.db.Rebind(`SELECT COUNT(DISTINCT u.id), MIN(u.id)
-			FROM user_oidc_identities i JOIN users u ON u.id = i.user_id
-			WHERE u.kratos_id IS NULL AND `+rule.condition), rule.value).Scan(&count, &owner); err != nil {
-			return 0, "", err
-		}
-		if count > 1 {
-			return 0, "", errLinkAmbiguous
-		}
-		if count == 1 {
-			return owner.Int64, rule.name, nil
-		}
+// legacyUser finds the unlinked user this identity had before Kratos, by its
+// verified email. Zero means there is none. Usernames never match, since people
+// pick them.
+func (s *server) legacyUser(ctx context.Context, tx *sql.Tx, id kratos.Identity) (int64, error) {
+	if id.Email == "" || !id.EmailVerified {
+		return 0, nil
 	}
-	return 0, "", nil
+	var count int
+	var owner sql.NullInt64
+	if err := tx.QueryRowContext(ctx, s.db.Rebind(`SELECT COUNT(DISTINCT u.id), MIN(u.id)
+		FROM user_oidc_identities i JOIN users u ON u.id = i.user_id
+		WHERE u.kratos_id IS NULL AND LOWER(i.email) = ?`), strings.ToLower(id.Email)).Scan(&count, &owner); err != nil {
+		return 0, err
+	}
+	if count > 1 {
+		return 0, errLinkAmbiguous
+	}
+	return owner.Int64, nil
 }
 
 // createIdentityUser adds the user of a new identity. A taken username gets a

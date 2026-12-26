@@ -1,5 +1,5 @@
 import { ArrowLeft, ChevronRight, Download, Eye, Lock, Moon, Search, Sun, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { isApiError } from "@/api/client";
 import { downloads, nodes } from "@/api/endpoints";
@@ -22,7 +22,7 @@ import {
   type EntryPreview,
 } from "./archiveTree";
 import Markdown from "./Markdown";
-import { probeFailure, type LoadProblem } from "./media";
+import { cancelImage, probeFailure, type LoadProblem } from "./media";
 import { CinemaButton, PreviewFailure } from "./parts";
 import { loadText, type TextLoad } from "./text";
 
@@ -108,6 +108,16 @@ function EntryViewer({
   const [imageProblem, setImageProblem] = useState<LoadProblem | null>(null);
   const problem = failure ?? imageProblem;
 
+  // Going back or closing must not leave the picture downloading.
+  const imageRef = useCallback(
+    (img: HTMLImageElement | null) => {
+      if (!img) return;
+      if (img.getAttribute("src") !== url) img.setAttribute("src", url);
+      return () => cancelImage(img);
+    },
+    [url],
+  );
+
   return (
     <>
       <div className="tgd-docbar" role="toolbar" aria-label={t("preview.archive.entryControls")}>
@@ -146,11 +156,15 @@ function EntryViewer({
           <div className="tgd-reader tgd-archive-image" data-tone={tone}>
             <img
               key={attempt}
+              ref={imageRef}
               src={url}
               alt={entry.name}
               decoding="async"
               onLoad={() => setImageReady(true)}
-              onError={() => void probeFailure(url).then(setImageProblem)}
+              onError={(e) => {
+                // A cancelled load is not a failure, and probing it would fetch it again.
+                if (e.currentTarget.getAttribute("src")) void probeFailure(url).then(setImageProblem);
+              }}
             />
           </div>
         )}

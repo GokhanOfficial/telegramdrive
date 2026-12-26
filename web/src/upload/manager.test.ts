@@ -225,6 +225,45 @@ describe("chunkRange", () => {
 });
 
 describe("UploadManager", () => {
+  it("reports each folder that gained a folder during a folder upload", async () => {
+    const server = new FakeServer(10, 4);
+    const parents: string[] = [];
+    const { m } = setup(server, { onFolder: (p) => parents.push(p) });
+    m.add([
+      { file: makeFile(10, "a.bin"), parentId: "0", dirs: ["top", "sub"] },
+      { file: makeFile(10, "b.bin"), parentId: "0", dirs: ["top"] },
+    ]);
+    await settle(m);
+    expect(parents.sort()).toEqual(["0", "0/top"]);
+  });
+
+  it("scopes directory resolution to each upload batch so a moved folder is not reused", async () => {
+    const server = new FakeServer(10, 4);
+    let version = 1;
+    server.ensureDir = async (parentId: string, name: string) => {
+      await Promise.resolve();
+      server.dirs.push({ parentId, name });
+      return `${parentId}/${name}-v${version}`;
+    };
+    const { m } = setup(server);
+
+    // Batch 1: two files share one ensureDir call for "Docs".
+    m.add([
+      { file: makeFile(5, "a.bin"), parentId: "0", dirs: ["Docs"] },
+      { file: makeFile(5, "b.bin"), parentId: "0", dirs: ["Docs"] },
+    ]);
+    await settle(m);
+    expect(server.dirs).toEqual([{ parentId: "0", name: "Docs" }]);
+    expect(server.creates.map((c) => c.parent_id)).toEqual(["0/Docs-v1", "0/Docs-v1"]);
+
+    // Simulate moving the original folder away so the server creates a new folder ID.
+    version = 2;
+    m.add([{ file: makeFile(5, "c.bin"), parentId: "0", dirs: ["Docs"] }]);
+    await settle(m);
+    expect(server.dirs).toHaveLength(2);
+    expect(server.creates[2]?.parent_id).toBe("0/Docs-v2");
+  });
+
   it("uploads every part on the chunk grid with bounded concurrency", async () => {
     const server = new FakeServer(10, 4);
     const { m, completed } = setup(server, { concurrency: 2 });

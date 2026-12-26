@@ -158,20 +158,27 @@ const picture = (name: string) => screen.getByRole("img", { name }) as HTMLImage
 
 const preloaded: string[] = [];
 const downloaded: string[] = [];
+/** The off-screen images of the preloader; jsdom never finishes loading them. */
+const fetching: HTMLImageElement[] = [];
+const stillFetching = () => fetching.map((i) => i.getAttribute("src")).filter(Boolean);
 
 beforeEach(() => {
   players.length = 0;
   preloaded.length = 0;
+  fetching.length = 0;
   downloaded.length = 0;
   localStorage.clear();
-  vi.stubGlobal(
-    "Image",
-    class {
-      set src(v: string) {
+  vi.stubGlobal("Image", function () {
+    const img = document.createElement("img");
+    Object.defineProperty(img, "src", {
+      set(v: string) {
         preloaded.push(v);
-      }
-    },
-  );
+        img.setAttribute("src", v);
+      },
+    });
+    fetching.push(img);
+    return img;
+  });
   vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
     downloaded.push(this.getAttribute("href") ?? "");
   });
@@ -233,6 +240,74 @@ describe("photo lightbox", () => {
     fireEvent.load(picture("b.png"));
     // The previous photo (1 MiB) is fetched ahead, the 40 MiB next one is not.
     expect(preloaded).toEqual(["/api/nodes/1/content?inline=1"]);
+  });
+
+  it("cancels neighbours that are still downloading once they are left behind", async () => {
+    const url = (id: string) => `/api/nodes/${id}/content?inline=1`;
+    const user = await openPreview([file("1", "a.jpg"), file("2", "b.jpg"), file("3", "c.jpg")], "b.jpg");
+    fireEvent.load(picture("b.jpg"));
+    expect(stillFetching()).toEqual([url("3"), url("1")]);
+
+    // c is two steps away now and goes; a, now on screen, is left to finish.
+    await user.keyboard("{ArrowLeft}");
+    expect(stillFetching()).toEqual([url("1")]);
+    fireEvent.load(picture("a.jpg"));
+    expect(stillFetching()).toEqual([url("1"), url("2")]);
+
+    // Moving on to the one being fetched keeps that download, closing ends it.
+    await user.keyboard("{ArrowRight}");
+    expect(picture("b.jpg").getAttribute("src")).toBe(url("2"));
+    expect(stillFetching()).toEqual([url("2")]);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(stillFetching()).toEqual([]);
+  });
+
+  it("cancels B's preload on rapid A→B→C while C is still loading", async () => {
+    const url = (id: string) => `/api/nodes/${id}/content?inline=1`;
+    const user = await openPreview([file("1", "a.jpg"), file("2", "b.jpg"), file("3", "c.jpg")], "a.jpg");
+    fireEvent.load(picture("a.jpg"));
+    expect(stillFetching()).toEqual([url("2")]);
+
+    // Move to B (still downloading B), then immediately to C before B loads.
+    await user.keyboard("{ArrowRight}");
+    expect(stillFetching()).toEqual([url("2")]);
+    await user.keyboard("{ArrowRight}");
+    expect(picture("c.jpg").getAttribute("src")).toBe(url("3"));
+    // B must not keep downloading and competing with C while C is loading.
+    expect(stillFetching()).toEqual([]);
+
+    // Once C loads, its neighbour B may be preloaded again.
+    fireEvent.load(picture("c.jpg"));
+    expect(stillFetching()).toEqual([url("2")]);
+  });
+
+  it("ignores a delayed failure probe after reopening a photo that now loads", async () => {
+    let resolveProbe!: (res: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        () =>
+          new Promise<Response>((r) => {
+            resolveProbe = r;
+          }),
+      ),
+    );
+    const user = await openPreview([file("1", "a.jpg"), file("2", "b.jpg")], "a.jpg");
+    // Photo A fails and starts a slow HEAD probe.
+    fireEvent.error(picture("a.jpg"));
+    // Navigate A -> B -> A and load A cleanly before the old probe finishes.
+    await user.keyboard("{ArrowRight}");
+    expect(picture("b.jpg")).toBeTruthy();
+    await user.keyboard("{ArrowLeft}");
+    fireEvent.load(picture("a.jpg"));
+    // Now the stale probe from the earlier attempt settles.
+    await act(async () => {
+      resolveProbe(new Response(null, { status: 423 }));
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(picture("a.jpg")).toBeTruthy();
   });
 
   it("offers a download when the browser can't decode the image", async () => {
@@ -353,5 +428,35 @@ describe("video preview", () => {
     expect(resumePosition("uid-10", 600)).toBeNull();
     savePosition("short", 60, 100);
     expect(resumePosition("short", 100)).toBeNull();
+  });
+
+  it("keeps playing a video navigated to via Next when a list refresh pushes it off the page", async () => {
+    const page1 = [file("199", "clip-199.mp4"), file("200", "clip-200.mp4")];
+    const refreshed = [file("201", "new-upload.mp4"), file("199", "clip-199.mp4")];
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <MemoryRouter initialEntries={["/search?q=clip"]}>
+        <Listing items={page1} />
+      </MemoryRouter>,
+    );
+    await user.click(screen.getByRole("button", { name: "open clip-199.mp4" }));
+    await waitFor(() => expect(players).toHaveLength(1));
+    await waitFor(() => expect(players[0]!.controls["media-next"]).toBeTruthy());
+
+    // Step to video 200 of 200 via Next.
+    act(() => players[0]!.controls["media-next"]!.click());
+    await waitFor(() => expect(players[0]!.urls).toEqual(["/api/nodes/200/content?inline=1"]));
+    expect(screen.getByText("2 / 2")).toBeTruthy();
+
+    // A matching upload refreshes the page and pushes video 200 off the list.
+    rerender(
+      <MemoryRouter initialEntries={["/search?q=clip"]}>
+        <Listing items={refreshed} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(players).toHaveLength(1);
+    expect(players[0]!.isDestroy).toBe(false);
+    expect(screen.getByText("clip-200.mp4")).toBeTruthy();
   });
 });

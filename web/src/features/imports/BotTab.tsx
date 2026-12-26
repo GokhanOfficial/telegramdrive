@@ -1,13 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bot, Timer } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { imports } from "@/api/endpoints";
 import { errorMessage } from "@/api/errors";
 import type { Id, ImportSources } from "@/api/types";
 import { Button, Notice } from "@/components/ui/controls";
 import { toast } from "@/components/ui/toast";
-import { formatCountdown, isActiveState, useFolderPath, useNow, useRefreshOnCompleted, type ImportOptions } from "./hooks";
+import { formatCountdown, isActiveState, noteStartedImport, reconcileImportSessions, useFolderPath, useNow, type ImportOptions } from "./hooks";
 import { AccountSelect, ImportItemList, NoAccounts, SessionBadge } from "./shared";
 
 const sessionKey = (id: Id) => ["imports", "session", id] as const;
@@ -40,6 +40,7 @@ export function BotTab({
   const start = useMutation({
     mutationFn: () => imports.startBot({ account_id: accountId, target_parent_id: options.target, encrypt: options.encrypt }),
     onSuccess: (session) => {
+      noteStartedImport(qc, session);
       qc.setQueryData(sessionKey(session.id), { session, items: [] });
       void qc.invalidateQueries({ queryKey: ["imports", "list"] });
       onSession(session.id);
@@ -54,7 +55,9 @@ export function BotTab({
   });
   const session = live.data?.session;
   const items = live.data?.items ?? [];
-  useRefreshOnCompleted(session?.counts.completed);
+  useEffect(() => {
+    if (session) reconcileImportSessions(qc, [session]);
+  }, [session, qc]);
 
   const listening = session?.state === "listening";
   const now = useNow(listening);

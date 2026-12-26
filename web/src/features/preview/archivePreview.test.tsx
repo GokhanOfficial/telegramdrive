@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ArchiveEntry, ArchiveListing, DriveNode } from "@/api/types";
 import i18n from "@/i18n";
 import ArchivePreview from "./ArchivePreview";
+import { cancelImage } from "./media";
 
 await i18n.changeLanguage("en");
 
@@ -219,6 +220,26 @@ describe("archive preview", () => {
     await user.click(screen.getByRole("button", { name: "Preview logo.png" }));
     const img = await screen.findByRole("img", { name: "logo.png" });
     expect(img.getAttribute("src")).toBe("/api/nodes/7/archive/entry?index=4&inline=1");
+  });
+
+  it("cancels a picture that is still downloading when the viewer goes back", async () => {
+    const { user } = show();
+    await user.click(await screen.findByRole("button", { name: /^assets/ }));
+    await user.click(screen.getByRole("button", { name: "Preview logo.png" }));
+    const img = await screen.findByRole<HTMLImageElement>("img", { name: "logo.png" });
+    // Exercise cancellation's error event while the img is still mounted and React's onError is attached.
+    cancelImage(img);
+    expect(img.getAttribute("src")).toBeNull();
+    fireEvent.error(img);
+    expect(requests.filter((u) => u.includes("/entry"))).toEqual([]);
+
+    // Re-open and verify navigating back itself cancels an in-flight image via ref cleanup.
+    await user.click(screen.getByRole("button", { name: "Back to archive" }));
+    await user.click(screen.getByRole("button", { name: "Preview logo.png" }));
+    const img2 = await screen.findByRole<HTMLImageElement>("img", { name: "logo.png" });
+    expect(img2.getAttribute("src")).toBe("/api/nodes/7/archive/entry?index=4&inline=1");
+    await user.click(screen.getByRole("button", { name: "Back to archive" }));
+    expect(img2.getAttribute("src")).toBeNull();
   });
 
   it("says when a member can't be read as text", async () => {

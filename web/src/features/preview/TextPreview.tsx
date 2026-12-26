@@ -6,6 +6,7 @@ import { isApiError } from "@/api/client";
 import { nodes } from "@/api/endpoints";
 import { errorMessage } from "@/api/errors";
 import type { DriveNode } from "@/api/types";
+import { invalidateAndBroadcast } from "@/app/tabSync";
 import { toast } from "@/components/ui/toast";
 import { copyText } from "@/lib/clipboard";
 import { formatBytes, formatNumber } from "@/lib/format";
@@ -245,7 +246,7 @@ export default function TextPreview({
       skipLoad.current = { id: saved.id, size: saved.size };
       setLoad({ status: "ok", text: draft, truncated: false, total: saved.size });
       setSavedModified(saved.modified_at);
-      for (const key of ["children", "node", "tree", "storage", "search", "recent"]) void queryClient.invalidateQueries({ queryKey: [key] });
+      invalidateAndBroadcast(queryClient, [["children"], ["node"], ["tree"], ["storage"], ["search"], ["recent"]]);
       toast.success(t("editor.saved"));
       onSaved?.(saved);
     } catch (e) {

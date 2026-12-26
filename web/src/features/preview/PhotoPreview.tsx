@@ -10,7 +10,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import type { DriveNode } from "@/api/types";
-import { probeFailure, type LoadProblem } from "./media";
+import { cancelImage, probeFailure, type LoadProblem } from "./media";
 import { CinemaButton, PreviewFailure, SideArrows } from "./parts";
 
 const MAX_SCALE = 8;
@@ -196,27 +196,50 @@ export default function PhotoPreview({
     return () => window.removeEventListener("keydown", onKey);
   }, [onPrev, onNext, zoomTo, reset, rotate]);
 
+  const loadGen = useRef(0);
   // Leaving a photo that is still downloading cancels it (saves bot quota).
   useEffect(() => {
+    const ref = loadGen;
+    const gen = ++ref.current;
+    setFailed(null);
     const img = imgRef.current;
-    if (!img) return;
-    if (img.getAttribute("src") !== src) img.setAttribute("src", src);
+    if (img && img.getAttribute("src") !== src) img.setAttribute("src", src);
     return () => {
-      if (!img.complete) img.removeAttribute("src");
+      if (ref.current === gen) ref.current++;
+      if (img) cancelImage(img);
     };
-  }, [src, attempt]);
+  }, [node.id, src, attempt]);
 
-  // Fetch neighbours only once the visible photo has arrived.
+  // Fetch neighbours only once the visible photo has arrived. The ones that stop
+  // being neighbours are cancelled, or the next thing opened waits behind them.
   const ready = natural !== null;
   const preloadKey = preload.join("\n");
+  const preloads = useRef(new Map<string, HTMLImageElement>());
   useEffect(() => {
-    if (!ready || !preloadKey) return;
-    for (const url of preloadKey.split("\n")) {
+    const wanted = preloadKey ? preloadKey.split("\n") : [];
+    for (const [url, img] of preloads.current) {
+      // While the visible photo is still loading, keep only its own download so
+      // earlier neighbours (e.g. B during rapid A->B->C) don't compete with it.
+      if (url === src || (ready && wanted.includes(url))) continue;
+      cancelImage(img);
+      preloads.current.delete(url);
+    }
+    if (!ready) return;
+    for (const url of wanted) {
+      if (preloads.current.has(url)) continue;
       const img = new Image();
       img.decoding = "async";
       img.src = url;
+      preloads.current.set(url, img);
     }
-  }, [ready, preloadKey]);
+  }, [ready, preloadKey, src]);
+  useEffect(() => {
+    const held = preloads.current;
+    return () => {
+      held.forEach(cancelImage);
+      held.clear();
+    };
+  }, []);
 
   // ---- pointer gestures: pan, pinch, swipe, double-tap -----------------------
 
@@ -358,6 +381,8 @@ export default function PhotoPreview({
               transform: `translate(${view.x + swipe}px, ${view.y}px) scale(${view.scale}) rotate(${view.turn}deg)`,
             }}
             onLoad={(e) => {
+              loadGen.current++;
+              setFailed(null);
               const { naturalWidth: w, naturalHeight: h } = e.currentTarget;
               setLoaded({ id: node.id, natural: { w, h } });
               onMeta(node.id, w, h);
@@ -365,7 +390,12 @@ export default function PhotoPreview({
             onError={(e) => {
               // An aborted request (src removed above) is not a failure.
               if (!e.currentTarget.getAttribute("src")) return;
-              void probeFailure(src).then((p) => setFailed({ id: node.id, problem: p }));
+              const gen = loadGen.current;
+              const id = node.id;
+              void probeFailure(src).then((p) => {
+                if (loadGen.current !== gen) return;
+                setFailed({ id, problem: p });
+              });
             }}
           />
         )}

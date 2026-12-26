@@ -23,32 +23,32 @@ export function UploadProvider({
   const qc = useQueryClient();
   const touched = useRef(new Set<Id>());
   const flush = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [manager] = useState(
-    () =>
-      new UploadManager({
-        transport: httpTransport,
-        hasher: new WorkerHasher(),
-        storage: localUploadStorage(userId),
-        concurrency,
-        dedupMinBytes,
-        // Coalesce progress notifications to ~8 renders per second.
-        schedule: (f) => setTimeout(f, 120),
-        onCompleted: (_node, parentId) => {
-          touched.current.add(parentId);
-          if (flush.current) return;
-          flush.current = setTimeout(() => {
-            flush.current = null;
-            const parents = [...touched.current];
-            touched.current.clear();
-            for (const p of parents) void qc.invalidateQueries({ queryKey: ["children", p] });
-            void qc.invalidateQueries({ queryKey: ["tree"] });
-            void qc.invalidateQueries({ queryKey: ["me"] });
-            void qc.invalidateQueries({ queryKey: ["recent"] });
-            void qc.invalidateQueries({ queryKey: ["storage"] });
-          }, 400);
-        },
-      }),
-  );
+  const [manager] = useState(() => {
+    // Refreshes the folders that changed, a few hundred milliseconds apart at most.
+    const refresh = (parentId: Id) => {
+      touched.current.add(parentId);
+      if (flush.current) return;
+      flush.current = setTimeout(() => {
+        flush.current = null;
+        const parents = [...touched.current];
+        touched.current.clear();
+        for (const p of parents) void qc.invalidateQueries({ queryKey: ["children", p] });
+        for (const key of ["tree", "me", "recent", "search", "storage"]) void qc.invalidateQueries({ queryKey: [key] });
+      }, 400);
+    };
+    return new UploadManager({
+      transport: httpTransport,
+      hasher: new WorkerHasher(),
+      storage: localUploadStorage(userId),
+      concurrency,
+      dedupMinBytes,
+      // Coalesce progress notifications to ~8 renders per second.
+      schedule: (f) => setTimeout(f, 120),
+      onCompleted: (_node, parentId) => refresh(parentId),
+      // A folder upload adds folders above the files, also to the one on screen.
+      onFolder: refresh,
+    });
+  });
   useEffect(() => manager.setConcurrency(concurrency), [manager, concurrency]);
   useEffect(() => manager.setDedupMinBytes(dedupMinBytes), [manager, dedupMinBytes]);
   const session = useSessionState();

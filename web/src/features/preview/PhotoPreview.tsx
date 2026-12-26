@@ -10,7 +10,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import type { DriveNode } from "@/api/types";
-import { probeFailure, type LoadProblem } from "./media";
+import { cancelImage, probeFailure, type LoadProblem } from "./media";
 import { CinemaButton, PreviewFailure, SideArrows } from "./parts";
 
 const MAX_SCALE = 8;
@@ -201,22 +201,38 @@ export default function PhotoPreview({
     const img = imgRef.current;
     if (!img) return;
     if (img.getAttribute("src") !== src) img.setAttribute("src", src);
-    return () => {
-      if (!img.complete) img.removeAttribute("src");
-    };
+    return () => cancelImage(img);
   }, [src, attempt]);
 
-  // Fetch neighbours only once the visible photo has arrived.
+  // Fetch neighbours only once the visible photo has arrived. The ones that stop
+  // being neighbours are cancelled, or the next thing opened waits behind them.
   const ready = natural !== null;
   const preloadKey = preload.join("\n");
+  const preloads = useRef(new Map<string, HTMLImageElement>());
   useEffect(() => {
-    if (!ready || !preloadKey) return;
-    for (const url of preloadKey.split("\n")) {
+    const wanted = preloadKey ? preloadKey.split("\n") : [];
+    for (const [url, img] of preloads.current) {
+      // The one now on screen stays listed, so closing cancels it too.
+      if (url === src || wanted.includes(url)) continue;
+      cancelImage(img);
+      preloads.current.delete(url);
+    }
+    if (!ready) return;
+    for (const url of wanted) {
+      if (preloads.current.has(url)) continue;
       const img = new Image();
       img.decoding = "async";
       img.src = url;
+      preloads.current.set(url, img);
     }
-  }, [ready, preloadKey]);
+  }, [ready, preloadKey, src]);
+  useEffect(() => {
+    const held = preloads.current;
+    return () => {
+      held.forEach(cancelImage);
+      held.clear();
+    };
+  }, []);
 
   // ---- pointer gestures: pan, pinch, swipe, double-tap -----------------------
 

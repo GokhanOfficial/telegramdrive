@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ArchiveEntry, ArchiveListing, DriveNode } from "@/api/types";
@@ -219,6 +219,18 @@ describe("archive preview", () => {
     await user.click(screen.getByRole("button", { name: "Preview logo.png" }));
     const img = await screen.findByRole("img", { name: "logo.png" });
     expect(img.getAttribute("src")).toBe("/api/nodes/7/archive/entry?index=4&inline=1");
+  });
+
+  it("cancels a picture that is still downloading when the viewer goes back", async () => {
+    const { user } = show();
+    await user.click(await screen.findByRole("button", { name: /^assets/ }));
+    await user.click(screen.getByRole("button", { name: "Preview logo.png" }));
+    const img = await screen.findByRole("img", { name: "logo.png" });
+    await user.click(screen.getByRole("button", { name: "Back to archive" }));
+    expect(img.getAttribute("src")).toBeNull();
+    // Nothing fetches it again to find out why it "failed".
+    fireEvent.error(img);
+    expect(requests.filter((u) => u.includes("/entry"))).toEqual([]);
   });
 
   it("says when a member can't be read as text", async () => {

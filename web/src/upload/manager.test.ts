@@ -225,6 +225,18 @@ describe("chunkRange", () => {
 });
 
 describe("UploadManager", () => {
+  it("reports each folder that gained a folder during a folder upload", async () => {
+    const server = new FakeServer(10, 4);
+    const parents: string[] = [];
+    const { m } = setup(server, { onFolder: (p) => parents.push(p) });
+    m.add([
+      { file: makeFile(10, "a.bin"), parentId: "0", dirs: ["top", "sub"] },
+      { file: makeFile(10, "b.bin"), parentId: "0", dirs: ["top"] },
+    ]);
+    await settle(m);
+    expect(parents.sort()).toEqual(["0", "0/top"]);
+  });
+
   it("uploads every part on the chunk grid with bounded concurrency", async () => {
     const server = new FakeServer(10, 4);
     const { m, completed } = setup(server, { concurrency: 2 });

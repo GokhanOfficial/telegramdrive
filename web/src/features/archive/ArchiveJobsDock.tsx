@@ -17,7 +17,7 @@ const POLL_MS = 1500;
 const isActive = (j: ArchiveJob) => j.state === "queued" || j.state === "running";
 
 /** Explorer caches that show extracted or created files. */
-const EXPLORER_KEYS = [["children"], ["node"], ["tree"], ["storage"], ["me"], ["recent"], ["trash"]] as const;
+const EXPLORER_KEYS = [["children"], ["node"], ["tree"], ["storage"], ["me"], ["recent"], ["search"], ["trash"]] as const;
 
 /** Server-side extract / compress jobs, above the transfers panel. */
 export function ArchiveJobsDock() {

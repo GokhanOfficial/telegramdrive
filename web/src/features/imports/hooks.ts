@@ -10,7 +10,7 @@ export const POLL_MS = 3000;
 export const isActiveState = (s: ImportSessionState) => s === "listening" || s === "queued" || s === "running";
 
 /** Explorer caches that show imported files; refreshed as imports complete. */
-const EXPLORER_KEYS = [["children"], ["node"], ["tree"], ["storage"], ["me"], ["recent"]] as const;
+const EXPLORER_KEYS = [["children"], ["node"], ["tree"], ["storage"], ["me"], ["recent"], ["search"]] as const;
 
 /** Refreshes the explorer whenever `completed` grows (not on first sight of a value). */
 export function useRefreshOnCompleted(completed: number | undefined): void {

@@ -158,20 +158,27 @@ const picture = (name: string) => screen.getByRole("img", { name }) as HTMLImage
 
 const preloaded: string[] = [];
 const downloaded: string[] = [];
+/** The off-screen images of the preloader; jsdom never finishes loading them. */
+const fetching: HTMLImageElement[] = [];
+const stillFetching = () => fetching.map((i) => i.getAttribute("src")).filter(Boolean);
 
 beforeEach(() => {
   players.length = 0;
   preloaded.length = 0;
+  fetching.length = 0;
   downloaded.length = 0;
   localStorage.clear();
-  vi.stubGlobal(
-    "Image",
-    class {
-      set src(v: string) {
+  vi.stubGlobal("Image", function () {
+    const img = document.createElement("img");
+    Object.defineProperty(img, "src", {
+      set(v: string) {
         preloaded.push(v);
-      }
-    },
-  );
+        img.setAttribute("src", v);
+      },
+    });
+    fetching.push(img);
+    return img;
+  });
   vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
     downloaded.push(this.getAttribute("href") ?? "");
   });
@@ -233,6 +240,27 @@ describe("photo lightbox", () => {
     fireEvent.load(picture("b.png"));
     // The previous photo (1 MiB) is fetched ahead, the 40 MiB next one is not.
     expect(preloaded).toEqual(["/api/nodes/1/content?inline=1"]);
+  });
+
+  it("cancels neighbours that are still downloading once they are left behind", async () => {
+    const url = (id: string) => `/api/nodes/${id}/content?inline=1`;
+    const user = await openPreview([file("1", "a.jpg"), file("2", "b.jpg"), file("3", "c.jpg")], "b.jpg");
+    fireEvent.load(picture("b.jpg"));
+    expect(stillFetching()).toEqual([url("3"), url("1")]);
+
+    // c is two steps away now and goes; a, now on screen, is left to finish.
+    await user.keyboard("{ArrowLeft}");
+    expect(stillFetching()).toEqual([url("1")]);
+    fireEvent.load(picture("a.jpg"));
+    expect(stillFetching()).toEqual([url("1"), url("2")]);
+
+    // Moving on to the one being fetched keeps that download, closing ends it.
+    await user.keyboard("{ArrowRight}");
+    expect(picture("b.jpg").getAttribute("src")).toBe(url("2"));
+    expect(stillFetching()).toEqual([url("1"), url("2")]);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(stillFetching()).toEqual([]);
   });
 
   it("offers a download when the browser can't decode the image", async () => {

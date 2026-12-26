@@ -140,6 +140,8 @@ export interface ManagerOptions {
   /** Coalesces change notifications (the UI passes requestAnimationFrame). */
   schedule?: (flush: () => void) => void;
   onCompleted?: (node: DriveNode, parentId: Id) => void;
+  /** A folder upload made sure a folder exists in `parentId`. */
+  onFolder?: (parentId: Id) => void;
 }
 
 /**
@@ -224,7 +226,7 @@ export function canRetry(v: Pick<UploadView, "state" | "error">): boolean {
 }
 
 export class UploadManager {
-  private readonly o: Required<Omit<ManagerOptions, "onCompleted">> & Pick<ManagerOptions, "onCompleted">;
+  private readonly o: Required<Omit<ManagerOptions, "onCompleted" | "onFolder">> & Pick<ManagerOptions, "onCompleted" | "onFolder">;
   private readonly items = new Map<string, Item>();
   private readonly dirCache = new Map<string, Promise<Id>>();
   private readonly listeners = new Set<() => void>();
@@ -689,7 +691,11 @@ export class UploadManager {
       if (!p) {
         p = this.o.transport.ensureDir(id, name);
         this.dirCache.set(path, p);
-        p.catch(() => this.dirCache.delete(path));
+        const parent = id;
+        p.then(
+          () => this.o.onFolder?.(parent),
+          () => this.dirCache.delete(path),
+        );
       }
       id = await p;
     }

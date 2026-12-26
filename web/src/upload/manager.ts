@@ -188,6 +188,7 @@ interface Item {
   mtime: number;
   parentId: Id;
   dirs: string[];
+  dirCache: Map<string, Promise<Id>> | null;
   conflict: UploadConflictPolicy | undefined;
   relDir: string;
   state: UploadState;
@@ -228,7 +229,6 @@ export function canRetry(v: Pick<UploadView, "state" | "error">): boolean {
 export class UploadManager {
   private readonly o: Required<Omit<ManagerOptions, "onCompleted" | "onFolder">> & Pick<ManagerOptions, "onCompleted" | "onFolder">;
   private readonly items = new Map<string, Item>();
-  private readonly dirCache = new Map<string, Promise<Id>>();
   private readonly listeners = new Set<() => void>();
   private snapshot: UploadView[] = [];
   private dirty = true;
@@ -279,16 +279,24 @@ export class UploadManager {
   }
 
   add(entries: AddEntry[]): void {
+    // Scope folder creation promises to this upload batch so a folder moved
+    // between batches is resolved fresh on the server.
+    const batchDirs = new Map<string, Promise<Id>>();
     for (const e of entries) {
       const mtime = Math.floor(e.file.lastModified / 1000);
       const dirs = e.dirs ?? [];
       // Dropping the file of an interrupted upload again resumes that upload.
       const waiting = this.findWaiting(e.file, mtime, e.parentId, dirs.join("/"));
       if (waiting) this.attach(waiting, e.file);
-      else this.newItem(e.file.name, e.file.size, mtime, e.parentId, dirs, e.file, undefined, e.conflict);
+      else this.newItem(e.file.name, e.file.size, mtime, e.parentId, dirs, e.file, undefined, e.conflict, dirs.length > 0 ? batchDirs : null);
     }
     this.changed();
     this.pump();
+  }
+
+  hasActive(): boolean {
+    for (const it of this.items.values()) if (LIVE.has(it.state)) return true;
+    return false;
   }
 
   /** Re-attaches files to uploads interrupted by a reload. Returns how many matched. */
@@ -311,6 +319,7 @@ export class UploadManager {
     if (!it || it.state !== "error") return;
     it.state = it.file ? "queued" : "needs_file";
     it.error = null;
+    if (it.dirs.length > 0) it.dirCache = new Map();
     it.abort = new AbortController();
     this.touch(it);
     this.pump();
@@ -335,6 +344,7 @@ export class UploadManager {
     if (it.uploadId) void this.o.transport.cancel(it.uploadId).catch(() => undefined);
     it.uploadId = null;
     it.file = null;
+    it.dirCache = null;
     this.touch(it);
     this.persist();
   }
@@ -477,8 +487,9 @@ export class UploadManager {
     }
 
     if (it.dirs.length > 0) {
-      it.parentId = await this.resolveDirs(it.parentId, it.dirs);
+      it.parentId = await this.resolveDirs(it.parentId, it.dirs, it.dirCache ?? new Map());
       it.dirs = [];
+      it.dirCache = null;
     }
 
     if (it.size > 0 && it.size >= this.o.dedupMinBytes && !it.segments && it.file) {
@@ -682,19 +693,19 @@ export class UploadManager {
     this.touch(it);
   }
 
-  private async resolveDirs(parentId: Id, dirs: string[]): Promise<Id> {
+  private async resolveDirs(parentId: Id, dirs: string[], dirCache: Map<string, Promise<Id>>): Promise<Id> {
     let id = parentId;
     let path = parentId;
     for (const name of dirs) {
       path += "/" + name;
-      let p = this.dirCache.get(path);
+      let p = dirCache.get(path);
       if (!p) {
         p = this.o.transport.ensureDir(id, name);
-        this.dirCache.set(path, p);
+        dirCache.set(path, p);
         const parent = id;
         p.then(
           () => this.o.onFolder?.(parent),
-          () => this.dirCache.delete(path),
+          () => dirCache.delete(path),
         );
       }
       id = await p;
@@ -737,6 +748,7 @@ export class UploadManager {
     file: FileLike | null,
     key = newKey(),
     conflict?: UploadConflictPolicy,
+    dirCache: Map<string, Promise<Id>> | null = null,
   ): Item {
     const it: Item = {
       key,
@@ -746,6 +758,7 @@ export class UploadManager {
       mtime,
       parentId,
       dirs,
+      dirCache,
       conflict,
       relDir: dirs.join("/"),
       state: "queued",

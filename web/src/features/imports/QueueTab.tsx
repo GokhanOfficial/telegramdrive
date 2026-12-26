@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bot, ChevronRight, Lock, MessageSquare } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { imports } from "@/api/endpoints";
 import { errorMessage } from "@/api/errors";
@@ -9,19 +9,22 @@ import { Badge, Button, EmptyState, Notice, ProgressBar, Spinner } from "@/compo
 import { toast } from "@/components/ui/toast";
 import { cn } from "@/lib/cn";
 import { formatRelative } from "@/lib/format";
-import { isActiveState, useRefreshOnCompleted } from "./hooks";
+import { isActiveState, reconcileImportSessions } from "./hooks";
 import { ImportItemList, SessionBadge } from "./shared";
 
 /** Tab 3: every import session with live per-file status. */
 export function QueueTab({ focusId, pollMs }: { focusId: Id | null; pollMs: number }) {
   const { t } = useTranslation();
+  const qc = useQueryClient();
   const list = useQuery({
     queryKey: ["imports", "list"],
     queryFn: ({ signal }) => imports.list(signal),
     refetchInterval: (q) => (q.state.data?.sessions.some((s) => isActiveState(s.state)) ? pollMs : false),
   });
   const sessions = list.data?.sessions ?? [];
-  useRefreshOnCompleted(list.data ? sessions.reduce((n, s) => n + s.counts.completed, 0) : undefined);
+  useEffect(() => {
+    if (list.data) reconcileImportSessions(qc, list.data.sessions, { trackActive: true, completeList: true });
+  }, [list.data, qc]);
 
   if (list.isPending) {
     return (

@@ -196,13 +196,19 @@ export default function PhotoPreview({
     return () => window.removeEventListener("keydown", onKey);
   }, [onPrev, onNext, zoomTo, reset, rotate]);
 
+  const loadGen = useRef(0);
   // Leaving a photo that is still downloading cancels it (saves bot quota).
   useEffect(() => {
+    const ref = loadGen;
+    const gen = ++ref.current;
+    setFailed(null);
     const img = imgRef.current;
-    if (!img) return;
-    if (img.getAttribute("src") !== src) img.setAttribute("src", src);
-    return () => cancelImage(img);
-  }, [src, attempt]);
+    if (img && img.getAttribute("src") !== src) img.setAttribute("src", src);
+    return () => {
+      if (ref.current === gen) ref.current++;
+      if (img) cancelImage(img);
+    };
+  }, [node.id, src, attempt]);
 
   // Fetch neighbours only once the visible photo has arrived. The ones that stop
   // being neighbours are cancelled, or the next thing opened waits behind them.
@@ -212,8 +218,9 @@ export default function PhotoPreview({
   useEffect(() => {
     const wanted = preloadKey ? preloadKey.split("\n") : [];
     for (const [url, img] of preloads.current) {
-      // The one now on screen stays listed, so closing cancels it too.
-      if (url === src || wanted.includes(url)) continue;
+      // While the visible photo is still loading, keep only its own download so
+      // earlier neighbours (e.g. B during rapid A->B->C) don't compete with it.
+      if (url === src || (ready && wanted.includes(url))) continue;
       cancelImage(img);
       preloads.current.delete(url);
     }
@@ -374,6 +381,8 @@ export default function PhotoPreview({
               transform: `translate(${view.x + swipe}px, ${view.y}px) scale(${view.scale}) rotate(${view.turn}deg)`,
             }}
             onLoad={(e) => {
+              loadGen.current++;
+              setFailed(null);
               const { naturalWidth: w, naturalHeight: h } = e.currentTarget;
               setLoaded({ id: node.id, natural: { w, h } });
               onMeta(node.id, w, h);
@@ -381,7 +390,12 @@ export default function PhotoPreview({
             onError={(e) => {
               // An aborted request (src removed above) is not a failure.
               if (!e.currentTarget.getAttribute("src")) return;
-              void probeFailure(src).then((p) => setFailed({ id: node.id, problem: p }));
+              const gen = loadGen.current;
+              const id = node.id;
+              void probeFailure(src).then((p) => {
+                if (loadGen.current !== gen) return;
+                setFailed({ id, problem: p });
+              });
             }}
           />
         )}

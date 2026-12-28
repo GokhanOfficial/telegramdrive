@@ -1328,6 +1328,7 @@ export const tr: Messages = {
     unsupported_archive: "Bu arşiv türü desteklenmiyor. ZIP, RAR veya 7z kullanın; .z01 şeklinde bölünmüş ZIP'ler desteklenmiyor.",
     interrupted: "Bu iş sürerken sunucu yeniden başladı. İşi yeniden başlatın.",
     canceled: "İptal edildi.",
+    archive_busy: "Başka bir arşiv işleniyor. Biraz sonra yeniden deneyin.",
     archive_queue_full: "Bekleyen arşiv işi çok fazla. Birinin bitmesini bekleyin.",
     job_active: "İş hâlâ sürüyor. Önce iptal edin.",
     encrypted_archive_entry: "Bu dosya arşivin içinde parola korumalı ve burada açılamıyor.",

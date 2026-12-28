@@ -19,6 +19,7 @@ import (
 	arc "github.com/GokhanOfficial/telegramdrive/internal/archive"
 	"github.com/GokhanOfficial/telegramdrive/internal/caption"
 	"github.com/GokhanOfficial/telegramdrive/internal/config"
+	"github.com/GokhanOfficial/telegramdrive/internal/tg"
 )
 
 type archiveJob struct {
@@ -93,6 +94,8 @@ func archiveError(e error) *arc.Error {
 		return &arc.Error{Code: "quota_exceeded", Message: "Quota exceeded"}
 	case errors.Is(e, errSpoolFull), errors.Is(e, errSpoolIO), errors.Is(e, errStageSize):
 		return arc.Disk
+	case errors.Is(e, errUploadBusy), noRoute(e), errors.As(e, new(tg.FloodWait)), telegramTransient(e):
+		return unavailable
 	case errors.Is(e, caption.ErrNameInvalid), errors.Is(e, caption.ErrPathInvalid), errors.Is(e, caption.ErrPathTooLong):
 		return arc.Invalid
 	case errors.Is(e, sql.ErrNoRows):
@@ -111,6 +114,8 @@ func archiveFailure(w http.ResponseWriter, e error) {
 		status = 423
 	case "storage_unavailable":
 		status = 503
+	case "archive_busy":
+		status = http.StatusTooManyRequests
 	case "invalid_selection", "invalid_id", "invalid_name":
 		status = 400
 	}

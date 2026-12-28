@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,9 @@ type server struct {
 	inspectSlot chan struct{}
 	activeMu    sync.Mutex
 	activeParts map[int64]int
+	// Guarded by activeMu: the last copy routed to each account, in turn.
+	copyTurns   uint64
+	copyTurn    map[int64]uint64
 	partLocks   [128]sync.Mutex
 	routeLocks  [16]sync.Mutex // by owner, see routePart
 	uploadSlots sync.Mutex
@@ -64,7 +68,7 @@ type server struct {
 	closeStorage  func() error
 	accounts      *accounts.Store
 	router        *accounts.Router
-	uploadLocks   [64]sync.RWMutex
+	uploadLocks   keyedLocks // by upload, see lockUpload
 	uploadWork    chan struct{}
 	streamOwner   string
 	spool         uploadSpool
@@ -72,6 +76,8 @@ type server struct {
 	multipart     s3Multipart
 	sessions      *kratos.Sessions
 	inviteMu      sync.Mutex
+	importMu      sync.Mutex
+	importRetries map[int64]int // failed runs of queued import items, by item
 
 	reads         readBalancer
 	downloadCache *chunkcache.Cache
@@ -276,9 +282,27 @@ func problem(w http.ResponseWriter, status int, code, message string) {
 	respond(w, status, map[string]any{"error": map[string]string{"code": code, "message": message}})
 }
 
+// retryAfter tells the client when to try again, if that is known.
+func retryAfter(w http.ResponseWriter, at time.Time) {
+	if wait := time.Until(at); wait > 0 {
+		w.Header().Set("Retry-After", strconv.FormatInt(int64(wait.Seconds())+1, 10))
+	}
+}
+
 func failed(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, sql.ErrNoRows) {
+	var unavailable accounts.ErrNoAccount
+	var flood tg.FloodWait
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
 		problem(w, http.StatusNotFound, "not_found", "Resource not found")
+		return
+	case errors.As(err, &unavailable):
+		retryAfter(w, unavailable.RetryAt)
+		problem(w, http.StatusServiceUnavailable, "account_unavailable", "No Telegram account is currently available")
+		return
+	case errors.As(err, &flood):
+		retryAfter(w, time.Now().Add(flood.RetryDelay()))
+		problem(w, http.StatusServiceUnavailable, "flood_wait", "Telegram requested a pause")
 		return
 	}
 	slog.ErrorContext(r.Context(), "database operation failed", "method", r.Method, "route", r.Pattern)

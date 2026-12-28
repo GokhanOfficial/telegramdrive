@@ -72,6 +72,8 @@ type Job struct {
 	RunAt     time.Time
 	Attempts  int // failed runs so far (RetryAfter does not count)
 	DedupeKey string
+	// MaxAttempts is the worker's limit, or 0 outside of a worker.
+	MaxAttempts int
 }
 
 // JobRow is a full jobs row, for inspection and the admin UI.

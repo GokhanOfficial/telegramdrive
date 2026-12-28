@@ -1,13 +1,16 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -25,6 +28,7 @@ var (
 	errCopyUnavailable = errors.New("no Telegram account can reach both channels")
 	errCopyPending     = errors.New("Telegram copy is queued for retry")
 	errCopySourceGone  = errors.New("copy source is missing")
+	errCopyTargetGone  = errors.New("copy destination is missing")
 )
 
 type copyPart struct {
@@ -75,13 +79,55 @@ func (s *server) copyRoutes(ctx context.Context, tx *sql.Tx, source, owner, limi
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	return placeCopyParts(groups, available), nil
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	pending, err := s.pendingParts(ctx, tx, owner)
+	if err != nil {
+		return nil, err
+	}
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	routes := placeCopyParts(groups, available, pending, s.copyTurn)
+	for _, route := range routes {
+		if s.copyTurn == nil {
+			s.copyTurn = make(map[int64]uint64)
+		}
+		s.copyTurns++
+		s.copyTurn[route.account] = s.copyTurns
+	}
+	return routes, nil
+}
+
+// pendingParts counts the parts each of the owner's accounts still has to post.
+func (s *server) pendingParts(ctx context.Context, tx *sql.Tx, owner int64) (map[int64]int, error) {
+	rows, err := tx.QueryContext(ctx, s.db.Rebind(`SELECT p.account_id, COUNT(*) FROM upload_sessions u
+		JOIN upload_parts p ON p.upload_id = u.id
+		WHERE u.user_id = ? AND u.state = 'uploading' AND p.message_id IS NULL AND p.account_id IS NOT NULL
+		GROUP BY p.account_id`), owner)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	pending := make(map[int64]int)
+	for rows.Next() {
+		var account int64
+		var count int
+		if err := rows.Scan(&account, &count); err != nil {
+			return nil, err
+		}
+		pending[account] = count
+	}
+	return pending, rows.Err()
 }
 
 // Try free slots in routing order first. When an earlier part holds the
 // only slot the current part can use, move that earlier part along an
 // alternate route. Each visited channel is checked once per search.
-func placeCopyParts(groups [][]copyPart, available map[int64]int64) []copyPart {
+//
+// Accounts that serve the same channel take turns: the one with the fewest
+// pending parts first, then the one whose last copy (in turn) is longest ago.
+func placeCopyParts(groups [][]copyPart, available map[int64]int64, pending map[int64]int, turn map[int64]uint64) []copyPart {
 	result := make([]copyPart, len(groups))
 	occupants := make(map[int64][]int)
 	lastPick := make(map[int64]int)
@@ -89,7 +135,20 @@ func placeCopyParts(groups [][]copyPart, available map[int64]int64) []copyPart {
 	choose := func(index int, route copyPart) {
 		sequence++
 		lastPick[route.channel] = sequence
+		if previous := result[index]; previous.no != 0 {
+			pending[previous.account]--
+		}
+		pending[route.account]++
 		result[index] = route
+	}
+	better := func(a, b copyPart) bool {
+		if a.kind != b.kind {
+			return false // routes list the preferred kind first
+		}
+		if a.channel != b.channel {
+			return lastPick[a.channel] < lastPick[b.channel]
+		}
+		return cmp.Or(cmp.Compare(pending[a.account], pending[b.account]), cmp.Compare(turn[a.account], turn[b.account])) < 0
 	}
 	var place func(int, map[int64]bool) bool
 	place = func(index int, visited map[int64]bool) bool {
@@ -98,7 +157,7 @@ func placeCopyParts(groups [][]copyPart, available map[int64]int64) []copyPart {
 			if visited[route.channel] || int64(len(occupants[route.channel])) >= available[route.channel] {
 				continue
 			}
-			if chosen.no == 0 || (route.kind == chosen.kind && lastPick[route.channel] < lastPick[chosen.channel]) {
+			if chosen.no == 0 || better(route, chosen) {
 				chosen = route
 			}
 		}
@@ -231,9 +290,12 @@ func (s *server) runCopy(ctx context.Context, job *jobs.Job) error {
 	if err := json.Unmarshal(job.Payload, &payload); err != nil {
 		return jobs.Permanent{Cause: err}
 	}
-	release, err := s.lockUpload(ctx, payload.Upload, true)
+	release, err := s.lockUpload(ctx, payload.Upload, false)
 	if err != nil {
 		return err
+	}
+	if release == nil {
+		return uploadLocked()
 	}
 	defer release()
 	u, err := s.uploadByID(ctx, payload.Owner, payload.Upload)
@@ -243,13 +305,29 @@ func (s *server) runCopy(ctx context.Context, job *jobs.Job) error {
 	if err != nil {
 		return err
 	}
+	err = s.attemptCopy(ctx, &u)
+	if ctx.Err() == nil && job.Dies(err) {
+		// Nothing will finish this copy. Give its name and quota back now
+		// instead of when the session expires.
+		if cancelErr := s.cancelUploadLocked(ctx, u.Owner, u.ID); cancelErr != nil {
+			// Not permanent, so that another run can cancel it.
+			return fmt.Errorf("cancel a copy that failed (%v): %w", err, cancelErr)
+		}
+	}
+	return err
+}
+
+// attemptCopy runs under the upload lock. Its error is the job's outcome.
+func (s *server) attemptCopy(ctx context.Context, u *upload) error {
 	failedSources := make(map[int64]bool)
 	for {
-		_, err := s.copyUpload(ctx, u)
+		_, err := s.copyUpload(ctx, *u)
 		switch {
+		case errors.Is(err, errCopyTargetGone):
+			return jobs.Permanent{Cause: err}
 		case errors.Is(err, errCopySourceGone):
 			failedSources[*u.CopySource] = true
-			if replaceErr := s.replaceCopySource(ctx, &u, failedSources); replaceErr != nil {
+			if replaceErr := s.replaceCopySource(ctx, u, failedSources); replaceErr != nil {
 				if errors.Is(replaceErr, errCopyUnavailable) {
 					return jobs.Permanent{Cause: err}
 				}
@@ -367,6 +445,9 @@ func (s *server) copyUpload(ctx context.Context, u upload) (*node, error) {
 		parent = *u.Parent
 	}
 	_, path, err := s.ancestors(ctx, s.db, u.Owner, parent)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errors.Join(errCopyTargetGone, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -420,7 +501,11 @@ func (s *server) copyUpload(ctx context.Context, u upload) (*node, error) {
 		if u.ContentHash != nil {
 			meta.ContentHash = *u.ContentHash
 		}
-		text, err := s.encodeUploadCaption(ctx, u, meta)
+		meta, err = s.uploadCaptionMeta(ctx, u, meta)
+		if err != nil {
+			return nil, err
+		}
+		text, digest, err := s.encodeCaptionDigest(ctx, meta)
 		if err != nil {
 			return nil, err
 		}
@@ -428,7 +513,7 @@ func (s *server) copyUpload(ctx context.Context, u upload) (*node, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := s.markPartSending(ctx, u.ID, &p); err != nil {
+		if err := s.markPartSendingCaption(ctx, u.ID, &p, digest); err != nil {
 			done()
 			return nil, err
 		}
@@ -478,8 +563,10 @@ func (s *server) copyUpload(ctx context.Context, u upload) (*node, error) {
 	return s.finishUpload(ctx, u)
 }
 
-// selectCopyRoute keeps an eligible reservation, including one on a paused
-// account. It changes a permanently lost route only after reconciliation.
+// selectCopyRoute keeps an eligible reservation. A lost route, or one on a
+// paused account, is replaced by another one that is available now, but only
+// after the outcome of an earlier send is known. Without a replacement a paused
+// account is waited for.
 func (s *server) selectCopyRoute(ctx context.Context, u upload, p *uploadPart) (tg.MessageRef, tg.Peer, error) {
 	var src tg.MessageRef
 	var dst tg.Peer
@@ -498,10 +585,11 @@ func (s *server) selectCopyRoute(ctx context.Context, u upload, p *uploadPart) (
 	if err != nil {
 		return src, dst, err
 	}
-	if eligible {
-		if paused.value != nil && paused.value.After(time.Now()) {
-			return src, dst, accounts.ErrNoAccount{RetryAt: *paused.value}
-		}
+	waiting := eligible && paused.value != nil && paused.value.After(time.Now())
+	if waiting && p.Sending {
+		return src, dst, accounts.ErrNoAccount{RetryAt: *paused.value}
+	}
+	if eligible && !waiting {
 		if u.Encrypted && !vault {
 			return src, dst, errVaultPending
 		}
@@ -533,6 +621,9 @@ func (s *server) selectCopyRoute(ctx context.Context, u upload, p *uploadPart) (
 		}
 		return s.touchPlacement(ctx, tx, u.Owner, replacement.channel)
 	})
+	if waiting && errors.Is(err, errCopyUnavailable) {
+		err = accounts.ErrNoAccount{RetryAt: *paused.value}
+	}
 	if err != nil {
 		return src, dst, err
 	}
@@ -756,12 +847,51 @@ func (s *server) prepareCopies(ctx context.Context, tx *sql.Tx, owner, dest int6
 				return err
 			}
 			if !ok {
-				return errCopyUnavailable
+				return s.noCopyRoute(ctx, tx, entry.id, owner, limit)
 			}
 			result.pending = append(result.pending, queuedCopy{upload: u, top: entry.id == root})
 		}
 	}
 	return nil
+}
+
+// noCopyRoute explains why a file cannot be copied now. A client may repeat its
+// request after a pause, but must give up if no account reaches both channels.
+func (s *server) noCopyRoute(ctx context.Context, tx *sql.Tx, source, owner, limit int64) error {
+	if _, _, err := s.planCopy(ctx, tx, source, owner, limit, true); err != nil {
+		return err
+	}
+	until := time.Now().UTC()
+	err := tx.QueryRowContext(ctx, s.db.Rebind(`SELECT a.paused_until FROM file_parts p
+		JOIN account_channels ac ON ac.channel_id = p.channel_id AND ac.is_admin = TRUE
+		JOIN accounts a ON a.id = ac.account_id AND a.owner_user_id = ? AND a.enabled = TRUE AND (a.kind = 'bot' OR a.is_premium = TRUE)
+		WHERE p.node_id = ? AND a.paused_until > ? ORDER BY a.paused_until LIMIT 1`), owner, source, until).Scan(&until)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	return accounts.ErrNoAccount{RetryAt: until}
+}
+
+// dropCopy cancels a copy that has not reached Telegram yet, so that a client
+// which gets an error can send its request again. It leaves alone a copy that
+// a worker has taken over, and one with a posted or uncertain part.
+func (s *server) dropCopy(ctx context.Context, u upload) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	release, err := s.lockUpload(ctx, u.ID, false)
+	if err != nil || release == nil {
+		return err
+	}
+	defer release()
+	current, err := s.uploadByID(ctx, u.Owner, u.ID)
+	if err != nil || current.State != "uploading" {
+		return err
+	}
+	parts, err := s.uploadParts(ctx, u.ID)
+	if err != nil || slices.ContainsFunc(parts, func(p uploadPart) bool { return p.Sending || p.Message != nil }) {
+		return err
+	}
+	return s.cancelUploadLocked(ctx, u.Owner, u.ID)
 }
 
 func (s *server) completeCopy(ctx context.Context, u upload) (*node, error) {

@@ -10,10 +10,12 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/GokhanOfficial/telegramdrive/internal/jobs"
 	"github.com/GokhanOfficial/telegramdrive/internal/s3auth"
 )
 
@@ -206,7 +208,12 @@ func (d protocolDrive) s3Copy(w http.ResponseWriter, r *http.Request, path s3Pat
 	if src.marker {
 		return s3NoKey
 	}
-	_, n, err := d.copy(r.Context(), src.names, path.names, r.Header.Get("If-None-Match") != "*", false, true)
+	var n node
+	if slices.Equal(src.names, path.names) {
+		n, err = d.s3ReplaceMetadata(r, path)
+	} else {
+		_, n, err = d.copy(r.Context(), src.names, path.names, r.Header.Get("If-None-Match") != "*", false, true)
+	}
 	if err != nil {
 		return err
 	}
@@ -217,6 +224,42 @@ func (d protocolDrive) s3Copy(w http.ResponseWriter, r *http.Request, path s3Pat
 		ETag         string
 	}{XMLNS: s3Namespace, LastModified: s3Time(n.Modified), ETag: s3ETag(n)})
 	return nil
+}
+
+// s3ReplaceMetadata serves a copy of an object onto itself, which is how S3
+// clients such as rclone set the modification time of an object.
+func (d protocolDrive) s3ReplaceMetadata(r *http.Request, path s3Path) (node, error) {
+	if !strings.EqualFold(r.Header.Get("X-Amz-Metadata-Directive"), "REPLACE") {
+		return node{}, s3Invalid
+	}
+	req, err := s3UploadRequest(r, path)
+	if err != nil {
+		return node{}, err
+	}
+	var n node
+	ctx := r.Context()
+	err = d.change(ctx, func(tx *sql.Tx) error {
+		current, err := d.lookup(ctx, tx, path.names)
+		if err != nil {
+			return err
+		}
+		if current.Kind != "file" {
+			return sql.ErrNoRows
+		}
+		if !req.overwrite {
+			return errPrecondition
+		}
+		if _, err := tx.ExecContext(ctx, d.s.db.Rebind(`UPDATE nodes SET modified_at = ?, mime = COALESCE(NULLIF(?, ''), mime),
+			caption_rev = caption_rev + 1 WHERE id = ?`), req.mtime, req.mime, nodeID(current)); err != nil {
+			return err
+		}
+		if _, err := d.s.jobs.EnqueueTx(ctx, tx, captionJob, nil, jobs.Dedupe(captionJob)); err != nil {
+			return err
+		}
+		n, err = d.s.activeNode(ctx, tx, d.owner, nodeID(current))
+		return err
+	})
+	return n, err
 }
 
 func (d protocolDrive) s3Content(w http.ResponseWriter, r *http.Request, path s3Path) error {

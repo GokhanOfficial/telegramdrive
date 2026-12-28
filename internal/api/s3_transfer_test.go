@@ -276,3 +276,47 @@ func TestS3OperationTimesOut(t *testing.T) {
 	}
 	w.idle(t)
 }
+
+// One user must not be able to take all multipart capacity of the server.
+func TestS3MultipartLimitsPerUser(t *testing.T) {
+	w := newS3Wire(t)
+	other := *w
+	other.key = s3TestKey{ID: hex.EncodeToString(randBytes(16)), Secret: hex.EncodeToString(randBytes(32))}
+	correctnessSQL(t, w.s, "INSERT INTO users (username,created_at) VALUES ('other',?)", time.Now().UTC())
+	if err := w.s.db.InTx(t.Context(), func(tx *sql.Tx) error {
+		return w.s.insertS3Credential(t.Context(), tx, 2, driveCredentialInfo{ID: other.key.ID, Label: "test", CreatedAt: time.Now().UTC()}, other.key.Secret)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	initiate := func(w *s3Wire, want int) string {
+		t.Helper()
+		_, body := w.expect(t, "POST", "/big?uploads=", "", want)
+		w.idle(t)
+		var initiated struct{ UploadId string }
+		_ = xml.Unmarshal([]byte(body), &initiated)
+		return "/big?uploadId=" + initiated.UploadId
+	}
+	part := func(w *s3Wire, upload string, no, want int) {
+		t.Helper()
+		w.expect(t, "PUT", fmt.Sprintf("%s&partNumber=%d", upload, no), "part", want)
+		<-w.status
+		w.idle(t)
+	}
+	var uploads []string
+	for range s3MaxUserUploads {
+		uploads = append(uploads, initiate(w, 200))
+	}
+	initiate(w, 503)
+	theirs := initiate(&other, 200)
+
+	for no := 1; no <= s3MaxUserParts; no++ { // over all of the user's uploads
+		part(w, uploads[no%2], no, 200)
+	}
+	part(w, uploads[2], 1, 503)
+	part(w, uploads[1], 1, 200) // replaces one
+	part(&other, theirs, 1, 200)
+	w.expect(t, "DELETE", uploads[1], "", 204)
+	w.idle(t)
+	part(w, uploads[2], 1, 200)
+	initiate(w, 200)
+}

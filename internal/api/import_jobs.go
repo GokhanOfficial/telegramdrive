@@ -211,6 +211,44 @@ type importTask struct {
 	storage                    tg.ImportStorage
 }
 
+const (
+	// importRetryLimit is how often an import item is tried again after a
+	// failure on Telegram's side. The count is kept in memory: a restart only
+	// grants more tries.
+	importRetryLimit   = 5
+	importRetryBackoff = 15 * time.Second
+)
+
+// retryImport counts a transient failure of an item and returns when to try it
+// again, or the zero time once it failed too often.
+func (s *server) retryImport(item int64) time.Time {
+	s.importMu.Lock()
+	defer s.importMu.Unlock()
+	n := s.importRetries[item]
+	if n >= importRetryLimit {
+		return time.Time{}
+	}
+	if s.importRetries == nil {
+		s.importRetries = make(map[int64]int)
+	}
+	s.importRetries[item] = n + 1
+	return time.Now().Add(importRetryBackoff << n)
+}
+
+func (s *server) forgetImportRetries(item int64) {
+	s.importMu.Lock()
+	defer s.importMu.Unlock()
+	delete(s.importRetries, item)
+}
+
+// reportImport records a pause or the loss of the account an import reads
+// from, so that nothing else calls it meanwhile.
+func (s *server) reportImport(ctx context.Context, account int64, err error) {
+	if errors.As(err, new(tg.FloodWait)) || errors.Is(err, tg.ErrAuthRevoked) {
+		_ = s.router.Report(context.WithoutCancel(ctx), account, err)
+	}
+}
+
 func (t *importTask) lease() string { return "import:" + strconv.FormatInt(t.id, 10) }
 
 func (s *server) nextImport(ctx context.Context, id int64) (*importTask, error) {
@@ -264,6 +302,7 @@ func (s *server) runImport(ctx context.Context, job *jobs.Job) error {
 		}
 		err = s.importOne(ctx, task)
 		if err == nil {
+			s.forgetImportRetries(task.id)
 			continue
 		}
 		if ctx.Err() != nil {
@@ -289,6 +328,11 @@ func (s *server) runImport(ctx context.Context, job *jobs.Job) error {
 		case errors.As(err, &unavailable) && !unavailable.RetryAt.IsZero():
 			note = "Waiting for an upload account"
 			retry = unavailable.RetryAt
+		case telegramTransient(err):
+			// An uncertain post belongs to the cancelled upload of this run,
+			// whose cleanup finds and deletes it.
+			note = "Telegram is temporarily unreachable"
+			retry = s.retryImport(task.id)
 		case errors.Is(err, errQuota):
 			note = "Storage quota exceeded"
 		case errors.Is(err, errMissingParent), errors.Is(err, sql.ErrNoRows):
@@ -302,6 +346,8 @@ func (s *server) runImport(ctx context.Context, job *jobs.Job) error {
 		}
 		if !retry.IsZero() {
 			state = "queued"
+		} else {
+			s.forgetImportRetries(task.id)
 		}
 		now := time.Now().UTC()
 		err = s.db.InTx(ctx, func(tx *sql.Tx) error {
@@ -358,13 +404,14 @@ func (s *server) importOne(ctx context.Context, t *importTask) error {
 	return err
 }
 
-func (t *importTask) stream(ctx context.Context) (io.Reader, func()) {
+func (s *server) streamImport(ctx context.Context, t *importTask) (io.Reader, func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	reader, writer := io.Pipe()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		err := t.storage.ReadImportFile(ctx, tg.AccountID(t.account), t.file, writer)
+		s.reportImport(ctx, t.account, err)
 		_ = writer.CloseWithError(err)
 	}()
 	return reader, func() {
@@ -416,7 +463,7 @@ func (d protocolDrive) copyImport(ctx context.Context, u upload, p *uploadPart, 
 	if err != nil {
 		return false, err
 	}
-	text, err := s.encodeCaption(ctx, caption.Meta{User: d.username, ID: u.UID, Path: prefix + "/" + u.Name, Part: 1, Parts: 1, Size: u.Size, MTime: u.MTime.Unix(), PartHash: caption.UnhashedPart})
+	text, digest, err := s.encodeCaptionDigest(ctx, caption.Meta{User: d.username, ID: u.UID, Path: prefix + "/" + u.Name, Part: 1, Parts: 1, Size: u.Size, MTime: u.MTime.Unix(), PartHash: caption.UnhashedPart})
 	if err != nil {
 		return false, err
 	}
@@ -425,10 +472,11 @@ func (d protocolDrive) copyImport(ctx context.Context, u upload, p *uploadPart, 
 		return false, err
 	}
 	defer release()
-	if err := s.markPartSending(ctx, u.ID, p); err != nil {
+	if err := s.markPartSendingCaption(ctx, u.ID, p, digest); err != nil {
 		return false, err
 	}
 	ref, err := t.storage.CopyImportFile(ctx, tg.AccountID(t.account), t.file, tg.ChannelRef{ChannelID: telegram}, text)
+	s.reportImport(ctx, t.account, err)
 	if errors.Is(err, tg.ErrUnsupported) && !errors.Is(err, tg.ErrOutcomeUnknown) {
 		// Give the normal stream router a fresh reservation and charge its bytes.
 		_, err = s.db.ExecContext(ctx, s.db.Rebind(`UPDATE upload_parts SET account_id=NULL,channel_id=NULL,sending=FALSE,send_floor=NULL WHERE upload_id=? AND part_no=1`), u.ID)

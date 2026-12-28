@@ -109,6 +109,21 @@ func (s *server) trashTree(ctx context.Context, tx *sql.Tx, owner, id int64, now
 	if err != nil {
 		return err
 	}
+	// Queued copies into the folder can no longer finish. Uploads stay: their
+	// client may still restore the folder and resume them.
+	result, err := tx.ExecContext(ctx, s.db.Rebind(subtree+`UPDATE upload_sessions SET state = 'cancelled', updated_at = ?
+		WHERE user_id = ? AND state = 'uploading' AND copy_source_id IS NOT NULL AND parent_id IN (SELECT id FROM subtree)`),
+		id, owner, owner, now, owner)
+	if err != nil {
+		return err
+	}
+	if cancelled, err := result.RowsAffected(); err != nil {
+		return err
+	} else if cancelled != 0 {
+		if _, err := s.jobs.EnqueueTx(ctx, tx, expiredUploadJob, nil, jobs.Dedupe(expiredUploadJob)); err != nil {
+			return err
+		}
+	}
 	// Later runs exclude trash. Preserve the last confirmation until recomputed after restore.
 	_, err = tx.ExecContext(ctx, s.db.Rebind(`UPDATE folder_stats SET frozen = TRUE,
 		computed_at = COALESCE((SELECT computed_at FROM folder_size_runs WHERE user_id = ? AND computed_at > folder_stats.computed_at), computed_at)

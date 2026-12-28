@@ -118,6 +118,7 @@ type Visit func(Entry, io.Reader) error
 // Walk validates the complete listing before Begin. A nil visitor only inspects.
 func Walk(ctx context.Context, v Volumes, l config.ArchiveConfig, pw string, begin func(Info) error, visit Visit) (info Info, err error) {
 	info.Volumes = v
+	var stopped error // returned by begin or visit, not caused by the archive
 	defer func() {
 		if recover() != nil {
 			err = Invalid
@@ -142,6 +143,8 @@ func Walk(ctx context.Context, v Volumes, l config.ArchiveConfig, pw string, beg
 			err = ae
 		case ctx.Err() != nil:
 			err = context.Cause(ctx)
+		case stopped != nil:
+			err = stopped
 		default:
 			err = Invalid
 		}
@@ -206,8 +209,18 @@ func Walk(ctx context.Context, v Volumes, l config.ArchiveConfig, pw string, beg
 		}
 	case bytes.Equal(sig[:], []byte("7z\xbc\xaf\x27\x1c")):
 		info.Format = "7z"
-		sevenMu.Lock()
-		defer sevenMu.Unlock()
+		var busy <-chan time.Time
+		if visit == nil {
+			busy = time.After(sevenInspectWait)
+		}
+		select {
+		case sevenSlot <- struct{}{}:
+			defer func() { <-sevenSlot }()
+		case <-ctx.Done():
+			return info, context.Cause(ctx)
+		case <-busy:
+			return info, Busy
+		}
 		var start [32]byte
 		if _, e := v.ReadAt(start[:], 0); e != nil {
 			return info, nextSplit(v)
@@ -332,8 +345,8 @@ func Walk(ctx context.Context, v Volumes, l config.ArchiveConfig, pw string, beg
 		}
 		defer rr.Close()
 	}
-	if err = begin(info); err != nil {
-		return info, err
+	if stopped = begin(info); stopped != nil {
+		return info, stopped
 	}
 	var written int64
 	for _, a := range list {
@@ -346,8 +359,8 @@ func Walk(ctx context.Context, v Volumes, l config.ArchiveConfig, pw string, beg
 			}
 		}
 		if a.Dir || a.Skip {
-			if err = visit(a, nil); err != nil {
-				return info, err
+			if stopped = visit(a, nil); stopped != nil {
+				return info, stopped
 			}
 			continue
 		}
@@ -361,10 +374,10 @@ func Walk(ctx context.Context, v Volumes, l config.ArchiveConfig, pw string, beg
 			}
 		}
 		r := &checked{ctx: ctx, stream: stream, entry: a, limits: l, total: &written, archive: size, locked: a.locked}
-		err = visit(a, r)
+		stopped = visit(a, r)
 		stream.Close()
-		if err != nil {
-			return info, err
+		if stopped != nil {
+			return info, stopped
 		}
 		if !r.done {
 			return info, Invalid

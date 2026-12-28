@@ -88,7 +88,7 @@ const (
 	minIdleTick                    = 50 * time.Millisecond
 	defaultMaxConcurrentPiecesBot  = 4
 	defaultMaxConcurrentPiecesUser = 8
-	defaultMaxConcurrentReads      = 4
+	defaultMaxConcurrentReads      = tg.MaxConcurrentReads
 )
 
 // Storage is the MTProto implementation of tg.Storage. It keeps one gotd

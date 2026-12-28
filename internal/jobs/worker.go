@@ -67,6 +67,26 @@ func (p Permanent) Error() string {
 
 func (p Permanent) Unwrap() error { return p.Cause }
 
+// Dies reports whether the job goes dead if this run returns err, so that a
+// handler can clean up what no later run will. A run cancelled by shutdown or a
+// lost lease is repeated whatever it returns: check the context first.
+func (j *Job) Dies(err error) bool {
+	var (
+		permanent    Permanent
+		permanentPtr *Permanent
+		delayed      RetryDelayer
+	)
+	switch {
+	case err == nil, errors.As(err, new(RetryAfter)), errors.As(err, new(*RetryAfter)):
+		return false
+	case errors.As(err, &permanent), errors.As(err, &permanentPtr):
+		return true
+	case errors.As(err, &delayed):
+		return false
+	}
+	return j.MaxAttempts > 0 && j.Attempts+1 >= j.MaxAttempts
+}
+
 // WorkerOpts configures Run. Zero fields take the defaults noted.
 type WorkerOpts struct {
 	Concurrency  int           // handlers running at once; default 1
@@ -189,6 +209,7 @@ func (w *worker) process(runCtx context.Context, j *Job, owner string) {
 		}
 		return
 	}
+	j.MaxAttempts = w.opts.MaxAttempts
 	hctx, cancel := context.WithCancelCause(runCtx)
 	defer cancel(nil)
 	var lost atomic.Bool

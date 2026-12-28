@@ -22,9 +22,12 @@ const (
 	s3MultipartTTL = 24 * time.Hour
 	s3MaxUploads   = 32
 	s3MaxParts     = 256 // Across all uploads, including zero-byte parts.
-	s3MaxPartNo    = 10000
-	s3MinPartBytes = 5 << 20
-	s3MaxPartBytes = 5 << 30
+	// One user can take only a part of the process-wide limits.
+	s3MaxUserUploads = 8
+	s3MaxUserParts   = 192
+	s3MaxPartNo      = 10000
+	s3MinPartBytes   = 5 << 20
+	s3MaxPartBytes   = 5 << 30
 )
 
 var (
@@ -123,11 +126,29 @@ func (m *s3Multipart) get(id string, owner int64, key string) (*s3MultipartUploa
 	return u, nil
 }
 
+// usage counts the open uploads of owner and the parts they retain. The caller
+// holds m.mu.
+func (m *s3Multipart) usage(owner int64) (uploads, parts int) {
+	for _, u := range m.uploads {
+		if u.owner == owner {
+			uploads++
+			parts += len(u.parts)
+		}
+	}
+	return uploads, parts
+}
+
+// roomForPart reports whether owner may add another part.
+func (m *s3Multipart) roomForPart(owner int64) bool {
+	_, parts := m.usage(owner)
+	return m.parts < s3MaxParts && parts < s3MaxUserParts
+}
+
 func (m *s3Multipart) initiate(u *s3MultipartUpload) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.reapLocked(time.Now())
-	if m.closed || len(m.uploads) >= s3MaxUploads {
+	if uploads, _ := m.usage(u.owner); m.closed || len(m.uploads) >= s3MaxUploads || uploads >= s3MaxUserUploads {
 		return "", s3Busy
 	}
 	id := hex.EncodeToString(randBytes(32))
@@ -212,11 +233,13 @@ func (d protocolDrive) s3Initiate(w http.ResponseWriter, r *http.Request, path s
 	if err != nil {
 		return err
 	}
-	algorithm := r.Header.Get("X-Amz-Checksum-Algorithm")
+	algorithm, err := s3RequestedChecksum(r.Header)
+	if err != nil {
+		return err
+	}
 	checksumType := r.Header.Get("X-Amz-Checksum-Type")
 	fullMD5 := r.Header.Get("X-Amz-Meta-Md5chksum")
-	if algorithm != "" && (s3NewChecksum(algorithm) == nil || algorithm == "MD5") ||
-		checksumType != "" && checksumType != "FULL_OBJECT" && checksumType != "COMPOSITE" {
+	if checksumType != "" && checksumType != "FULL_OBJECT" && checksumType != "COMPOSITE" {
 		return s3Invalid
 	}
 	if fullMD5 != "" {
@@ -249,7 +272,7 @@ func (d protocolDrive) s3UploadPart(w http.ResponseWriter, r *http.Request, body
 		return err
 	}
 	algorithm := u.checksumAlgorithm
-	if _, exists := u.parts[no]; !exists && m.parts >= s3MaxParts {
+	if _, exists := u.parts[no]; !exists && !m.roomForPart(d.owner) {
 		m.mu.Unlock()
 		return s3Busy
 	}
@@ -268,7 +291,7 @@ func (d protocolDrive) s3UploadPart(w http.ResponseWriter, r *http.Request, body
 	if previous, exists := u.parts[no]; exists {
 		previous.release()
 	} else {
-		if m.parts >= s3MaxParts {
+		if !m.roomForPart(d.owner) {
 			part.release()
 			return s3Busy
 		}
@@ -592,7 +615,7 @@ func s3CompleteChecksums(ctx context.Context, headers http.Header, u *s3Multipar
 	}
 	for key, values := range headers {
 		suffix, ok := strings.CutPrefix(strings.ToLower(key), "x-amz-checksum-")
-		if !ok || suffix == "type" {
+		if !ok || s3ChecksumOption(suffix) {
 			continue
 		}
 		algorithm := strings.ToUpper(suffix)

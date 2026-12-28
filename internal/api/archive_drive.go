@@ -34,6 +34,11 @@ func (d protocolDrive) stageArchive(ctx context.Context, r io.Reader) (*stagedUp
 // file. It doubles from one to the next.
 var publishBackoff = 250 * time.Millisecond
 
+// archivePublishWaitLimit bounds how long publishing one file waits for upload
+// slots and accounts. Archive jobs run one at a time for all users, so a job
+// must not wait for a daily quota to reset.
+var archivePublishWaitLimit = 10 * time.Minute
+
 func (d protocolDrive) publish(ctx context.Context, f *stagedUpload, parent int64, name string, modified time.Time) (*node, error) {
 	defer f.release()
 	if modified.IsZero() {
@@ -41,7 +46,9 @@ func (d protocolDrive) publish(ctx context.Context, f *stagedUpload, parent int6
 	}
 	req := uploadRequest{name: name, size: f.size, parent: parent, mtime: modified, conflict: "keep_both", staged: f}
 	attempt, busy := 0, 0
+	left := archivePublishWaitLimit
 	for {
+		started := time.Now()
 		n, e := d.publishOnce(ctx, req)
 		if e == nil {
 			return n, nil
@@ -51,19 +58,28 @@ func (d protocolDrive) publish(ctx context.Context, f *stagedUpload, parent int6
 		}
 		// A job has no client to report a pause to. Waiting for a slot or an
 		// account is not a failure, so it does not use up the attempts.
-		wait, paused := accountWait(e)
+		wait, waiting := accountWait(e)
 		switch {
 		case errors.Is(e, errQuota) || errors.Is(e, errKeyLocked) || archiveError(e) == arc.Invalid:
 			return nil, archiveError(e)
 		case errors.Is(e, errUploadBusy):
-			wait = min(publishBackoff<<min(busy, 5), 5*time.Second)
+			wait, waiting = min(publishBackoff<<min(busy, 5), 5*time.Second), true
 			busy++
-		case paused:
+		case waiting:
 		case attempt >= 2:
 			return nil, archiveError(e)
 		default:
 			wait = publishBackoff << attempt
 			attempt++
+		}
+		if waiting {
+			// The attempt has waited for accounts too, up to accountWaitLimit
+			// for the step it failed at. The rest of its time was progress.
+			left -= min(time.Since(started), accountWaitLimit)
+			if wait > left {
+				return nil, archiveError(e)
+			}
+			left -= wait
 		}
 		if pause(ctx, wait) != nil {
 			return nil, context.Cause(ctx)
@@ -123,7 +139,7 @@ func (v *volumeReader) reader(id int64) io.ReaderAt {
 			}
 			r.storage = v.meter
 			v.close()
-			v.current = &archiveReaderAt{reader: r}
+			v.current = &archiveReaderAt{reader: r, budget: noReadBudget}
 			v.id = id
 		}
 		n, e := v.current.ReadAt(p, o)

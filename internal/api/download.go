@@ -35,7 +35,7 @@ type downloadPart struct {
 
 // readsPerAccount is how many Telegram reads of an account run at once. More
 // draw flood waits (docs/telegram-limits.md).
-const readsPerAccount = 4
+const readsPerAccount = tg.MaxConcurrentReads
 
 // readerRetry is how long a download prefers its other readers over one whose
 // read failed.
@@ -618,16 +618,18 @@ func (s *server) channelAccounts(ctx context.Context, channelID int64, fallback 
 }
 
 // channelReaders returns the accounts to read a channel with in order of
-// preference, and how many bots lead the list. Paused accounts are the last
-// resort: Telegram limits posts far more tightly than reads, so a pause
-// usually stops only the former.
+// preference, and how many equally good bots lead the list. Telegram limits
+// posts far more tightly than reads, so a pause usually stops only the former:
+// a paused bot still comes before a person's own session, which bulk reads
+// could get banned.
 func (s *server) channelReaders(ctx context.Context, channelID int64, fallback *int64) ([]tg.AccountID, int, error) {
 	ready, paused, err := s.channelGroups(ctx, channelID, fallback)
 	bots := ready.bots
-	if len(ready.ids) == 0 {
+	if bots == 0 {
 		bots = paused.bots
 	}
-	return append(ready.ids, paused.ids...), bots, err
+	return slices.Concat(ready.ids[:ready.bots], paused.ids[:paused.bots],
+		ready.ids[ready.bots:], paused.ids[paused.bots:]), bots, err
 }
 
 // channelGroups returns the enabled accounts with access to a channel, split

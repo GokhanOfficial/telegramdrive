@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/GokhanOfficial/telegramdrive/internal/caption"
@@ -235,8 +236,7 @@ func assemble(messages map[int][]*document) *file {
 		}
 		p := messages[no][0]
 		if p.meta.User != first.meta.User ||
-			p.meta.Size != first.meta.Size || p.meta.MTime != first.meta.MTime ||
-			p.meta.Encrypted != first.meta.Encrypted || p.meta.Parts != first.meta.Parts || p.meta.Offset != offset {
+			p.meta.Size != first.meta.Size || p.meta.Encrypted != first.meta.Encrypted || p.meta.Parts != first.meta.Parts || p.meta.Offset != offset {
 			return nil
 		}
 		next := first.meta.Size
@@ -262,6 +262,7 @@ func assemble(messages map[int][]*document) *file {
 	// A caption sync can stop between parts. Use the same revision
 	// for all mutable metadata, leaving part-specific fields intact.
 	first.meta.Path = f.latest.meta.Path
+	first.meta.MTime = f.latest.meta.MTime
 	first.meta.Starred = f.latest.meta.Starred
 	first.meta.Archived = f.latest.meta.Archived
 	first.meta.Hidden = f.latest.meta.Hidden
@@ -415,13 +416,11 @@ func verify(ctx context.Context, storage tg.Storage, acct tg.AccountID, doc *doc
 	if doc.Size != want {
 		return false, nil
 	}
+	next, stop := readWindows(ctx, storage, acct, doc)
+	defer stop()
 	for off := int64(0); off < doc.Size; off += tg.MaxReadLimit {
-		var data []byte
-		if err := retry(ctx, func() error {
-			var err error
-			data, err = storage.ReadRange(ctx, acct, doc.Ref, off, tg.MaxReadLimit)
-			return err
-		}); errors.Is(err, tg.ErrNotFound) {
+		data, err := next()
+		if errors.Is(err, tg.ErrNotFound) {
 			return false, nil // deleted since the scan; another copy may be left
 		} else if err != nil {
 			return false, err
@@ -447,6 +446,42 @@ func verify(ctx context.Context, storage tg.Storage, acct tg.AccountID, doc *doc
 		doc.meta.ContentHash = doc.meta.PartHash
 	}
 	return err == nil && contenthash.Hex(sum) == doc.meta.PartHash, nil
+}
+
+// readWindows reads doc from its start, up to tg.MaxConcurrentReads windows at
+// once. next returns them in order and must not be called after the last one.
+// stop cancels the reads still running and waits for them.
+func readWindows(ctx context.Context, storage tg.Storage, acct tg.AccountID, doc *document) (next func() ([]byte, error), stop func()) {
+	type result struct {
+		data []byte
+		err  error
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	ref, size := doc.Ref, doc.Size
+	var running sync.WaitGroup
+	var pending []chan result // in the order of their windows
+	var started int64
+	next = func() ([]byte, error) {
+		for ; started < size && len(pending) < tg.MaxConcurrentReads; started += tg.MaxReadLimit {
+			off, window := started, make(chan result, 1)
+			pending = append(pending, window)
+			running.Go(func() {
+				var r result
+				r.err = retry(ctx, func() (err error) {
+					r.data, err = storage.ReadRange(ctx, acct, ref, off, tg.MaxReadLimit)
+					return err
+				})
+				window <- r
+			})
+		}
+		r := <-pending[0]
+		pending = pending[1:]
+		return r.data, r.err
+	}
+	return next, func() {
+		cancel()
+		running.Wait()
+	}
 }
 
 var errCollision = errors.New("recovered metadata conflicts with another file")

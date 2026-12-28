@@ -15,6 +15,7 @@ import (
 
 	"github.com/GokhanOfficial/telegramdrive/internal/db"
 	"github.com/GokhanOfficial/telegramdrive/internal/db/dbtest"
+	"github.com/GokhanOfficial/telegramdrive/internal/tg"
 )
 
 // zipEntry returns an archive with one deflated entry whose header claims to
@@ -81,7 +82,7 @@ func TestArchiveEntryGuard(t *testing.T) {
 						panic(r)
 					}
 				}()
-				serveArchiveEntry(w, httptest.NewRequest("GET", "/entry?index=0"+tc.query, nil), zr)
+				serveArchiveEntry(w, httptest.NewRequest("GET", "/entry?index=0"+tc.query, nil), zr, int64(len(data)))
 				return false
 			}()
 			switch {
@@ -138,12 +139,12 @@ func TestArchivePreviewSlot(t *testing.T) {
 			r := httptest.NewRequest("GET", "/", nil)
 			r.SetPathValue("id", n.ID)
 			w := httptest.NewRecorder()
-			s.withArchive(func(w http.ResponseWriter, r *http.Request, zr *zip.Reader) {
+			s.withArchive(func(w http.ResponseWriter, r *http.Request, zr *zip.Reader, size int64) {
 				if len(s.inspectSlot) != 0 {
 					t.Error("the slot is held while the response is sent")
 				}
 				kept = zr
-				listArchive(w, r, zr)
+				listArchive(w, r, zr, size)
 			})(w, r, user{ID: "1"}, "")
 			return w
 		}
@@ -163,4 +164,56 @@ func TestArchivePreviewSlot(t *testing.T) {
 			t.Fatalf("the download is still open after the response: %v", err)
 		}
 	})
+}
+
+// The packed size in a header is a claim like any other. An entry that lies
+// about it would pass every ratio limit.
+func TestArchiveEntryOutsideTheFile(t *testing.T) {
+	zeros := make([]byte, 2<<20)
+	var packed, spoofed bytes.Buffer
+	fw, _ := flate.NewWriter(&packed, flate.BestCompression)
+	_, _ = fw.Write(zeros)
+	_ = fw.Close()
+	zw := zip.NewWriter(&spoofed)
+	w, err := zw.CreateRaw(&zip.FileHeader{Name: "entry.txt", Method: zip.Deflate, CRC32: crc32.ChecksumIEEE(zeros),
+		CompressedSize64: 1 << 30, UncompressedSize64: uint64(len(zeros))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.Write(packed.Bytes())
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The local header claims an extra field that ends behind the file.
+	shifted := zipEntry(t, []byte("content"), 7)
+	shifted[28], shifted[29] = 0xff, 0xff
+
+	for name, data := range map[string][]byte{"packed size": spoofed.Bytes(), "offset": shifted} {
+		zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		serveArchiveEntry(w, httptest.NewRequest("GET", "/entry?index=0", nil), zr, int64(len(data)))
+		if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "invalid_archive") {
+			t.Errorf("%s: %d %.200s", name, w.Code, w.Body)
+		}
+	}
+}
+
+func TestArchiveReadBudget(t *testing.T) {
+	reader := &downloadReader{ctx: t.Context(), size: 8, cache: []byte("12345678"),
+		parts: []downloadPart{{size: 8, stored: 8, readers: []tg.AccountID{1}}}}
+	ra := &archiveReaderAt{reader: reader, budget: 8}
+	for _, want := range []error{nil, nil, zip.ErrFormat, zip.ErrFormat} {
+		if _, err := ra.ReadAt(make([]byte, 4), 0); err != want {
+			t.Fatalf("read = %v, want %v", err, want)
+		}
+	}
+	ra.budget = noReadBudget
+	for range 5 {
+		if _, err := ra.ReadAt(make([]byte, 4), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

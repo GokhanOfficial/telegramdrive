@@ -47,6 +47,22 @@ func s3NewChecksum(algorithm string) hash.Hash {
 	return nil
 }
 
+// s3ChecksumOption reports whether an x-amz-checksum-* header configures
+// checksums. The others hold a digest.
+func s3ChecksumOption(suffix string) bool {
+	return suffix == "type" || suffix == "mode" || suffix == "algorithm"
+}
+
+// s3RequestedChecksum returns the algorithm of the additional checksum that the
+// client asks for, if any. MD5 is not one of them: ETags cover it.
+func s3RequestedChecksum(h http.Header) (string, error) {
+	algorithm := h.Get("X-Amz-Checksum-Algorithm")
+	if algorithm != "" && (algorithm == "MD5" || s3NewChecksum(algorithm) == nil) {
+		return "", s3Invalid
+	}
+	return algorithm, nil
+}
+
 func s3Checksums(h http.Header) ([]s3Checksum, error) {
 	var sums []s3Checksum
 	for name, values := range h {
@@ -55,7 +71,7 @@ func s3Checksums(h http.Header) ([]s3Checksum, error) {
 		if lower == "content-md5" {
 			algorithm = "MD5"
 		} else if suffix, ok := strings.CutPrefix(lower, "x-amz-checksum-"); ok {
-			if suffix == "type" || suffix == "mode" {
+			if s3ChecksumOption(suffix) {
 				continue
 			}
 			algorithm = strings.ToUpper(suffix)
@@ -153,8 +169,8 @@ func (s *server) s3Stage(r *http.Request, owner int64, body *s3auth.Body, limit 
 	return part, nil
 }
 
-// s3RequestChecksums returns the request's checksums to verify, plus one to
-// compute for algorithm when it is set.
+// s3RequestChecksums returns the request's checksums to verify, plus those to
+// compute: the one the request asks for and the one for algorithm, when set.
 func s3RequestChecksums(r *http.Request, algorithm string) ([]s3Checksum, error) {
 	sums, err := s3Checksums(r.Header)
 	if err != nil {
@@ -166,7 +182,14 @@ func s3RequestChecksums(r *http.Request, algorithm string) ([]s3Checksum, error)
 	}) {
 		return nil, s3Invalid
 	}
-	if algorithm != "" {
+	requested, err := s3RequestedChecksum(r.Header)
+	if err != nil {
+		return nil, err
+	}
+	for _, algorithm := range []string{algorithm, requested} {
+		if algorithm == "" {
+			continue
+		}
 		name := s3ChecksumHeader(algorithm)
 		if !slices.ContainsFunc(sums, func(sum s3Checksum) bool { return sum.header == name }) {
 			sums = append(sums, s3Checksum{header: name, hash: s3NewChecksum(algorithm)})

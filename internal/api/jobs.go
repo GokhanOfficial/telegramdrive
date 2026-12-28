@@ -523,8 +523,28 @@ func (s *server) cancelUploadLocked(ctx context.Context, owner, id int64) error 
 	})
 }
 
+// orphanGrace keeps expireUploads away from a whole-body upload that another
+// PostgreSQL server has created but not locked yet.
+const orphanGrace = time.Minute
+
+// abandonedUploads selects the uploads to purge. Nobody can resume a whole-body
+// stream of a process that is gone, so it does not wait for its expiry. Other
+// processes can share a PostgreSQL database: a live stream of theirs holds its
+// upload lock, which the caller has to try.
+func (s *server) abandonedUploads(now time.Time) (string, []any) {
+	where := `state = 'cancelled' OR (state = 'uploading' AND expires_at <= ?)
+		OR (state = 'uploading' AND lease_owner LIKE 'protocol:%' AND lease_owner <> ?`
+	args := []any{now, s.streamOwner}
+	if s.db.Dialect == db.Postgres {
+		where += " AND updated_at <= ?"
+		args = append(args, now.Add(-orphanGrace))
+	}
+	return "(" + where + "))", args
+}
+
 func (s *server) expireUploads(ctx context.Context, _ *jobs.Job) error {
 	now := time.Now().UTC()
+	abandoned, args := s.abandonedUploads(now)
 	if err := s.db.InTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, s.db.Rebind(`DELETE FROM upload_parts WHERE upload_id IN
 			(SELECT id FROM upload_sessions WHERE state = 'completed' AND expires_at <= ?)`), now); err != nil {
@@ -540,8 +560,7 @@ func (s *server) expireUploads(ctx context.Context, _ *jobs.Job) error {
 	for {
 		var id int64
 		err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT id FROM upload_sessions
-			WHERE id > ? AND (state = 'cancelled' OR (state = 'uploading' AND expires_at <= ?))
-			ORDER BY id LIMIT 1`), cursor, now).Scan(&id)
+			WHERE id > ? AND `+abandoned+` ORDER BY id LIMIT 1`), append([]any{cursor}, args...)...).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			return run.result()
 		}
@@ -556,7 +575,13 @@ func (s *server) expireUploads(ctx context.Context, _ *jobs.Job) error {
 		if release == nil {
 			continue
 		}
-		err = s.purgeUpload(ctx, &run, id)
+		// Deleting its posts can take several runs. Give the name and the quota
+		// back at once.
+		_, err = s.db.ExecContext(ctx, s.db.Rebind(`UPDATE upload_sessions SET state = 'cancelled', updated_at = ?
+			WHERE id = ? AND state = 'uploading'`), now, id)
+		if err == nil {
+			err = s.purgeUpload(ctx, &run, id)
+		}
 		release()
 		if err != nil {
 			return err

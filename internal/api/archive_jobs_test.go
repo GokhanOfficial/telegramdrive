@@ -298,7 +298,7 @@ func TestArchiveHeartbeat(t *testing.T) {
 }
 
 func TestVolumeReaderTruncation(t *testing.T) {
-	vr := volumeReader{ctx: t.Context(), id: 1, current: &archiveReaderAt{reader: &downloadReader{ctx: t.Context(), size: 2, cache: []byte("PK"), parts: []downloadPart{{size: 2, stored: 2, readers: []tg.AccountID{1}}}}}}
+	vr := volumeReader{ctx: t.Context(), id: 1, current: &archiveReaderAt{budget: noReadBudget, reader: &downloadReader{ctx: t.Context(), size: 2, cache: []byte("PK"), parts: []downloadPart{{size: 2, stored: 2, readers: []tg.AccountID{1}}}}}}
 	r := vr.reader(1)
 	for _, offset := range []int64{0, 2} {
 		if _, err := r.ReadAt(make([]byte, 6), offset); err != io.ErrUnexpectedEOF && err != io.EOF {
@@ -311,7 +311,7 @@ func TestVolumeReaderTruncation(t *testing.T) {
 	}
 
 	// A truncated Telegram window mid-file (io.ErrUnexpectedEOF before reader.size) must surface as storage unavailable.
-	short := volumeReader{ctx: t.Context(), id: 1, current: &archiveReaderAt{reader: &downloadReader{
+	short := volumeReader{ctx: t.Context(), id: 1, current: &archiveReaderAt{budget: noReadBudget, reader: &downloadReader{
 		ctx:     t.Context(),
 		size:    100,
 		storage: shortReadStorage{},

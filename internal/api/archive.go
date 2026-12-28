@@ -39,13 +39,17 @@ var archiveInspectWait = 10 * time.Second
 type archiveReaderAt struct {
 	mu     sync.Mutex
 	reader *downloadReader
-	budget int64 // >0 caps cumulative reads while parsing the central directory
+	budget int64 // bytes that may still be read, or noReadBudget
 }
+
+// noReadBudget lifts the limit on reads that holds while the central directory
+// is parsed. Zero is a budget that is used up.
+const noReadBudget = -1
 
 func (a *archiveReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.budget > 0 {
+	if a.budget >= 0 {
 		if int64(len(p)) > a.budget {
 			return 0, zip.ErrFormat
 		}
@@ -82,7 +86,7 @@ func archiveStorageUnavailable(w http.ResponseWriter) {
 	problem(w, http.StatusServiceUnavailable, "storage_unavailable", "Unable to read archive from storage")
 }
 
-func (s *server) withArchive(serve func(http.ResponseWriter, *http.Request, *zip.Reader)) sessionHandler {
+func (s *server) withArchive(serve func(w http.ResponseWriter, r *http.Request, zr *zip.Reader, size int64)) sessionHandler {
 	return func(w http.ResponseWriter, r *http.Request, u user, _ string) {
 		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 		if err != nil || id <= 0 {
@@ -125,7 +129,7 @@ func (s *server) withArchive(serve func(http.ResponseWriter, *http.Request, *zip
 		}
 		// Clear directory-parse budget before streaming entry payloads.
 		ra.mu.Lock()
-		ra.budget = 0
+		ra.budget = noReadBudget
 		ra.mu.Unlock()
 		// No entry is ever written to disk. Normalize even non-local names for display.
 		if err != nil && !errors.Is(err, zip.ErrInsecurePath) {
@@ -133,7 +137,7 @@ func (s *server) withArchive(serve func(http.ResponseWriter, *http.Request, *zip
 			return
 		}
 		w.Header().Set("Cache-Control", "private, no-store")
-		serve(w, r, zr)
+		serve(w, r, zr, n.Size)
 	}
 }
 
@@ -212,7 +216,7 @@ func archiveMethod(method uint16) string {
 	}
 }
 
-func listArchive(w http.ResponseWriter, _ *http.Request, zr *zip.Reader) {
+func listArchive(w http.ResponseWriter, _ *http.Request, zr *zip.Reader, _ int64) {
 	entries := make([]archiveEntry, 0, min(len(zr.File), maxArchiveEntries))
 	var compressed, uncompressed uint64
 	for i, f := range zr.File {
@@ -234,7 +238,8 @@ func listArchive(w http.ResponseWriter, _ *http.Request, zr *zip.Reader) {
 	})
 }
 
-func serveArchiveEntry(w http.ResponseWriter, r *http.Request, zr *zip.Reader) {
+// serveArchiveEntry sends one entry of an archive of size bytes.
+func serveArchiveEntry(w http.ResponseWriter, r *http.Request, zr *zip.Reader, size int64) {
 	q := r.URL.Query()
 	var f *zip.File
 	switch {
@@ -270,6 +275,17 @@ func serveArchiveEntry(w http.ResponseWriter, r *http.Request, zr *zip.Reader) {
 		return
 	case q.Get("inline") == "1" && f.UncompressedSize64 > maxArchiveInlineSize:
 		problem(w, http.StatusRequestEntityTooLarge, "payload_too_large", "ZIP entry exceeds the inline preview limit")
+		return
+	}
+	// The ratio limits trust the packed size, so the archive has to have room
+	// for it. The offset itself comes from the entry and can lie outside too.
+	off, err := f.DataOffset()
+	switch {
+	case err != nil:
+		archiveProblem(w, err)
+		return
+	case off < 0 || off > size || f.CompressedSize64 > uint64(size-off):
+		archiveProblem(w, zip.ErrFormat)
 		return
 	case suspiciousRatio(f.UncompressedSize64, f.CompressedSize64):
 		archiveFailure(w, arc.Ratio) // it would be cut off below

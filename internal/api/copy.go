@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -27,6 +28,7 @@ var (
 	errCopyUnavailable = errors.New("no Telegram account can reach both channels")
 	errCopyPending     = errors.New("Telegram copy is queued for retry")
 	errCopySourceGone  = errors.New("copy source is missing")
+	errCopyTargetGone  = errors.New("copy destination is missing")
 )
 
 type copyPart struct {
@@ -303,19 +305,30 @@ func (s *server) runCopy(ctx context.Context, job *jobs.Job) error {
 	if err != nil {
 		return err
 	}
+	err = s.attemptCopy(ctx, &u)
+	if ctx.Err() == nil && job.Dies(err) {
+		// Nothing will finish this copy. Give its name and quota back now
+		// instead of when the session expires.
+		if cancelErr := s.cancelUploadLocked(ctx, u.Owner, u.ID); cancelErr != nil {
+			// Not permanent, so that another run can cancel it.
+			return fmt.Errorf("cancel a copy that failed (%v): %w", err, cancelErr)
+		}
+	}
+	return err
+}
+
+// attemptCopy runs under the upload lock. Its error is the job's outcome.
+func (s *server) attemptCopy(ctx context.Context, u *upload) error {
 	failedSources := make(map[int64]bool)
 	for {
-		_, err := s.copyUpload(ctx, u)
+		_, err := s.copyUpload(ctx, *u)
 		switch {
+		case errors.Is(err, errCopyTargetGone):
+			return jobs.Permanent{Cause: err}
 		case errors.Is(err, errCopySourceGone):
 			failedSources[*u.CopySource] = true
-			if replaceErr := s.replaceCopySource(ctx, &u, failedSources); replaceErr != nil {
+			if replaceErr := s.replaceCopySource(ctx, u, failedSources); replaceErr != nil {
 				if errors.Is(replaceErr, errCopyUnavailable) {
-					// Nothing will finish this copy. Give its name and
-					// quota back now instead of when the session expires.
-					if cancelErr := s.cancelUploadLocked(ctx, u.Owner, u.ID); cancelErr != nil {
-						return errors.Join(err, cancelErr)
-					}
 					return jobs.Permanent{Cause: err}
 				}
 				return retryAccountJob(replaceErr)
@@ -432,6 +445,9 @@ func (s *server) copyUpload(ctx context.Context, u upload) (*node, error) {
 		parent = *u.Parent
 	}
 	_, path, err := s.ancestors(ctx, s.db, u.Owner, parent)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errors.Join(errCopyTargetGone, err)
+	}
 	if err != nil {
 		return nil, err
 	}

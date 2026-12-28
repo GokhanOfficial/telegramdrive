@@ -7,9 +7,11 @@ import (
 	"io"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/GokhanOfficial/telegramdrive/internal/accounts"
 	arc "github.com/GokhanOfficial/telegramdrive/internal/archive"
 	"github.com/GokhanOfficial/telegramdrive/internal/contenthash"
 	"github.com/GokhanOfficial/telegramdrive/internal/db"
@@ -203,7 +205,7 @@ func TestArchivePublishWaitsWithoutUsingAttempts(t *testing.T) {
 		}
 
 		// Canceling the job ends a long pause.
-		correctnessSQL(t, s, "UPDATE accounts SET paused_until = ?", time.Now().UTC().Add(time.Hour))
+		correctnessSQL(t, s, "UPDATE accounts SET paused_until = ?", time.Now().UTC().Add(archivePublishWaitLimit/2))
 		ctx, stop := context.WithCancelCause(t.Context())
 		time.AfterFunc(50*time.Millisecond, func() { stop(canceled) })
 		if _, err := publish(ctx, "canceled"); !errors.Is(err, canceled) {
@@ -291,4 +293,113 @@ func TestCaptionSyncAfterFlood(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Archive jobs of all users run one at a time. One of them must not wait until
+// midnight for a daily quota, or without end for a slot.
+func TestArchivePublishGivesUpWaiting(t *testing.T) {
+	previousLimit, previousBackoff := archivePublishWaitLimit, publishBackoff
+	t.Cleanup(func() { archivePublishWaitLimit, publishBackoff = previousLimit, previousBackoff })
+	publishBackoff = time.Millisecond
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		s, storage := correctnessServer(t, database)
+		s.streamOwner = "protocol:test"
+		d := protocolDrive{s: s, owner: 1, username: "owner"}
+		giveUp := func(name string) {
+			t.Helper()
+			f, err := testSpool(t).stage(t.Context(), bytes.NewReader([]byte(name)), maxUploadSize, false, func() {})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			if _, err := d.publish(ctx, f, 0, name, time.Time{}); archiveError(err) != unavailable || ctx.Err() != nil {
+				t.Fatalf("%s: publish = %v, %v", name, err, ctx.Err())
+			}
+		}
+
+		setAccountWait(t, 0)
+		archivePublishWaitLimit = 100 * time.Millisecond
+		correctnessSQL(t, s, "INSERT INTO account_usage (account_id,day,bytes_uploaded,requests) VALUES (1,?,?,1)",
+			time.Now().UTC().Format(time.DateOnly), accounts.DefaultBotDailyQuota)
+		giveUp("quota used up until midnight")
+		correctnessSQL(t, s, "DELETE FROM account_usage")
+		correctnessSQL(t, s, "UPDATE accounts SET paused_until = ?", time.Now().UTC().Add(time.Hour))
+		giveUp("paused")
+		correctnessSQL(t, s, "UPDATE accounts SET paused_until = NULL")
+		for range cap(s.uploadWork) {
+			s.uploadWork <- struct{}{}
+		}
+		giveUp("no slot")
+		for range cap(s.uploadWork) {
+			<-s.uploadWork
+		}
+
+		// Each attempt waits for the account by itself as well, and that counts:
+		// without it these pauses of 50 ms would allow 20 attempts.
+		setAccountWait(t, 100*time.Millisecond)
+		archivePublishWaitLimit = time.Second
+		for range 200 {
+			storage.FailNext("SendDocument", tg.FloodWait{})
+		}
+		before := storage.Stats().Calls["SavePiece"]
+		giveUp("flooded")
+		if attempts := storage.Stats().Calls["SavePiece"] - before; attempts < 2 || attempts > 8 {
+			t.Fatalf("%d attempts", attempts)
+		}
+	})
+}
+
+// A piece that draws a FloodWait is still in memory. Only a client that can
+// resume should have to send it again.
+func TestWholeUploadWaitsOutPieceFlood(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		s, storage := pipelineServer(t, database)
+		s.streamOwner = "protocol:test"
+		d := protocolDrive{s: s, owner: 1, username: "owner"}
+		content := pipelinePayload(3*tg.PieceSize+1, 12)
+		put := func(name string) error {
+			_, err := d.put(t.Context(), uploadRequest{path: []string{name}, size: int64(len(content)), mtime: time.Now().UTC()},
+				struct{ io.Reader }{bytes.NewReader(content)}, func() {})
+			return err
+		}
+		floods := func(piece, count int, flood tg.FloodWait) func(context.Context, int) error {
+			var seen atomic.Int32
+			return func(_ context.Context, no int) error {
+				if no == piece && int(seen.Add(1)) <= count {
+					return flood
+				}
+				return nil
+			}
+		}
+
+		storage.reset(floods(1, 2, tg.FloodWait{}), nil)
+		if err := put("short"); err != nil {
+			t.Fatalf("upload during a short pause: %v", err)
+		}
+		n, err := d.lookup(t.Context(), s.db, []string{"short"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := readNode(t, s, nodeID(n)); err != nil || !bytes.Equal(got, content) || len(storage.calls) != 6 {
+			t.Fatalf("stored %d bytes with %d calls, %v; want 4 pieces and 2 repeats", len(got), len(storage.calls), err)
+		}
+		if pausedUntil(t, s, 1).IsZero() {
+			t.Fatal("other uploads were not told about the pause")
+		}
+
+		correctnessSQL(t, s, "UPDATE accounts SET paused_until = NULL")
+		storage.reset(floods(1, 9, tg.FloodWait{Seconds: 3600}), nil)
+		if err := put("long"); !errors.As(err, new(tg.FloodWait)) || !endsIn(pausedUntil(t, s, 1), time.Hour) {
+			t.Fatalf("upload during a long pause: %v, paused until %v", err, pausedUntil(t, s, 1))
+		}
+
+		correctnessSQL(t, s, "UPDATE accounts SET paused_until = NULL")
+		u := correctnessUpload(t, s, "resumable", int64(len(content)))
+		p := correctnessPart(t, s, u)
+		storage.reset(floods(1, 1, tg.FloodWait{}), nil)
+		if err := s.storeChunk(t.Context(), u, &p, 1, "owner", 0, u.Size, bytes.NewReader(content), func() {}); !errors.As(err, new(tg.FloodWait)) {
+			t.Fatalf("resumable upload = %v, want the FloodWait", err)
+		}
+	})
 }

@@ -1,10 +1,13 @@
 package api
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"net"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -254,4 +257,153 @@ func finalCaption(t *testing.T, s *server, storage tg.Storage, id int64, path st
 	if synced := postedCaption(t, s, storage, id); synced != posted {
 		t.Fatalf("caption sync rewrote the caption:\n%q\n%q", posted, synced)
 	}
+}
+
+func TestTrashingTheTargetCancelsItsCopies(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		ctx := t.Context()
+		s, _ := correctnessServer(t, database)
+		folder := func(name string, parent int64) int64 {
+			t.Helper()
+			var n node
+			if err := s.db.InTx(ctx, func(tx *sql.Tx) (err error) {
+				n, _, err = s.makeDirectory(ctx, tx, 1, parent, name, false)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return nodeID(n)
+		}
+		top := folder("top", 0)
+		inner := folder("inner", top)
+		elsewhere, _ := queueCopy(t, s, "elsewhere", []byte("content"))
+		h := contenthash.New()
+		_, _ = h.Write([]byte("content"))
+		proof := h.Segments()[0]
+		inside, _, _, err := s.beginUpload(ctx, 1, uploadRequest{parent: inner, name: "inside", size: 7, mtime: time.Now().UTC(), expected: proof[:]})
+		if err != nil || inside.CopySource == nil {
+			t.Fatalf("no copy was queued: %v", err)
+		}
+		plain, _, _, err := s.beginUpload(ctx, 1, uploadRequest{parent: inner, name: "plain", size: 1, mtime: time.Now().UTC()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		trash := func(id int64) (cleanups int) {
+			t.Helper()
+			if err := s.db.InTx(ctx, func(tx *sql.Tx) error { return s.trashTree(ctx, tx, 1, id, time.Now().UTC()) }); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.db.QueryRowContext(ctx, s.db.Rebind("SELECT COUNT(*) FROM jobs WHERE kind = ? AND state = 'pending'"), expiredUploadJob).Scan(&cleanups); err != nil {
+				t.Fatal(err)
+			}
+			return cleanups
+		}
+		if n := trash(folder("empty", 0)); n != 0 {
+			t.Fatalf("%d cleanups without a copy", n)
+		}
+		if n := trash(top); n != 1 {
+			t.Fatalf("%d cleanups, want 1", n)
+		}
+		for name, tc := range map[string]struct {
+			u     upload
+			state string
+		}{"copy into the folder": {inside, "cancelled"}, "copy elsewhere": {elsewhere, "uploading"}, "resumable upload": {plain, "uploading"}} {
+			if state := uploadState(t, s, tc.u); state != tc.state {
+				t.Errorf("%s is %s, want %s", name, state, tc.state)
+			}
+		}
+		if err := s.runCopy(ctx, copyJobFor(inside)); err != nil {
+			t.Fatalf("job of the cancelled copy = %v", err)
+		}
+
+		// The folder of a copy can also vanish without trashTree.
+		correctnessSQL(t, s, "UPDATE upload_sessions SET parent_id = ? WHERE id = ?", inner, elsewhere.ID)
+		if err := s.runCopy(ctx, copyJobFor(elsewhere)); !errors.As(err, new(jobs.Permanent)) || uploadState(t, s, elsewhere) != "cancelled" {
+			t.Fatalf("copy without a target = %v, session is %s", err, uploadState(t, s, elsewhere))
+		}
+	})
+}
+
+// The last run of a copy job cancels the session, but only if it really is the
+// last one: waiting for an account is not a failed attempt.
+func TestExhaustedCopyIsCancelled(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		ctx := t.Context()
+		s, storage := correctnessServer(t, database)
+		u, _ := queueCopy(t, s, "copy", []byte("content"))
+		broken := errors.New("broken")
+		for _, tc := range []struct {
+			name     string
+			attempts int
+			err      error
+			state    string
+		}{
+			{"earlier attempt", 1, broken, "uploading"},
+			{"flood on the last attempt", 2, tg.FloodWait{Seconds: 60}, "uploading"},
+			{"last attempt", 2, broken, "cancelled"},
+		} {
+			correctnessSQL(t, s, "UPDATE accounts SET paused_until = NULL")
+			storage.FailNext("CopyDocument", tc.err)
+			job := copyJobFor(u)
+			job.Attempts, job.MaxAttempts = tc.attempts, 3
+			if err := s.runCopy(ctx, job); !errors.Is(err, tc.err) {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			if state := uploadState(t, s, u); state != tc.state {
+				t.Fatalf("%s: session is %s, want %s", tc.name, state, tc.state)
+			}
+		}
+	})
+}
+
+// The client polls the session. It has to learn that the copy failed even after
+// the session was cancelled and deleted.
+func TestPollReportsCancelledCopy(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		ctx := t.Context()
+		s, storage := correctnessServer(t, database)
+		u, _ := queueCopy(t, s, "copy", []byte("content"))
+		poll := func(owner string) *httptest.ResponseRecorder {
+			r := httptest.NewRequest("GET", "/", nil)
+			r.SetPathValue("id", strconv.FormatInt(u.ID, 10))
+			w := httptest.NewRecorder()
+			s.uploadStatus(w, r, user{ID: owner}, "")
+			return w
+		}
+		storage.FailNext("CopyDocument", errors.New("broken"))
+		work, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			jobs.Run(work, s.jobs, map[string]jobs.Handler{copyJob: s.runCopy}, jobs.WorkerOpts{MaxAttempts: 1, PollInterval: 10 * time.Millisecond})
+		}()
+		dead := func() (n int) {
+			if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM jobs WHERE kind = 'copy_file' AND state = 'dead'").Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		for deadline := time.Now().Add(10 * time.Second); dead() == 0 && time.Now().Before(deadline); {
+			time.Sleep(10 * time.Millisecond)
+		}
+		stop()
+		<-done
+		if state := uploadState(t, s, u); dead() != 1 || state != "cancelled" {
+			t.Fatalf("%d dead jobs, session is %s", dead(), state)
+		}
+		for _, state := range []string{"cancelled", "deleted"} {
+			if got := uploadState(t, s, u); got != state {
+				t.Fatalf("session is %s, want %s", got, state)
+			}
+			if w := poll("1"); w.Code != 200 || !strings.Contains(w.Body.String(), `"error_code":"copy_failed"`) || strings.Contains(w.Body.String(), "broken") {
+				t.Fatalf("%s: %d %s", state, w.Code, w.Body)
+			}
+			if w := poll("2"); w.Code != 404 {
+				t.Fatalf("%s: another user got %d %s", state, w.Code, w.Body)
+			}
+			if err := s.expireUploads(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
 }

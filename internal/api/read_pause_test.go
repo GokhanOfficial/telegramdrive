@@ -238,3 +238,47 @@ func TestReadFailuresByKind(t *testing.T) {
 		}
 	})
 }
+
+// A write pause of every bot must not send bulk downloads through a person's
+// own Telegram session.
+func TestPausedBotsReadBeforePremiumSessions(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		ctx := t.Context()
+		s, storage := correctnessServer(t, database)
+		reads := &readFaults{Storage: storage, fail: make(map[tg.AccountID]error)}
+		s.storage = reads
+		id := uploadInto(t, s, 0, "stored.txt", []byte("content"), func() {})
+		premium := func() int64 {
+			account := addBot(t, s)
+			correctnessSQL(t, s, "UPDATE accounts SET kind = 'user', is_premium = TRUE WHERE id = ?", account)
+			return account
+		}
+		pauseAccount := func(account int64) {
+			correctnessSQL(t, s, "UPDATE accounts SET paused_until = ? WHERE id = ?", time.Now().UTC().Add(time.Hour), account)
+		}
+		check := func(bots int, want ...tg.AccountID) {
+			t.Helper()
+			if got, n, err := s.channelReaders(ctx, 1, nil); err != nil || n != bots || !slices.Equal(got, want) {
+				t.Fatalf("readers = %v with %d bots, %v; want %v with %d", got, n, err, want, bots)
+			}
+		}
+		premium() // 2
+		pauseAccount(1)
+		check(1, 1, 2)
+		if data, err := readNode(t, s, id); err != nil || string(data) != "content" {
+			t.Fatalf("read %q, %v", data, err)
+		}
+		if used := reads.readers(); !slices.Equal(used, []tg.AccountID{1}) {
+			t.Fatalf("read through %v, want the paused bot", used)
+		}
+		addBot(t, s) // 3
+		premium()    // 4
+		pauseAccount(2)
+		check(1, 3, 1, 4, 2)
+		pauseAccount(3)
+		check(2, 1, 3, 4, 2)
+		if ids, err := s.channelAccounts(ctx, 1, nil, false); err != nil || !slices.Equal(ids, []tg.AccountID{4}) {
+			t.Fatalf("accounts for writes = %v, %v", ids, err)
+		}
+	})
+}

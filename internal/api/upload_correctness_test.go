@@ -30,7 +30,9 @@ func correctnessServer(t *testing.T, database *db.DB) (*server, *fake.Storage) {
 	storage := fake.New(fake.Options{})
 	store := accounts.NewStore(database, nil)
 	s := &server{db: database, config: &config.Config{}, accounts: store, router: accounts.NewRouter(store, nil),
-		jobs: jobs.New(database, nil), storage: storage, activeParts: make(map[int64]int), uploadWork: make(chan struct{}, 3)}
+		jobs: jobs.New(database, nil), storage: storage, activeParts: make(map[int64]int), uploadWork: make(chan struct{}, 3),
+		inspectSlot: make(chan struct{}, 1)}
+	s.archives.limits = config.ArchiveConfig{MaxEntries: 1000, MaxDiskBytes: 64 << 20, MaxMemoryBytes: 1 << 30, MaxTotalBytes: 64 << 20, MaxRatio: 200}
 	now := time.Now().UTC()
 	correctnessSQL(t, s, "INSERT INTO users (username,created_at) VALUES ('owner',?)", now)
 	correctnessSQL(t, s, "INSERT INTO accounts (kind,owner_user_id,created_at) VALUES ('bot',1,?)", now)

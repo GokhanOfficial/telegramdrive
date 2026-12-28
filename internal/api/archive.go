@@ -17,14 +17,22 @@ import (
 	"time"
 	"unicode"
 
+	arc "github.com/GokhanOfficial/telegramdrive/internal/archive"
 	"github.com/GokhanOfficial/telegramdrive/internal/tg"
 )
 
 const (
 	maxArchiveEntries    = 10_000
-	maxArchiveDirBytes   = 64 << 20
+	maxArchiveDirBytes   = 16 << 20
 	maxArchiveInlineSize = 25 << 20
+	// maxArchiveEntryRatio is checked once an entry has unpacked to more than
+	// 1 MiB, like the ratio limit of archive jobs.
+	maxArchiveEntryRatio = 200
 )
+
+// archiveInspectWait is how long a ZIP preview waits while another request
+// parses an archive.
+var archiveInspectWait = 10 * time.Second
 
 // Seek and Read must be atomic with respect to other ReadAt calls. Leave
 // download prefetch disabled: ZIP directory and entry reads are nonsequential.
@@ -82,7 +90,9 @@ func (s *server) withArchive(serve func(http.ResponseWriter, *http.Request, *zip
 			return
 		}
 		owner, _ := strconv.ParseInt(u.ID, 10, 64)
-		n, reader, err := s.openDownload(r.Context(), owner, id)
+		ctx, stop := context.WithCancelCause(r.Context())
+		defer stop(nil)
+		n, reader, err := s.openDownload(ctx, owner, id)
 		switch {
 		case n.Kind == "dir":
 			problem(w, http.StatusBadRequest, "invalid_request", "Expected a file")
@@ -100,11 +110,19 @@ func (s *server) withArchive(serve func(http.ResponseWriter, *http.Request, *zip
 			archiveProblem(w, zip.ErrFormat)
 			return
 		}
+		defer reader.Close()
 		meter := &archiveStorage{Storage: reader.storage}
 		reader.storage = meter
 		defer func() { s.recordBandwidth(r.Context(), owner, 0, meter.bytes.Load()) }()
 		ra := &archiveReaderAt{reader: reader, budget: maxArchiveDirBytes}
-		zr, err := zip.NewReader(ra, n.Size)
+		zr, err := s.readZIPDirectory(ctx, stop, ra, n.Size)
+		if errors.As(err, new(*arc.Error)) {
+			if errors.Is(err, arc.Busy) {
+				w.Header().Set("Retry-After", "2")
+			}
+			archiveFailure(w, err)
+			return
+		}
 		// Clear directory-parse budget before streaming entry payloads.
 		ra.mu.Lock()
 		ra.budget = 0
@@ -117,6 +135,50 @@ func (s *server) withArchive(serve func(http.ResponseWriter, *http.Request, *zip
 		w.Header().Set("Cache-Control", "private, no-store")
 		serve(w, r, zr)
 	}
+}
+
+// readZIPDirectory parses a central directory, which takes several times its
+// size in memory, for one request at a time. stop cancels ctx if it takes more
+// than the server can spare.
+func (s *server) readZIPDirectory(ctx context.Context, stop context.CancelCauseFunc, ra io.ReaderAt, size int64) (*zip.Reader, error) {
+	timer := time.NewTimer(archiveInspectWait)
+	defer timer.Stop()
+	select {
+	case s.inspectSlot <- struct{}{}:
+		defer func() { <-s.inspectSlot }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, arc.Busy
+	}
+	watched, done := context.WithCancel(ctx)
+	defer done()
+	watchArchiveMemory(watched, stop, s.archives.limits.MaxMemoryBytes)
+	zr, err := zip.NewReader(ra, size)
+	if errors.Is(context.Cause(ctx), arc.Memory) {
+		return nil, arc.Memory
+	}
+	return zr, err
+}
+
+// entryGuard stops an entry that unpacks to more than its header or the
+// preview limit allows. Headers are written by whoever made the archive.
+type entryGuard struct {
+	io.Reader
+	n, limit, packed uint64
+}
+
+func (g *entryGuard) Read(p []byte) (int, error) {
+	n, err := g.Reader.Read(p)
+	g.n += uint64(n)
+	if g.n > g.limit || suspiciousRatio(g.n, g.packed) {
+		return 0, zip.ErrFormat
+	}
+	return n, err
+}
+
+func suspiciousRatio(size, packed uint64) bool {
+	return size > 1<<20 && (size-1)/maxArchiveEntryRatio >= packed
 }
 
 type archiveEntry struct {
@@ -209,6 +271,13 @@ func serveArchiveEntry(w http.ResponseWriter, r *http.Request, zr *zip.Reader) {
 	case q.Get("inline") == "1" && f.UncompressedSize64 > maxArchiveInlineSize:
 		problem(w, http.StatusRequestEntityTooLarge, "payload_too_large", "ZIP entry exceeds the inline preview limit")
 		return
+	case suspiciousRatio(f.UncompressedSize64, f.CompressedSize64):
+		archiveFailure(w, arc.Ratio) // it would be cut off below
+		return
+	}
+	limit := f.UncompressedSize64
+	if q.Get("inline") == "1" {
+		limit = min(limit, maxArchiveInlineSize)
 	}
 	rc, err := f.Open()
 	if err != nil {
@@ -243,7 +312,7 @@ func serveArchiveEntry(w http.ResponseWriter, r *http.Request, zr *zip.Reader) {
 		return
 	}
 	// Read through EOF so archive/zip verifies the declared size and CRC.
-	if _, err := io.Copy(w, rc); err != nil {
+	if _, err := io.Copy(w, &entryGuard{Reader: rc, limit: limit, packed: f.CompressedSize64}); err != nil {
 		panic(http.ErrAbortHandler)
 	}
 }

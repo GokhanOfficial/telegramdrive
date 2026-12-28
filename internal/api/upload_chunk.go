@@ -512,9 +512,11 @@ func (pipe *piecePipeline) finish() error {
 		return failed
 	}
 	query := s.db.Rebind("UPDATE upload_parts SET pieces_confirmed = ? WHERE upload_id = ? AND part_no = ?")
-	// Imports have their own durable job. Unverified streaming PUTs (publish=false)
-	// must never enqueue finalize_upload before their EOF digest check passes.
-	if confirmed < p.Pieces || u.importItem != 0 || !pipe.publish {
+	// Whole-body streams (protocol uploads, archive jobs, imports) publish
+	// their parts themselves and hold the upload lock until they are done, so
+	// a finalize_upload job could only wait for them. Unverified ones
+	// (publish=false) must not be published before their EOF digest check.
+	if confirmed < p.Pieces || u.streamOwner != "" || u.importItem != 0 || !pipe.publish {
 		if _, err := s.db.ExecContext(writeCtx, query, confirmed, u.ID, p.No); err != nil {
 			return err
 		}
@@ -972,9 +974,12 @@ func (s *server) putChunk(w http.ResponseWriter, r *http.Request, auth user, _ s
 		return
 	}
 	defer s.releaseUploadSlot(owner)
-	lock := &s.uploadLocks[uint64(id)%uint64(len(s.uploadLocks))]
-	lock.RLock()
-	defer lock.RUnlock()
+	unlock, err := s.uploadLocks.acquire(ctx, id, false, true)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	release, err := s.lockSharedUploadPart(ctx, id, no)
 	if err != nil {
 		failed(w, r, err)
@@ -1212,29 +1217,34 @@ func (s *server) streamChunk(ctx context.Context, u upload, part *uploadPart, co
 	if err != nil {
 		return err
 	}
-	if end == part.Size && publish {
+	switch {
+	case end < part.Size || !publish:
+		return nil
+	case u.streamOwner != "":
+		return s.publishStreamedPart(ctx, u, part, count, username)
+	default:
 		return s.publishPart(ctx, u, part, count, telegram, username)
 	}
-	return nil
 }
 
-// publishStreamedPart posts a part whose pieces streamChunk saved without
-// publishing. Posting is one call, so it needs no part admission slot.
+// publishStreamedPart posts a completely saved part of a whole-body upload,
+// which nobody could resume, and waits out a short pause of its account.
+// Posting is one call, so it needs no part admission slot.
 func (s *server) publishStreamedPart(ctx context.Context, u upload, part *uploadPart, count int, username string) error {
-	telegram, err := s.selectUploadRoute(ctx, u, part)
-	if err != nil || part.Message != nil {
-		return err
-	}
-	return s.publishPart(ctx, u, part, count, telegram, username)
+	return waitForAccount(ctx, func(error) bool { return true }, func() error {
+		telegram, err := s.selectUploadRoute(ctx, u, part)
+		if err != nil || part.Message != nil {
+			return err
+		}
+		return s.publishPart(ctx, u, part, count, telegram, username)
+	})
 }
 
 func chunkError(w http.ResponseWriter, r *http.Request, err error) {
 	var unavailable accounts.ErrNoAccount
 	switch {
 	case errors.As(err, &unavailable):
-		if unavailable.RetryAt.After(time.Now()) {
-			w.Header().Set("Retry-After", strconv.FormatInt(int64(time.Until(unavailable.RetryAt).Seconds())+1, 10))
-		}
+		retryAfter(w, unavailable.RetryAt)
 		problem(w, http.StatusTooManyRequests, "account_unavailable", "No eligible Telegram account is available")
 	case errors.Is(err, errVaultPending):
 		w.Header().Set("Retry-After", "2")

@@ -318,9 +318,7 @@ func davError(w http.ResponseWriter, r *http.Request, err error) {
 		w.Header().Set("Retry-After", "2")
 		http.Error(w, "Telegram copy is queued for retry", http.StatusServiceUnavailable)
 	case errors.As(err, &noAccount):
-		if noAccount.RetryAt.After(time.Now()) {
-			w.Header().Set("Retry-After", strconv.FormatInt(int64(time.Until(noAccount.RetryAt).Seconds())+1, 10))
-		}
+		retryAfter(w, noAccount.RetryAt)
 		http.Error(w, "No Telegram account is currently available", http.StatusTooManyRequests)
 	case errors.As(err, &flood):
 		w.Header().Set("Retry-After", strconv.Itoa(flood.Seconds))

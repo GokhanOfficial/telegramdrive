@@ -322,14 +322,46 @@ func captionTime(d *document) time.Time {
 	return d.Date
 }
 
+// Other failures than a FloodWait are tried retryAttempts times, with waits
+// that double from retryBackoff up to maxRetryBackoff.
+const (
+	retryAttempts   = 5
+	maxRetryBackoff = 30 * time.Second
+)
+
+var retryBackoff = 2 * time.Second
+
+// permanent reports an error that the same call would meet again. A timeout
+// inside a call is not one; retry checks the caller's own context.
+func permanent(err error) bool {
+	for _, target := range []error{tg.ErrNotFound, tg.ErrForbidden, tg.ErrAuthRevoked, tg.ErrBadRange, tg.ErrProbeApproximate} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
 func retry(ctx context.Context, call func() error) error {
-	for {
+	backoff := retryBackoff
+	for attempt := 1; ; {
 		err := call()
-		var flood tg.FloodWait
-		if !errors.As(err, &flood) {
+		if err == nil || ctx.Err() != nil {
 			return err
 		}
-		timer := time.NewTimer(flood.RetryDelay())
+		var wait time.Duration
+		var flood tg.FloodWait
+		switch {
+		case errors.As(err, &flood):
+			wait = flood.RetryDelay()
+		case permanent(err) || attempt >= retryAttempts:
+			return err
+		default:
+			wait = backoff
+			backoff = min(2*backoff, maxRetryBackoff)
+			attempt++
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -389,7 +421,9 @@ func verify(ctx context.Context, storage tg.Storage, acct tg.AccountID, doc *doc
 			var err error
 			data, err = storage.ReadRange(ctx, acct, doc.Ref, off, tg.MaxReadLimit)
 			return err
-		}); err != nil {
+		}); errors.Is(err, tg.ErrNotFound) {
+			return false, nil // deleted since the scan; another copy may be left
+		} else if err != nil {
 			return false, err
 		}
 		if int64(len(data)) != min(int64(tg.MaxReadLimit), doc.Size-off) {

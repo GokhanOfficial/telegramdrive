@@ -1,0 +1,294 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"slices"
+	"strconv"
+	"testing"
+	"time"
+
+	arc "github.com/GokhanOfficial/telegramdrive/internal/archive"
+	"github.com/GokhanOfficial/telegramdrive/internal/contenthash"
+	"github.com/GokhanOfficial/telegramdrive/internal/db"
+	"github.com/GokhanOfficial/telegramdrive/internal/db/dbtest"
+	"github.com/GokhanOfficial/telegramdrive/internal/jobs"
+	"github.com/GokhanOfficial/telegramdrive/internal/plan"
+	"github.com/GokhanOfficial/telegramdrive/internal/tg"
+)
+
+func setAccountWait(t *testing.T, d time.Duration) {
+	previous := accountWaitLimit
+	t.Cleanup(func() { accountWaitLimit = previous })
+	accountWaitLimit = d
+}
+
+func sessionsIn(t *testing.T, s *server, state string) (n int) {
+	t.Helper()
+	if err := s.db.QueryRowContext(t.Context(), s.db.Rebind("SELECT COUNT(*) FROM upload_sessions WHERE state = ?"), state).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// The client of a whole-body upload would have to send everything again, so
+// a short pause at the last step is waited out.
+func TestWholeUploadWaitsOutFlood(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		s, storage := correctnessServer(t, database)
+		s.streamOwner = "protocol:test"
+		d := protocolDrive{s: s, owner: 1, username: "owner"}
+		content := []byte("sent once")
+		put := func(name string) error {
+			_, err := d.put(t.Context(), uploadRequest{path: []string{name}, size: int64(len(content)), mtime: time.Now().UTC()},
+				struct{ io.Reader }{bytes.NewReader(content)}, func() {})
+			return err
+		}
+		calls := func(op string) int { return storage.Stats().Calls[op] }
+
+		storage.FailNext("SendDocument", tg.FloodWait{})
+		storage.FailNext("SendDocument", tg.FloodWait{})
+		if err := put("short"); err != nil {
+			t.Fatalf("upload during a short pause: %v", err)
+		}
+		if calls("SendDocument") != 3 || calls("SavePiece") != 1 || sessionsIn(t, s, "completed") != 1 || sessionsIn(t, s, "cancelled") != 0 {
+			t.Fatalf("%d posts, %d pieces, want 3 posts of the same piece", calls("SendDocument"), calls("SavePiece"))
+		}
+
+		// Either error alone ends the upload: a pause beyond the limit, and
+		// a post that may have arrived and must not be repeated.
+		for name, failure := range map[string]error{"long": tg.FloodWait{Seconds: 3600}, "uncertain": errors.Join(tg.ErrOutcomeUnknown, tg.FloodWait{})} {
+			correctnessSQL(t, s, "UPDATE accounts SET paused_until = NULL")
+			before, cancelled := calls("SendDocument"), sessionsIn(t, s, "cancelled")
+			storage.FailNext("SendDocument", failure)
+			if err := put(name); !errors.As(err, new(tg.FloodWait)) {
+				t.Errorf("%s: err = %v", name, err)
+			}
+			if calls("SendDocument") != before+1 || sessionsIn(t, s, "cancelled") != cancelled+1 {
+				t.Errorf("%s: %d posts, %d cancelled uploads", name, calls("SendDocument")-before, sessionsIn(t, s, "cancelled")-cancelled)
+			}
+		}
+	})
+}
+
+// pauseAfterPost pauses account 1 once its first document is posted.
+type pauseAfterPost struct {
+	tg.Storage
+	t     *testing.T
+	s     *server
+	until time.Time
+}
+
+func (s *pauseAfterPost) SendDocument(ctx context.Context, acct tg.AccountID, dst tg.Peer, id int64, pieces int, name, caption string) (tg.Message, error) {
+	msg, err := s.Storage.SendDocument(ctx, acct, dst, id, pieces, name, caption)
+	if s.until.IsZero() {
+		s.until = time.Now().UTC().Add(200 * time.Millisecond)
+		correctnessSQL(s.t, s.s, "UPDATE accounts SET paused_until = ?", s.until)
+	}
+	return msg, err
+}
+
+func (s *pauseAfterPost) SavePiece(ctx context.Context, acct tg.AccountID, id int64, no, total int, data []byte) error {
+	if time.Now().Before(s.until) {
+		s.t.Error("sent a piece through a paused account")
+	}
+	return s.Storage.SavePiece(ctx, acct, id, no, total, data)
+}
+
+func TestWholeUploadWaitsForAccountBetweenParts(t *testing.T) {
+	const partSize = 2 * contenthash.SegmentSize // the smallest value of part-bytes
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		defaults := planLimits
+		planLimits = func() plan.Limits {
+			l := defaults()
+			l.BotMaxStored, l.SplitPartStored = partSize, partSize
+			return l
+		}
+		t.Cleanup(func() { planLimits = defaults })
+		s, storage := correctnessServer(t, database)
+		s.streamOwner = "protocol:test"
+		correctnessSQL(t, s, "INSERT INTO settings (key,value_json,updated_at) VALUES ('runtime.part-bytes',?,?)", strconv.Itoa(partSize), time.Now().UTC())
+		paused := &pauseAfterPost{Storage: storage, t: t, s: s}
+		s.storage = paused
+		content := pipelinePayload(partSize+5, 6)
+		if _, err := (protocolDrive{s: s, owner: 1, username: "owner"}).put(t.Context(), uploadRequest{path: []string{"staged.bin"}, size: int64(len(content)),
+			mtime: time.Now().UTC()}, struct{ io.Reader }{bytes.NewReader(content)}, func() {}); err != nil {
+			t.Fatal(err)
+		}
+		if got, parts := readStagedFile(t, s); !bytes.Equal(got, content) || len(parts) != 2 || paused.until.IsZero() {
+			t.Fatalf("stored %d bytes in %d parts", len(got), len(parts))
+		}
+	})
+}
+
+func TestArchivePublishWaitsWithoutUsingAttempts(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		setAccountWait(t, 0) // leave every pause to publish
+		previous := publishBackoff
+		t.Cleanup(func() { publishBackoff = previous })
+		publishBackoff = time.Millisecond
+		s, storage := correctnessServer(t, database)
+		s.streamOwner = "protocol:test"
+		d := protocolDrive{s: s, owner: 1, username: "owner"}
+		publish := func(ctx context.Context, name string) (*node, error) {
+			t.Helper()
+			f, err := testSpool(t).stage(ctx, bytes.NewReader([]byte(name)), maxUploadSize, false, func() {})
+			if err != nil {
+				t.Fatal(err)
+			}
+			n, err := d.publish(ctx, f, 0, name, time.Time{})
+			if len(s.uploadWork) != 0 && name != "busy" {
+				t.Errorf("%s: %d upload slots left over", name, len(s.uploadWork))
+			}
+			return n, err
+		}
+		stored := func(name string, n *node, err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if data, err := readNode(t, s, nodeID(*n)); err != nil || string(data) != name {
+				t.Fatalf("%s: read %q, %v", name, data, err)
+			}
+		}
+
+		for range 5 {
+			storage.FailNext("SendDocument", tg.FloodWait{})
+		}
+		n, err := publish(t.Context(), "flood")
+		stored("flood", n, err)
+
+		until := time.Now().UTC().Add(200 * time.Millisecond)
+		correctnessSQL(t, s, "UPDATE accounts SET paused_until = ?", until)
+		n, err = publish(t.Context(), "paused")
+		stored("paused", n, err)
+		if time.Now().Before(until) {
+			t.Fatal("published through a paused account")
+		}
+
+		// Another user's uploads hold every slot until publish was refused more
+		// often than it may fail.
+		for range cap(s.uploadWork) {
+			s.uploadWork <- struct{}{}
+		}
+		go func() {
+			var last time.Time
+			for refused := 0; refused < 5; time.Sleep(100 * time.Microsecond) {
+				s.uploadSlots.Lock()
+				if at := s.uploadWaiting[1]; !at.Equal(last) {
+					last = at
+					refused++
+				}
+				s.uploadSlots.Unlock()
+			}
+			for range cap(s.uploadWork) {
+				<-s.uploadWork
+			}
+		}()
+		n, err = publish(t.Context(), "busy")
+		stored("busy", n, err)
+
+		// Real failures still count.
+		before := storage.Stats().Calls["SavePiece"]
+		for range 4 {
+			storage.FailNext("SavePiece", errors.New("broken"))
+		}
+		if _, err := publish(t.Context(), "broken"); archiveError(err) != unavailable {
+			t.Fatalf("broken storage = %v", err)
+		}
+		if got := storage.Stats().Calls["SavePiece"] - before; got != 3 {
+			t.Fatalf("%d attempts, want 3", got)
+		}
+
+		// Canceling the job ends a long pause.
+		correctnessSQL(t, s, "UPDATE accounts SET paused_until = ?", time.Now().UTC().Add(time.Hour))
+		ctx, stop := context.WithCancelCause(t.Context())
+		time.AfterFunc(50*time.Millisecond, func() { stop(canceled) })
+		if _, err := publish(ctx, "canceled"); !errors.Is(err, canceled) {
+			t.Fatalf("canceled job = %v", err)
+		}
+	})
+}
+
+// A pause during an extraction must not be blamed on the archive.
+func TestArchiveErrorsNameTheCause(t *testing.T) {
+	for _, err := range []error{errUploadBusy, errVaultPending, tg.FloodWait{Seconds: 1}, tg.ErrOutcomeUnknown} {
+		if got := archiveError(err); got != unavailable {
+			t.Errorf("%v became %v", err, got)
+		}
+	}
+	if archiveError(arc.Invalid) != arc.Invalid {
+		t.Error("an invalid archive lost its error")
+	}
+}
+
+// Telegram limits channels as well as accounts. Asking every bot in turn
+// would pause them all for the sake of one caption edit.
+func TestChannelFloodPausesOneBot(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		ctx := t.Context()
+		s, _ := correctnessServer(t, database)
+		addBot(t, s)
+		addBot(t, s)
+		var called []tg.AccountID
+		call := func(failure error) error {
+			called = nil
+			return s.withChannelAccount(ctx, 1, nil, false, func(id tg.AccountID) error {
+				called = append(called, id)
+				if len(called) == 1 {
+					return failure
+				}
+				return nil
+			})
+		}
+		if err := call(tg.FloodWait{Seconds: 600}); !errors.As(err, new(tg.FloodWait)) || !slices.Equal(called, []tg.AccountID{1}) {
+			t.Fatalf("called %v, %v; want only the first bot", called, err)
+		}
+		if !endsIn(pausedUntil(t, s, 1), 600*time.Second) || !pausedUntil(t, s, 2).IsZero() || !pausedUntil(t, s, 3).IsZero() {
+			t.Fatal("want exactly the first bot paused")
+		}
+		// The next item goes to another bot, and other errors still fall back.
+		if err := call(tg.ErrForbidden); err != nil || !slices.Equal(called, []tg.AccountID{2, 3}) {
+			t.Fatalf("called %v, %v", called, err)
+		}
+	})
+}
+
+func TestCaptionSyncAfterFlood(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		floods, edits, stale int
+	}{
+		{"one bot", 1, 4, 1}, // the other bots do the rest
+		{"channel", 2, 2, 4}, // the channel is limited: leave it alone
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+				s, storage := correctnessServer(t, database)
+				addBot(t, s)
+				addBot(t, s)
+				for _, name := range []string{"a", "b", "c", "d"} {
+					uploadInto(t, s, 0, name, []byte(name), func() {})
+				}
+				correctnessSQL(t, s, "UPDATE nodes SET caption_rev = caption_rev + 1")
+				for range tc.floods {
+					storage.FailNext("EditCaption", tg.FloodWait{Seconds: 600})
+				}
+				var after jobs.RetryAfter
+				if err := s.syncCaptions(t.Context(), nil); !errors.As(err, &after) || !endsIn(after.At, 600*time.Second) {
+					t.Fatalf("sync = %v, want a retry after the pause", err)
+				}
+				var stale, paused int
+				if err := s.db.QueryRowContext(t.Context(), `SELECT (SELECT COUNT(*) FROM file_parts p JOIN nodes n ON n.id = p.node_id
+					WHERE p.caption_rev_applied < n.caption_rev), (SELECT COUNT(*) FROM accounts WHERE paused_until IS NOT NULL)`).Scan(&stale, &paused); err != nil {
+					t.Fatal(err)
+				}
+				if edits := storage.Stats().Calls["EditCaption"]; edits != tc.edits || stale != tc.stale || paused != tc.floods {
+					t.Fatalf("%d edits, %d stale captions, %d paused bots; want %+v", edits, stale, paused, tc)
+				}
+			})
+		})
+	}
+}

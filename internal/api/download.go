@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/GokhanOfficial/telegramdrive/internal/accounts"
 	"github.com/GokhanOfficial/telegramdrive/internal/chunkcache"
 	tgcrypto "github.com/GokhanOfficial/telegramdrive/internal/crypto"
 	"github.com/GokhanOfficial/telegramdrive/internal/tg"
@@ -28,19 +29,71 @@ type downloadPart struct {
 	hash                 string
 	ref                  tg.MessageRef
 	account              *int64
-	readers              []tg.AccountID // bots first
-	bots                 int            // how many of readers are bots
+	readers              []tg.AccountID // in order of preference, see channelReaders
+	bots                 int            // length of the leading run of bots in readers
 }
 
 // readsPerAccount is how many Telegram reads of an account run at once. More
 // draw flood waits (docs/telegram-limits.md).
 const readsPerAccount = 4
 
+// readerRetry is how long a download prefers its other readers over one whose
+// read failed.
+const readerRetry = 30 * time.Second
+
 // readBalancer spreads concurrent downloads over a channel's bots. The zero
 // value is ready to use. A nil balancer always takes the first reader.
 type readBalancer struct {
 	mu     sync.Mutex
 	active map[tg.AccountID]int
+	// flooded holds the end of each account's FLOOD_WAIT on reads. An account
+	// paused by a post may still read, so accounts.paused_until does not tell.
+	flooded map[tg.AccountID]time.Time
+}
+
+func (b *readBalancer) flood(id tg.AccountID, until time.Time) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.flooded == nil {
+		b.flooded = make(map[tg.AccountID]time.Time)
+	}
+	if until.After(b.flooded[id]) {
+		b.flooded[id] = until
+	}
+}
+
+// floodEnd reports when id may read again, or the zero time if it may now.
+func (b *readBalancer) floodEnd(id tg.AccountID) time.Time {
+	if b == nil {
+		return time.Time{}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	until := b.flooded[id]
+	if !until.After(time.Now()) {
+		delete(b.flooded, id)
+		return time.Time{}
+	}
+	return until
+}
+
+// allFlooded reports when the first of readers may read again, or the zero
+// time if one of them may now.
+func (b *readBalancer) allFlooded(readers []tg.AccountID) time.Time {
+	var first time.Time
+	for _, id := range readers {
+		until := b.floodEnd(id)
+		if until.IsZero() {
+			return until
+		}
+		if first.IsZero() || until.Before(first) {
+			first = until
+		}
+	}
+	return first
 }
 
 // take picks the first bot with a free read and counts the read until
@@ -88,6 +141,7 @@ type downloadReader struct {
 	closed      bool
 	ctx         context.Context
 	storage     tg.Storage
+	router      *accounts.Router
 	reads       *readBalancer
 	diskCache   *chunkcache.Cache
 	owner       int64
@@ -107,6 +161,9 @@ type downloadReader struct {
 	blockStart  int64
 	plain       []byte
 	split       []byte
+	// skipUntil holds the readers that failed recently. Prefetches share it.
+	skipMu    sync.Mutex
+	skipUntil map[tg.AccountID]time.Time
 }
 
 func (f *downloadReader) Seek(offset int64, whence int) (int64, error) {
@@ -307,6 +364,56 @@ type readResult struct {
 	err   error
 }
 
+// usableReaders returns the readers of p worth calling now, and how many bots
+// lead them. Readers that failed a moment ago come last: they are called again
+// only if no other one works. An account in a FLOOD_WAIT is not called at all.
+func (f *downloadReader) usableReaders(p downloadPart) ([]tg.AccountID, int) {
+	var fresh, failed []tg.AccountID
+	var bots, failedBots int
+	now := time.Now()
+	f.skipMu.Lock()
+	defer f.skipMu.Unlock()
+	for i, id := range p.readers {
+		switch {
+		case !f.reads.floodEnd(id).IsZero():
+		case f.skipUntil[id].After(now):
+			failed = append(failed, id)
+			if i < p.bots {
+				failedBots++
+			}
+		default:
+			fresh = append(fresh, id)
+			if i < p.bots {
+				bots++
+			}
+		}
+	}
+	if len(fresh) == 0 {
+		bots = failedBots
+	}
+	return append(fresh, failed...), bots
+}
+
+// readFailed makes the download avoid reader id for a while after err.
+func (f *downloadReader) readFailed(ctx context.Context, id tg.AccountID, err error) {
+	until := time.Now().Add(readerRetry)
+	var flood tg.FloodWait
+	flooded := errors.As(err, &flood)
+	if flooded {
+		until = time.Now().Add(flood.RetryDelay())
+		f.reads.flood(id, until)
+	}
+	if f.router != nil && (flooded || errors.Is(err, tg.ErrAuthRevoked)) {
+		_ = f.router.Report(context.WithoutCancel(ctx), int64(id), err)
+	}
+	f.skipMu.Lock()
+	defer f.skipMu.Unlock()
+	if f.skipUntil == nil {
+		f.skipUntil = make(map[tg.AccountID]time.Time)
+	}
+	f.skipUntil[id] = until
+}
+
 func (f *downloadReader) fetchWindow(ctx context.Context, index int, offset int64) ([]byte, error) {
 	p := f.parts[index]
 	if err := ctx.Err(); err != nil {
@@ -328,15 +435,21 @@ func (f *downloadReader) fetchWindow(ctx context.Context, index int, offset int6
 	}
 	var data []byte
 	var err error
-	readers, bots := slices.Clone(p.readers), p.bots
+	readers, bots := f.usableReaders(p)
+	if len(readers) == 0 {
+		return nil, accounts.ErrNoAccount{RetryAt: f.reads.allFlooded(p.readers)}
+	}
 	for len(readers) > 0 {
 		i := f.reads.take(readers, bots)
 		id := readers[i]
 		data, err = f.storage.ReadRange(ctx, id, p.ref, offset, tg.MaxReadLimit)
 		f.reads.release(id)
-		if err == nil || ctx.Err() != nil {
+		// Message IDs are channel-wide: a document one reader does not find is
+		// gone for all of them.
+		if err == nil || ctx.Err() != nil || errors.Is(err, tg.ErrNotFound) {
 			break
 		}
+		f.readFailed(ctx, id, err)
 		readers = slices.Delete(readers, i, i+1)
 		if i < bots {
 			bots--
@@ -488,42 +601,101 @@ func (s *server) downloadParts(ctx context.Context, id int64) ([]downloadPart, e
 	return parts, nil
 }
 
-func (s *server) channelAccounts(ctx context.Context, channelID int64, fallback *int64, botsOnly bool) ([]tg.AccountID, error) {
-	ids, bots, err := s.channelReaders(ctx, channelID, fallback)
-	if botsOnly {
-		ids = ids[:bots]
-	}
-	return ids, err
+// accountGroup lists accounts of a channel, bots first.
+type accountGroup struct {
+	ids  []tg.AccountID
+	bots int // how many of ids are bots
 }
 
-// channelReaders returns the accounts that can use a channel now, bots first,
-// and how many of them are bots.
+// channelAccounts returns the accounts that may write to or maintain a
+// channel now. Paused accounts are never among them.
+func (s *server) channelAccounts(ctx context.Context, channelID int64, fallback *int64, botsOnly bool) ([]tg.AccountID, error) {
+	ready, _, err := s.channelGroups(ctx, channelID, fallback)
+	if botsOnly {
+		return ready.ids[:ready.bots], err
+	}
+	return ready.ids, err
+}
+
+// channelReaders returns the accounts to read a channel with in order of
+// preference, and how many bots lead the list. Paused accounts are the last
+// resort: Telegram limits posts far more tightly than reads, so a pause
+// usually stops only the former.
 func (s *server) channelReaders(ctx context.Context, channelID int64, fallback *int64) ([]tg.AccountID, int, error) {
-	rows, err := s.db.QueryContext(ctx, s.db.Rebind(`SELECT a.id, a.kind = 'bot' FROM accounts a
+	ready, paused, err := s.channelGroups(ctx, channelID, fallback)
+	bots := ready.bots
+	if len(ready.ids) == 0 {
+		bots = paused.bots
+	}
+	return append(ready.ids, paused.ids...), bots, err
+}
+
+// channelGroups returns the enabled accounts with access to a channel, split
+// into those available now and those paused.
+func (s *server) channelGroups(ctx context.Context, channelID int64, fallback *int64) (ready, paused accountGroup, err error) {
+	rows, err := s.db.QueryContext(ctx, s.db.Rebind(`SELECT a.id, a.kind = 'bot', a.paused_until FROM accounts a
 		JOIN account_channels ac ON ac.account_id = a.id
 		JOIN channels c ON c.id = ac.channel_id AND c.owner_user_id = a.owner_user_id
 		WHERE c.id = ? AND ac.is_admin = TRUE AND a.enabled = TRUE
 		AND (a.kind = 'bot' OR a.is_premium = TRUE)
-		AND (a.paused_until IS NULL OR a.paused_until <= ?)
-		ORDER BY CASE WHEN a.kind = 'bot' THEN 0 WHEN a.id = ? THEN 1 ELSE 2 END, a.id`), channelID, time.Now().UTC(), fallback)
+		ORDER BY CASE WHEN a.kind = 'bot' THEN 0 WHEN a.id = ? THEN 1 ELSE 2 END, a.id`), channelID, fallback)
 	if err != nil {
-		return nil, 0, err
+		return ready, paused, err
 	}
 	defer rows.Close()
-	var ids []tg.AccountID
-	bots := 0
+	now := time.Now()
 	for rows.Next() {
 		var id tg.AccountID
 		var bot bool
-		if err := rows.Scan(&id, &bot); err != nil {
-			return nil, 0, err
+		var until nullableTime
+		if err := rows.Scan(&id, &bot, &until); err != nil {
+			return accountGroup{}, accountGroup{}, err
 		}
-		ids = append(ids, id)
+		group := &ready
+		if until.value != nil && until.value.After(now) {
+			group = &paused
+		}
+		group.ids = append(group.ids, id)
 		if bot {
-			bots++
+			group.bots++
 		}
 	}
-	return ids, bots, rows.Err()
+	return ready, paused, rows.Err()
+}
+
+// channelPause returns when the first paused account of a channel becomes
+// available, or the zero time if none is paused.
+func (s *server) channelPause(ctx context.Context, channelID int64, botsOnly bool) (time.Time, error) {
+	var until time.Time
+	err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT a.paused_until FROM accounts a
+		JOIN account_channels ac ON ac.account_id = a.id
+		JOIN channels c ON c.id = ac.channel_id AND c.owner_user_id = a.owner_user_id
+		WHERE c.id = ? AND ac.is_admin = TRUE AND a.enabled = TRUE
+		AND (a.kind = 'bot' OR (? = FALSE AND a.is_premium = TRUE)) AND a.paused_until > ?
+		ORDER BY a.paused_until LIMIT 1`), channelID, botsOnly, time.Now().UTC()).Scan(&until)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, nil
+	}
+	return until, err
+}
+
+// checkReaders reports a part that no account can read now, before a response
+// with its bytes is started.
+func (s *server) checkReaders(ctx context.Context, p downloadPart) error {
+	until := s.reads.allFlooded(p.readers)
+	if len(p.readers) == 0 {
+		var err error
+		if until, err = s.channelPause(ctx, p.channelID, false); err != nil {
+			return err
+		}
+		if until.IsZero() {
+			return io.ErrUnexpectedEOF
+		}
+	}
+	if !until.IsZero() {
+		return accounts.ErrNoAccount{RetryAt: until}
+	}
+	return nil
 }
 
 func (s *server) openDownload(ctx context.Context, owner, id int64) (node, *downloadReader, error) {
@@ -538,7 +710,7 @@ func (s *server) openDownload(ctx context.Context, owner, id int64) (node, *down
 	if _, _, err := s.ancestors(ctx, s.db, owner, parent); err != nil {
 		return n, nil, err
 	}
-	reader := &downloadReader{ctx: ctx, storage: s.storage, reads: &s.reads, size: n.Size,
+	reader := &downloadReader{ctx: ctx, storage: s.storage, router: s.router, reads: &s.reads, size: n.Size,
 		diskCache: s.downloadCache, owner: owner, uid: n.UID}
 	if n.Size == 0 {
 		return n, reader, nil
@@ -549,8 +721,11 @@ func (s *server) openDownload(ctx context.Context, owner, id int64) (node, *down
 	}
 	var end int64
 	for _, p := range reader.parts {
-		if p.offset != end || p.size <= 0 || len(p.readers) == 0 {
+		if p.offset != end || p.size <= 0 {
 			return n, nil, io.ErrUnexpectedEOF
+		}
+		if err := s.checkReaders(ctx, p); err != nil {
+			return n, nil, err
 		}
 		end += p.size
 	}

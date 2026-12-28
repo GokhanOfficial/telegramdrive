@@ -31,6 +31,7 @@ const (
 
 type upload struct {
 	importItem             int64
+	streamOwner            string // lease of a whole-body stream; empty for resumable uploads
 	purgeReplaced          bool
 	editModified           *time.Time // editor saves purge the previous version on publication
 	createdDirs            []int64    // parents a verify-deferred stream created, top down
@@ -100,12 +101,11 @@ func (p uploadPart) confirmed(u upload) int64 {
 
 func (s *server) uploadByID(ctx context.Context, owner, id int64) (upload, error) {
 	u := upload{ID: id, Owner: owner}
-	var lease string
 	err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT uid, parent_id, name, size, COALESCE(mime, ''),
 		mtime, expires_at, state, encrypted, enc_header, expected_hashes, copy_source_id, content_hash, chunk_bytes, replace_node_id, purge_replaced, COALESCE(s3_etag, ''), COALESCE(lease_owner, '')
 		FROM upload_sessions WHERE id = ? AND user_id = ?`), id, owner).
-		Scan(&u.UID, &u.Parent, &u.Name, &u.Size, &u.MIME, &u.MTime, &u.Expires, &u.State, &u.Encrypted, &u.Header, &u.Expected, &u.CopySource, &u.ContentHash, &u.ChunkBytes, &u.Replace, &u.purgeReplaced, &u.S3ETag, &lease)
-	if value, ok := strings.CutPrefix(lease, "import:"); err == nil && ok {
+		Scan(&u.UID, &u.Parent, &u.Name, &u.Size, &u.MIME, &u.MTime, &u.Expires, &u.State, &u.Encrypted, &u.Header, &u.Expected, &u.CopySource, &u.ContentHash, &u.ChunkBytes, &u.Replace, &u.purgeReplaced, &u.S3ETag, &u.streamOwner)
+	if value, ok := strings.CutPrefix(u.streamOwner, "import:"); err == nil && ok {
 		u.importItem, err = strconv.ParseInt(value, 10, 64)
 	}
 	return u, err
@@ -258,7 +258,7 @@ func (s *server) beginUpload(ctx context.Context, owner int64, req uploadRequest
 	rand.Read(uid[:])
 	u := upload{UID: hex.EncodeToString(uid[:]), Owner: owner, MIME: req.mime, Name: req.name,
 		Size: req.size, MTime: req.mtime, Expires: now.Add(uploadTTL),
-		State: "uploading", S3ETag: req.s3ETag, Encrypted: encrypted, Header: header, Expected: req.expected, ChunkBytes: &chunkBytes}
+		State: "uploading", streamOwner: req.streamOwner, S3ETag: req.s3ETag, Encrypted: encrypted, Header: header, Expected: req.expected, ChunkBytes: &chunkBytes}
 	if task := req.telegramImport; task != nil {
 		u.importItem = task.id
 	}
@@ -453,18 +453,10 @@ func (s *server) reserveUploadName(ctx context.Context, tx *sql.Tx, u upload, pa
 	return err
 }
 
-// Include the destination flags in the initial post, even when a replacement
-// is published by a resumed copy. The final transaction reads them again so
-// concurrent flag changes are picked up by the normal caption sync.
-func (s *server) encodeUploadCaption(ctx context.Context, u upload, m caption.Meta) (string, error) {
-	m, err := s.uploadCaptionMeta(ctx, u, m)
-	if err != nil {
-		return "", err
-	}
-	return s.encodeCaption(ctx, m)
-}
-
-// uploadCaptionMeta carries a replaced file's flags over to its new version.
+// uploadCaptionMeta carries a replaced file's flags over to its new version, so
+// the initial post includes them even when a resumed copy publishes the
+// replacement. The final transaction reads them again, and the normal caption
+// sync picks up concurrent flag changes.
 func (s *server) uploadCaptionMeta(ctx context.Context, u upload, m caption.Meta) (caption.Meta, error) {
 	if u.Replace != nil {
 		err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT is_starred, is_archived, is_hidden FROM nodes

@@ -48,6 +48,7 @@ var (
 	errUploadReplan   = errors.New("assigned account is unavailable and this part exceeds the validated size limit")
 	errUploadRestart  = errors.New("upload part was reassigned and must restart at offset zero")
 	errChunkBody      = errors.New("invalid chunk length")
+	errPipeAborted    = errors.New("upload pipeline aborted")
 )
 
 func (s *server) partAccount(ctx context.Context, owner int64, p uploadPart) (*accountRef, error) {
@@ -406,6 +407,7 @@ type pieceJob struct {
 type piecePipeline struct {
 	s       *server
 	ctx     context.Context
+	cancel  context.CancelCauseFunc // stops ctx on failure; nil for resumable uploads
 	u       upload
 	p       *uploadPart
 	publish bool
@@ -428,6 +430,11 @@ func (s *server) startPiecePipeline(ctx context.Context, u upload, p *uploadPart
 	pipe := &piecePipeline{s: s, ctx: ctx, u: u, p: p, publish: publish, account: *p.Account, fileID: p.FileID, total: p.Pieces,
 		queue: make(chan pieceJob, 2*uploadPiecesInFlight), done: make(map[int]bool), confirmed: p.ConfirmedPieces,
 		lastFlush: time.Now()}
+	// A resumable upload still sends the pieces before a failure, so that its
+	// client continues from there. A whole-body upload is lost: stop at once.
+	if u.streamOwner != "" {
+		pipe.ctx, pipe.cancel = context.WithCancelCause(ctx)
+	}
 	for range uploadPiecesInFlight {
 		pipe.workers.Go(pipe.work)
 	}
@@ -436,7 +443,10 @@ func (s *server) startPiecePipeline(ctx context.Context, u upload, p *uploadPart
 
 func (pipe *piecePipeline) work() {
 	for job := range pipe.queue {
-		if !pipe.unreachable(job.index) {
+		if err := pipe.ctx.Err(); err != nil {
+			// A skipped piece is missing, so it has to count as failed.
+			pipe.complete(job.index, err)
+		} else if !pipe.unreachable(job.index) {
 			pipe.complete(job.index, pipe.save(job))
 		}
 		job.owner.Done()
@@ -468,8 +478,14 @@ func (pipe *piecePipeline) complete(index int, err error) {
 	pipe.mu.Lock()
 	defer pipe.mu.Unlock()
 	if err != nil {
+		if pipe.cancel != nil && errors.Is(context.Cause(pipe.ctx), errPipeAborted) {
+			return // The producer's error is the cause, not the account.
+		}
 		if pipe.failed == nil {
 			pipe.failed, pipe.failedAt = err, index
+			if pipe.cancel != nil {
+				pipe.cancel(err)
+			}
 		}
 		pipe.failedAt = min(pipe.failedAt, index)
 		return
@@ -514,6 +530,9 @@ func (pipe *piecePipeline) send(index int, data []byte, owner *sync.WaitGroup) e
 	case pipe.queue <- pieceJob{index: index, data: data, owner: owner}:
 	case <-pipe.ctx.Done():
 		owner.Done()
+		if err := pipe.err(); err != nil {
+			return err
+		}
 		return pipe.ctx.Err()
 	}
 	return pipe.checkpoint()
@@ -541,6 +560,9 @@ func (pipe *piecePipeline) checkpoint() error {
 // finish waits for every queued piece and persists the confirmed prefix. It
 // returns the first piece failure or a database error.
 func (pipe *piecePipeline) finish() error {
+	if pipe.cancel != nil {
+		defer pipe.cancel(nil)
+	}
 	close(pipe.queue)
 	pipe.workers.Wait()
 	s, u, p := pipe.s, pipe.u, pipe.p
@@ -773,6 +795,9 @@ func (s *server) streamPiecesWithPublish(ctx context.Context, u upload, p *uploa
 		return nil
 	}
 	err := produce()
+	if err != nil && pipe.cancel != nil {
+		pipe.cancel(errPipeAborted)
+	}
 	finished := pipe.finish()
 	if err != nil {
 		// A Telegram failure is the root cause of a producer stop.

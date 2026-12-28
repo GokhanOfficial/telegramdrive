@@ -7,6 +7,7 @@ import (
 	"io"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -400,6 +401,141 @@ func TestWholeUploadWaitsOutPieceFlood(t *testing.T) {
 		storage.reset(floods(1, 1, tg.FloodWait{}), nil)
 		if err := s.storeChunk(t.Context(), u, &p, 1, "owner", 0, u.Size, bytes.NewReader(content), func() {}); !errors.As(err, new(tg.FloodWait)) {
 			t.Fatalf("resumable upload = %v, want the FloodWait", err)
+		}
+	})
+}
+
+// A whole-body upload that failed is cancelled, so none of its workers may
+// keep waiting for an account or send another piece.
+func TestWholeUploadFailureStopsPieceWorkers(t *testing.T) {
+	flood := tg.FloodWait{Seconds: 60} // within accountWaitLimit, far beyond waitFor
+	start := func(t *testing.T, s *server, size int64, body io.Reader) (*uploadPart, func() error) {
+		t.Helper()
+		u := correctnessUpload(t, s, "whole", size)
+		u.streamOwner = "protocol:test"
+		p := correctnessPart(t, s, u)
+		if _, err := s.selectUploadRoute(t.Context(), u, &p); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			err = s.streamPieces(t.Context(), u, &p, 0, size, body, func() {})
+		}()
+		return &p, func() error {
+			t.Helper()
+			waitFor(t, done, "the failed upload to stop")
+			return err
+		}
+	}
+	lastError := func(t *testing.T, s *server) (text string) {
+		t.Helper()
+		if err := s.db.QueryRowContext(t.Context(), "SELECT COALESCE(last_error, '') FROM accounts WHERE id = 1").Scan(&text); err != nil {
+			t.Fatal(err)
+		}
+		return text
+	}
+
+	t.Run("producer", func(t *testing.T) {
+		dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+			s, storage := pipelineServer(t, database)
+			// The first segment has 16 pieces: 8 are saved, one per worker
+			// draws a FloodWait and the last 4 stay queued.
+			const saved = 8
+			var floods sync.WaitGroup
+			floods.Add(uploadPiecesInFlight)
+			storage.reset(func(_ context.Context, no int) error {
+				if no < saved {
+					return nil
+				}
+				if no < saved+uploadPiecesInFlight {
+					floods.Done()
+				}
+				return flood
+			}, nil)
+			pr, pw := io.Pipe()
+			broken := errors.New("client went away")
+			go func() {
+				_, _ = pw.Write(pipelinePayload(contenthash.SegmentSize, 13))
+				floods.Wait()
+				_ = pw.CloseWithError(broken)
+			}()
+			p, wait := start(t, s, 2*contenthash.SegmentSize, pr)
+			if err := wait(); !errors.Is(err, broken) {
+				t.Fatalf("stream error = %v, want the body error", err)
+			}
+			if len(storage.calls) != saved+uploadPiecesInFlight || p.ConfirmedPieces != saved {
+				t.Fatalf("pieces %v sent, %d confirmed; want no queued piece and no repeat", storage.calls, p.ConfirmedPieces)
+			}
+			if got := lastError(t, s); got != flood.Error() {
+				t.Fatalf("last_error = %q, want only the FloodWait", got)
+			}
+		})
+	})
+
+	t.Run("worker", func(t *testing.T) {
+		dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+			s, storage := pipelineServer(t, database)
+			flooded := make(chan struct{})
+			storage.reset(func(ctx context.Context, no int) error {
+				switch no {
+				case 0:
+					close(flooded)
+					return flood
+				case 1:
+					select {
+					case <-flooded:
+						return tg.ErrAuthRevoked
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				return nil
+			}, nil)
+			_, wait := start(t, s, 3*tg.PieceSize, bytes.NewReader(pipelinePayload(3*tg.PieceSize, 14)))
+			if err := wait(); !errors.Is(err, tg.ErrAuthRevoked) {
+				t.Fatalf("stream error = %v, want the fatal error", err)
+			}
+			first := 0
+			for _, no := range storage.calls {
+				if no == 0 {
+					first++
+				}
+			}
+			if first != 1 {
+				t.Fatalf("piece 0 was sent %d times after the upload failed", first)
+			}
+			if got := lastError(t, s); got != tg.ErrAuthRevoked.Error() {
+				t.Fatalf("last_error = %q, want the fatal error", got)
+			}
+		})
+	})
+}
+
+// Pieces skipped because the request ended are missing: the pipeline must not
+// report success for them.
+func TestPiecePipelineReportsPiecesSkippedByCancellation(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, database *db.DB) {
+		s, storage := pipelineServer(t, database)
+		u := correctnessUpload(t, s, "cancelled", tg.PieceSize)
+		p := correctnessPart(t, s, u)
+		if _, err := s.selectUploadRoute(t.Context(), u, &p); err != nil {
+			t.Fatal(err)
+		}
+		storage.reset(nil, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		for _, owner := range []string{"", "protocol:test"} {
+			u.streamOwner = owner
+			pipe := s.startPiecePipeline(ctx, u, &p, true)
+			var pending sync.WaitGroup
+			pending.Add(1)
+			pipe.queue <- pieceJob{data: make([]byte, tg.PieceSize), owner: &pending}
+			if err := pipe.finish(); !errors.Is(err, context.Canceled) || len(storage.calls) != 0 {
+				t.Fatalf("owner %q: finish = %v after %d calls, want context.Canceled without a call", owner, err, len(storage.calls))
+			}
+			pending.Wait()
 		}
 	})
 }

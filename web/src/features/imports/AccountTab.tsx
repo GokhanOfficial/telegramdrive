@@ -8,7 +8,7 @@ import type { Id, ImportChatFile, ImportDialog, ImportDialogKind, ImportSources 
 import { Button, Checkbox, Input, Notice, Spinner } from "@/components/ui/controls";
 import { cn } from "@/lib/cn";
 import { formatBytes, formatDate } from "@/lib/format";
-import type { ImportOptions } from "./hooks";
+import { noteStartedImport, type ImportOptions } from "./hooks";
 import { AccountSelect, NoAccounts } from "./shared";
 
 const PAGE = 50;
@@ -182,6 +182,7 @@ function ChatFiles({
         files: chosen.map((f) => ({ message_id: f.message_id, filename: f.filename, mime: f.mime, size: f.size })),
       }),
     onSuccess: (session) => {
+      noteStartedImport(qc, session);
       void qc.invalidateQueries({ queryKey: ["imports", "list"] });
       onStarted(session.id);
     },

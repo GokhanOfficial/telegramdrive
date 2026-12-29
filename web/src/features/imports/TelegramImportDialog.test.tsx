@@ -6,8 +6,10 @@ import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ImportChatFile, ImportItem, ImportSession, ImportSources, NodeWithPath } from "@/api/types";
 import { TooltipProvider } from "@/components/ui/controls";
+import { commands } from "@/app/commands";
 import i18n from "@/i18n";
 import { TelegramImportDialog, type ImportTab } from "./TelegramImportDialog";
+import { TelegramImportHost } from "./TelegramImportHost";
 
 await i18n.changeLanguage("en");
 
@@ -338,5 +340,110 @@ describe("Telegram import dialog", () => {
     await user.click(within(rows[0]!).getByRole("button", { name: "Cancel import" }));
     await waitFor(() => expect(calls.some((c) => c.route === "POST /api/imports/61/cancel")).toBe(true));
     expect(await within((await screen.findAllByTestId("import-session"))[0]!).findByText("Cancelled")).toBeTruthy();
+  });
+
+  it("invalidates search even when a started import finishes before the first queue poll", async () => {
+    const f: ImportChatFile = {
+      message_id: "30",
+      chat_id: "-1001",
+      access_hash: "hash9",
+      filename: "fast.pdf",
+      mime: "application/pdf",
+      size: 1024,
+      date: "2026-12-10T10:00:00Z",
+    };
+    const started = session({
+      id: "70",
+      mode: "account",
+      account_id: "5",
+      bot_username: "",
+      source_chat_title: "Project files",
+      state: "queued",
+      expires_at: null,
+      counts: counts({ total: 1, queued: 1, completed: 0 }),
+    });
+    const finished = { ...started, state: "completed" as const, counts: counts({ total: 1, completed: 1 }) };
+    server({
+      "GET /api/imports/sources": () => sources(),
+      "GET /api/nodes/7": () => documents,
+      "GET /api/imports/accounts/5/dialogs": () => ({
+        dialogs: [{ chat_id: "-1001", access_hash: "hash9", kind: "channel", title: "Project files", username: "proj" }],
+      }),
+      "GET /api/imports/accounts/5/chats/-1001/files": () => ({ files: [f] }),
+      "POST /api/imports/account": () => started,
+      // Already completed before the very first queue poll runs.
+      "GET /api/imports": () => ({ sessions: [finished] }),
+      "GET /api/imports/70": () => ({ session: finished, items: [item("1", "fast.pdf", "completed", { session_id: "70" })] }),
+    });
+    const { invalidatedKeys } = mount({ initialTab: "account" });
+    const user = userEvent.setup();
+
+    await user.click(await screen.findByRole("button", { name: /Project files/ }));
+    await user.click(await screen.findByRole("checkbox", { name: "fast.pdf" }));
+    await user.click(screen.getByRole("button", { name: "Import selected (1)" }));
+
+    await screen.findByText("Completed");
+    await waitFor(() => expect(invalidatedKeys()).toContain(JSON.stringify(["search"])));
+  });
+
+  it("keeps polling started imports at the host level after the dialog closes and invalidates search on completion", async () => {
+    let polls = 0;
+    const f: ImportChatFile = {
+      message_id: "31",
+      chat_id: "-1001",
+      access_hash: "hash9",
+      filename: "bg.pdf",
+      mime: "application/pdf",
+      size: 1024,
+      date: "2026-12-10T10:00:00Z",
+    };
+    const running = session({
+      id: "71",
+      mode: "account",
+      account_id: "5",
+      bot_username: "",
+      source_chat_title: "Project files",
+      state: "running",
+      expires_at: null,
+      counts: counts({ total: 1, running: 1, completed: 0 }),
+    });
+    const completed = { ...running, state: "completed" as const, counts: counts({ total: 1, completed: 1 }) };
+    server({
+      "GET /api/imports/sources": () => sources(),
+      "GET /api/nodes/0": () => ({ ...documents, id: "0", name: "", path: [] }),
+      "GET /api/imports/accounts/5/dialogs": () => ({
+        dialogs: [{ chat_id: "-1001", access_hash: "hash9", kind: "channel", title: "Project files", username: "proj" }],
+      }),
+      "GET /api/imports/accounts/5/chats/-1001/files": () => ({ files: [f] }),
+      "POST /api/imports/account": () => running,
+      "GET /api/imports": () => ({ sessions: [polls++ < 2 ? running : completed] }),
+      "GET /api/imports/71": () => ({ session: running, items: [] }),
+    });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(["search", "bg"], {});
+    render(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider>
+          <MemoryRouter>
+            <TelegramImportHost pollMs={30} />
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+    const user = userEvent.setup();
+    commands.emit("telegram-import");
+
+    await user.click(await screen.findByRole("tab", { name: "From chat" }));
+    await user.click(await screen.findByRole("button", { name: /Project files/ }));
+    await user.click(await screen.findByRole("checkbox", { name: "bg.pdf" }));
+    await user.click(screen.getByRole("button", { name: "Import selected (1)" }));
+    await screen.findByText("Chat: Project files");
+
+    // Close the dialog while the import is still running.
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // Host continues polling in the background and invalidates search when it finishes.
+    await waitFor(() => expect(qc.getQueryState(["search", "bg"])?.isInvalidated).toBe(true));
   });
 });

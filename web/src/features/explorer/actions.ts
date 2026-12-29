@@ -5,6 +5,7 @@ import { isApiError } from "@/api/client";
 import { downloads, nodes, trash, uploads } from "@/api/endpoints";
 import { errorMessage } from "@/api/errors";
 import type { ConflictPolicy, DriveNode, Id, NodeFlagsPatch } from "@/api/types";
+import { invalidateAndBroadcast } from "@/app/tabSync";
 import { toast } from "@/components/ui/toast";
 import { resolveConflicts } from "./conflictPrompt";
 
@@ -14,7 +15,7 @@ const TREE_KEYS = [["starred"], ["archived"], ["hidden"], ["children"], ["tree"]
 export function useInvalidateTree() {
   const qc = useQueryClient();
   return useCallback(() => {
-    for (const key of TREE_KEYS) void qc.invalidateQueries({ queryKey: key });
+    invalidateAndBroadcast(qc, TREE_KEYS);
   }, [qc]);
 }
 

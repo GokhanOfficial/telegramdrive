@@ -35,27 +35,44 @@ export function useMediaPreview({
   const state = location.state as { preview?: Id; edit?: boolean } | null;
   const openId = state?.preview ?? null;
   const openEdit = state?.edit === true;
-  const [override, setOverride] = useState<{ openId: Id; node: DriveNode } | null>(null);
+  const [retained, setRetained] = useState<{ openId: Id; node: DriveNode } | null>(null);
+  const media = useMemo(() => items.filter((n) => mediaKind(n) !== null), [items]);
+  const activeNode = useMemo(() => {
+    if (!openId) return null;
+    if (retained && retained.openId === openId) {
+      return media.find((n) => n.id === retained.node.id) ?? retained.node;
+    }
+    return media.find((n) => n.id === openId) ?? null;
+  }, [openId, retained, media]);
+  const index = activeNode ? media.findIndex((n) => n.id === activeNode.id) : -1;
+
+  // Keep the latest resolved node for the open preview so list refreshes that
+  // push it off the current page never unmount the player or lightbox.
   const prevOpenId = useRef<Id | null>(openId);
   useEffect(() => {
     const prev = prevOpenId.current;
     prevOpenId.current = openId;
-    if ((prev && !openId) || (openId && override && override.openId !== openId)) {
-      setOverride(null);
+    if (!openId) {
+      // Only clear on an actual close transition, not while `open()` is
+      // waiting for React Router's navigate transition to commit `openId`.
+      if (prev && retained !== null) setRetained(null);
+      return;
     }
-  }, [openId, override]);
-  const media = useMemo(() => items.filter((n) => mediaKind(n) !== null), [items]);
-  const activeNode = useMemo(() => {
-    if (!openId) return null;
-    if (override && override.openId === openId) {
-      return media.find((n) => n.id === override.node.id) ?? override.node;
+    if (prev === openId && retained && retained.openId !== openId) {
+      // `show(nextId)` already staged the target node while `navigate` commits.
+      return;
     }
-    return media.find((n) => n.id === openId) ?? null;
-  }, [openId, override, media]);
-  const index = activeNode ? media.findIndex((n) => n.id === activeNode.id) : -1;
+    if (activeNode) {
+      if (!retained || retained.openId !== openId || retained.node !== activeNode) {
+        setRetained({ openId, node: activeNode });
+      }
+    } else if (retained !== null) {
+      setRetained(null);
+    }
+  }, [openId, activeNode, retained]);
 
-  const latest = useRef({ location, navigate, onNavigate });
-  latest.current = { location, navigate, onNavigate };
+  const latest = useRef({ location, navigate, onNavigate, media });
+  latest.current = { location, navigate, onNavigate, media };
   const closing = useRef(false);
   useEffect(() => {
     closing.current = false;
@@ -67,14 +84,15 @@ export function useMediaPreview({
   }, []);
   const open = useCallback(
     (n: DriveNode, opts?: { edit?: boolean }) => {
-      setOverride({ openId: n.id, node: n });
+      setRetained({ openId: n.id, node: n });
       go(n.id, false, opts?.edit);
     },
     [go],
   );
   const show = useCallback(
     (id: Id) => {
-      setOverride(null);
+      const next = latest.current.media.find((n) => n.id === id) ?? null;
+      setRetained(next ? { openId: id, node: next } : null);
       go(id, true);
       latest.current.onNavigate?.(id);
     },
@@ -82,7 +100,7 @@ export function useMediaPreview({
   );
   const onSavedNode = useCallback(
     (saved: DriveNode) => {
-      if (openId) setOverride({ openId, node: saved });
+      if (openId) setRetained({ openId, node: saved });
     },
     [openId],
   );

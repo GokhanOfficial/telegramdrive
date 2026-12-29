@@ -7,6 +7,7 @@ import { trash } from "@/api/endpoints";
 import { errorMessage } from "@/api/errors";
 import type { TrashedNode } from "@/api/types";
 import { useClientConfig } from "@/app/session";
+import { invalidateAndBroadcast } from "@/app/tabSync";
 import { FileIcon } from "@/components/FileIcon";
 import { Button, Checkbox, EmptyState, IconButton, Notice, Spinner } from "@/components/ui/controls";
 import { ConfirmDialog, ContextMenu, type MenuEntry } from "@/components/ui/overlays";
@@ -59,8 +60,7 @@ export function TrashPage() {
   }, [hasNextPage, isFetchingNextPage, last, items.length, fetchNextPage]);
 
   const refresh = () => {
-    void qc.invalidateQueries({ queryKey: ["trash"] });
-    void qc.invalidateQueries({ queryKey: ["me"] });
+    invalidateAndBroadcast(qc, [["trash"], ["me"], ["storage"]]);
   };
 
   const deleteForever = async (targets: TrashedNode[]) => {

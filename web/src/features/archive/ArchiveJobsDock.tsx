@@ -7,6 +7,7 @@ import { archiveJobs } from "@/api/endpoints";
 import { errorCodeMessage, errorMessage } from "@/api/errors";
 import type { ArchiveJob } from "@/api/types";
 import { archiveDockVisible, useArchiveDockVisible } from "@/app/commands";
+import { invalidateAndBroadcast } from "@/app/tabSync";
 import { IconButton, ProgressBar } from "@/components/ui/controls";
 import { toast } from "@/components/ui/toast";
 import { cn } from "@/lib/cn";
@@ -17,7 +18,7 @@ const POLL_MS = 1500;
 const isActive = (j: ArchiveJob) => j.state === "queued" || j.state === "running";
 
 /** Explorer caches that show extracted or created files. */
-const EXPLORER_KEYS = [["children"], ["node"], ["tree"], ["storage"], ["me"], ["recent"], ["trash"]] as const;
+const EXPLORER_KEYS = [["children"], ["node"], ["tree"], ["storage"], ["me"], ["recent"], ["search"], ["trash"]] as const;
 
 /** Server-side extract / compress jobs, above the transfers panel. */
 export function ArchiveJobsDock() {
@@ -40,7 +41,7 @@ export function ArchiveJobsDock() {
   useEffect(() => {
     if (!list.data) return;
     if (prevFinished.current !== undefined && finished > prevFinished.current) {
-      for (const queryKey of EXPLORER_KEYS) void qc.invalidateQueries({ queryKey });
+      invalidateAndBroadcast(qc, EXPLORER_KEYS);
     }
     prevFinished.current = finished;
   }, [finished, list.data, qc]);

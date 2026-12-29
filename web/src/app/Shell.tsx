@@ -52,6 +52,7 @@ import { commands, currentFolder, dockVisible } from "./commands";
 import { FolderTree } from "./FolderTree";
 import { meKey, setKeyLocked, signOut, useAuthConfig, useClientConfig, useKeyLocked, useMe, useUser } from "./session";
 import { SessionBanner } from "./SessionBanner";
+import { broadcastInvalidation } from "./tabSync";
 
 // ---- Sidebar ---------------------------------------------------------------------
 
@@ -242,7 +243,7 @@ function searchUrl(q: string, current: URLSearchParams | null): string {
   return qs ? `/search?${qs}` : "/search";
 }
 
-function SearchBox({ autoFocus, onDone }: { autoFocus?: boolean; onDone?: () => void }) {
+export function SearchBox({ autoFocus, onDone }: { autoFocus?: boolean; onDone?: () => void }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const [params] = useSearchParams();
@@ -254,7 +255,7 @@ function SearchBox({ autoFocus, onDone }: { autoFocus?: boolean; onDone?: () => 
 
   if (urlQ !== lastUrlQ) {
     setLastUrlQ(urlQ);
-    setValue(urlQ);
+    if (value.trim() !== urlQ.trim()) setValue(urlQ);
   }
 
   useEffect(() => {
@@ -479,6 +480,7 @@ function UnlockDialog() {
             setPass("");
             toast.success(t("unlock.done"));
             void qc.invalidateQueries();
+            broadcastInvalidation(qc, [["me"], ["children"], ["node"], ["tree"], ["search"], ["recent"], ["storage"]]);
           } catch (e) {
             setError(errorMessage(e, t));
           } finally {

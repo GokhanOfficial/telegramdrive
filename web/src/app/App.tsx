@@ -15,6 +15,7 @@ import { InvitePage } from "@/features/auth/InvitePage";
 import { SetupWizard } from "@/features/setup/SetupWizard";
 import { Shell } from "./Shell";
 import { meKey, noteSessionFailure, setKeyLocked, useKeyLockSync, useMe } from "./session";
+import { subscribeTabSync } from "./tabSync";
 import { ExplorerPage } from "@/features/explorer/ExplorerPage";
 import { ArchivedPage, HiddenPage, RecentPage, SearchPage, StarredPage } from "@/features/explorer/FlatPages";
 import { TrashPage } from "@/features/trash/TrashPage";
@@ -91,6 +92,7 @@ function GlobalErrorHooks({ client }: { client: QueryClient }) {
       }),
     [client],
   );
+  useEffect(() => subscribeTabSync(client), [client]);
   return null;
 }
 

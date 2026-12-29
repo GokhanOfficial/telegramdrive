@@ -32,6 +32,11 @@ const AUDIO_MIME = new Set([
   "audio/x-wav", "audio/flac", "audio/x-flac", "audio/webm",
 ]);
 
+/** Stops an image that is still downloading; one that has arrived is left alone. */
+export function cancelImage(img: HTMLImageElement): void {
+  if (!img.complete) img.removeAttribute("src");
+}
+
 /** Neighbouring photos above this size are not preloaded (bot download quota). */
 export const PRELOAD_MAX_BYTES = 10 * 1024 * 1024;
 const SUBTITLE_MAX_BYTES = 5 * 1024 * 1024;

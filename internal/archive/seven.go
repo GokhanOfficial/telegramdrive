@@ -9,7 +9,7 @@ import (
 	"encoding/binary"
 	"io"
 	"reflect"
-	"sync"
+	"time"
 	"unicode/utf16"
 
 	"github.com/bodgit/sevenzip"
@@ -18,8 +18,13 @@ import (
 )
 
 // sevenzip registers codecs globally. Serialize registration and use, including
-// encoded headers, which are decompressed before NewReader returns.
-var sevenMu sync.Mutex
+// encoded headers, which are decompressed before NewReader returns. A slot
+// instead of a mutex lets a waiter give up.
+var sevenSlot = make(chan struct{}, 1)
+
+// sevenInspectWait bounds how long an inspection, which somebody is looking
+// at, waits behind an extraction, which may take hours.
+var sevenInspectWait = 10 * time.Second
 
 const (
 	lz1       = "\x03\x01\x01"

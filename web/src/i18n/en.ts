@@ -1329,6 +1329,7 @@ export const en = {
     unsupported_archive: "This archive type isn't supported. Use ZIP, RAR or 7z; spanned .z01 ZIPs aren't supported.",
     interrupted: "The server restarted during this job. Start it again.",
     canceled: "Canceled.",
+    archive_busy: "Another archive is being processed. Try again in a moment.",
     archive_queue_full: "Too many archive jobs are waiting. Wait for one to finish.",
     job_active: "The job is still running. Cancel it first.",
     encrypted_archive_entry: "This file is password-protected inside the archive and can't be opened here.",

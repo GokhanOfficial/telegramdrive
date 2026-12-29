@@ -93,6 +93,9 @@ const (
 	// MaxReadLimit is the largest ReadRange limit. A limit must divide it and
 	// a window must not cross a MaxReadLimit boundary.
 	MaxReadLimit = 1 << 20
+	// MaxConcurrentReads is how many ReadRange calls an account should have in
+	// flight. More draw flood waits (docs/telegram-limits.md).
+	MaxConcurrentReads = 4
 )
 
 // MaxDeleteIDs is the most message ids DeleteMessages accepts per call.

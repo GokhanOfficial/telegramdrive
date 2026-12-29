@@ -17,13 +17,9 @@ import (
 
 var errPostedPartNotFound = errors.New("no matching document in the recorded channel range")
 
-func (s *server) markPartSending(ctx context.Context, id int64, p *uploadPart) error {
-	return s.markPartSendingCaption(ctx, id, p, nil)
-}
-
-// markPartSendingCaption also records the digest of the caption about to be
-// posted. A retry of an uncertain send clears it: either attempt's message
-// may be the one reconciled.
+// markPartSendingCaption records that a part is about to be posted, with the
+// digest of its caption. A retry of an uncertain send clears the digest: either
+// attempt's message may be the one reconciled.
 func (s *server) markPartSendingCaption(ctx context.Context, id int64, p *uploadPart, digest []byte) error {
 	digestExpr := "?"
 	if s.db.Dialect == db.Postgres {

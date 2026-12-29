@@ -177,7 +177,8 @@ func (d protocolDrive) davTransfer(w http.ResponseWriter, r *http.Request, path 
 	davWritten(w, replaced)
 }
 
-// davBodyTimeout is how long a PUT waits for the client's next segment.
+// davBodyTimeout is how long a PUT waits for the client per s3PaceBytes, or per
+// spoolBuffer when it stages a body of unknown length.
 var davBodyTimeout = time.Minute
 
 func (d protocolDrive) davPut(w http.ResponseWriter, r *http.Request, path []string) {
@@ -195,14 +196,16 @@ func (d protocolDrive) davPut(w http.ResponseWriter, r *http.Request, path []str
 		return
 	}
 	meter := &uploadMeter{Reader: r.Body}
+	if size >= 0 {
+		meter.Reader = pacedBody(w, r, davBodyTimeout)
+	}
 	defer func() { d.s.recordBandwidth(r.Context(), d.owner, meter.bytes, 0) }()
 	var body io.Reader = meter
 	var staged stagedBody
 	controller := http.NewResponseController(w)
 	defer controller.SetReadDeadline(time.Time{})
-	deadline := func() { _ = controller.SetReadDeadline(time.Now().Add(davBodyTimeout)) }
 	if size < 0 {
-		file, err := d.s.spool.open(r.Context(), body, deadline)
+		file, err := d.s.spool.open(r.Context(), body, func() { _ = controller.SetReadDeadline(time.Now().Add(davBodyTimeout)) })
 		if err != nil {
 			davError(w, r, err)
 			return
@@ -212,7 +215,6 @@ func (d protocolDrive) davPut(w http.ResponseWriter, r *http.Request, path []str
 		// The client is done. From here net/http reads the connection to notice
 		// a disconnect, and a deadline expiring under that read would cancel
 		// the request while only Telegram is still busy.
-		deadline = func() {}
 		_ = controller.SetReadDeadline(time.Time{})
 	}
 	mtime := time.Now().UTC().Truncate(time.Second)
@@ -226,7 +228,7 @@ func (d protocolDrive) davPut(w http.ResponseWriter, r *http.Request, path []str
 	}
 	contentType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	replaced, err := d.put(r.Context(), uploadRequest{path: path, size: size, mtime: mtime, mime: contentType,
-		overwrite: r.Header.Get("If-None-Match") != "*", staged: staged}, body, deadline)
+		overwrite: r.Header.Get("If-None-Match") != "*", staged: staged}, body, func() {})
 	if err != nil {
 		davError(w, r, err)
 		return
@@ -318,9 +320,7 @@ func davError(w http.ResponseWriter, r *http.Request, err error) {
 		w.Header().Set("Retry-After", "2")
 		http.Error(w, "Telegram copy is queued for retry", http.StatusServiceUnavailable)
 	case errors.As(err, &noAccount):
-		if noAccount.RetryAt.After(time.Now()) {
-			w.Header().Set("Retry-After", strconv.FormatInt(int64(time.Until(noAccount.RetryAt).Seconds())+1, 10))
-		}
+		retryAfter(w, noAccount.RetryAt)
 		http.Error(w, "No Telegram account is currently available", http.StatusTooManyRequests)
 	case errors.As(err, &flood):
 		w.Header().Set("Retry-After", strconv.Itoa(flood.Seconds))

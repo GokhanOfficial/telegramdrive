@@ -1373,3 +1373,43 @@ func TestItemJobKeepsRetryTime(t *testing.T) {
 		}
 	})
 }
+
+// Dies has to predict what the worker does with a handler's error.
+func TestDiesMatchesTheWorker(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, d *db.DB) {
+		q, clk := newQueue(d)
+		broken := errors.New("broken")
+		for name, tc := range map[string]struct {
+			err   error
+			state []string // after each run
+		}{
+			"error":       {broken, []string{"pending", "dead"}},
+			"retry after": {jobs.RetryAfter{At: t0.AddDate(1, 0, 0), Cause: jobs.Permanent{Cause: broken}}, []string{"pending"}},
+			"flood":       {fmt.Errorf("copy: %w", floodError{time.Minute}), []string{"pending", "pending", "pending"}},
+			"permanent":   {jobs.Permanent{Cause: floodError{}}, []string{"dead"}},
+			"success":     {nil, []string{"done"}},
+		} {
+			id, err := q.Enqueue(t.Context(), name, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for run, want := range tc.state {
+				opts := testOpts()
+				opts.MaxAttempts = 2
+				dies := make(chan bool, 1)
+				stop := startWorker(t, q, map[string]jobs.Handler{name: func(_ context.Context, j *jobs.Job) error {
+					dies <- j.Dies(tc.err)
+					return tc.err
+				}}, opts)
+				got := <-dies
+				// Only then stop: a run that shutdown interrupts always repeats.
+				waitFor(t, 10*time.Second, "the result of "+name, func() bool { return getJob(t, q, id).State != "running" })
+				stop()
+				if state := getJob(t, q, id).State; state != want || got != (want == "dead") {
+					t.Errorf("%s, run %d: job is %s, want %s; Dies = %v", name, run+1, state, want, got)
+				}
+				clk.Advance(48 * time.Hour)
+			}
+		}
+	})
+}

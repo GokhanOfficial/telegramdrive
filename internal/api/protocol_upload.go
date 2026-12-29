@@ -2,13 +2,11 @@ package api
 
 import (
 	"context"
-	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
-
-	"github.com/GokhanOfficial/telegramdrive/internal/accounts"
 )
 
 const maxUploadSize = 8 << 40
@@ -77,7 +75,7 @@ func (d protocolDrive) uploadWhole(ctx context.Context, req uploadRequest, body 
 		if copied {
 			parts = nil // Already posted. Finalize using the durable part record.
 		} else {
-			reader, stop := task.stream(ctx)
+			reader, stop := d.s.streamImport(ctx, task)
 			defer stop()
 			body = reader
 		}
@@ -96,7 +94,11 @@ func (d protocolDrive) uploadWhole(ctx context.Context, req uploadRequest, body 
 	}
 	for i := range parts {
 		p := &parts[i]
-		if err := d.s.streamChunk(ctx, u, p, len(parts), d.username, 0, p.Size, body, readDeadline, req.verify == nil); err != nil {
+		// Between two parts nothing is lost by waiting for an account. Once a
+		// part has read from body, it cannot start over.
+		if err := waitForAccount(ctx, func(err error) bool { return noRoute(err) && p.ConfirmedPieces == 0 }, func() error {
+			return d.s.streamChunk(ctx, u, p, len(parts), d.username, 0, p.Size, body, readDeadline, req.verify == nil)
+		}); err != nil {
 			return nil, false, err
 		}
 	}
@@ -144,20 +146,28 @@ type stagedBody interface {
 // uploadStaged sends the parts of a staged file, several at once while there
 // are free upload slots: a bot uploads no faster with more pieces in flight,
 // so only parts on different accounts add speed. The caller's slot carries the
-// first worker, and each further worker holds a slot of its own.
+// first worker, and each further worker holds a slot of its own. When no part
+// is on its way and none finds an account, the first worker waits for one.
 func (d protocolDrive) uploadStaged(ctx context.Context, u upload, parts []uploadPart, body stagedBody, progress func()) error {
-	return sendParts(ctx, parts, func(ctx context.Context) (func(), bool) {
-		return func() { d.s.releaseUploadSlot(d.owner) }, d.s.extraUploadSlot(ctx, d.owner)
-	}, func(ctx context.Context, p *uploadPart) error {
-		return d.s.streamChunk(ctx, u, p, len(parts), d.username, 0, p.Size, body.section(p.Offset, p.Size), progress, true)
+	count := len(parts)
+	unstarted := func(err error) bool {
+		return noRoute(err) && !slices.ContainsFunc(parts, func(p uploadPart) bool { return p.Message == nil && p.ConfirmedPieces > 0 })
+	}
+	return waitForAccount(ctx, unstarted, func() error {
+		parts = slices.DeleteFunc(parts, func(p uploadPart) bool { return p.Message != nil })
+		return sendParts(ctx, parts, func(ctx context.Context) (func(), bool) {
+			return func() { d.s.releaseUploadSlot(d.owner) }, d.s.extraUploadSlot(ctx, d.owner)
+		}, func(ctx context.Context, p *uploadPart) error {
+			return d.s.streamChunk(ctx, u, p, count, d.username, 0, p.Size, body.section(p.Offset, p.Size), progress, true)
+		})
 	})
 }
 
 // sendParts calls send for every part from the calling goroutine and from as
-// many more as admit allows. send must fail with accounts.ErrNoAccount only
-// before it sent anything. Such a part is left to a worker whose own part ends;
-// it fails the upload once no other part is on its way. Any other error stops
-// all workers, and the first one is returned.
+// many more as admit allows. A part that found no route and sent nothing yet is
+// left to a worker whose own part ends; it fails the upload once no other part
+// is on its way. Any other error stops all workers, and the first one is
+// returned.
 func sendParts(ctx context.Context, parts []uploadPart, admit func(context.Context) (release func(), ok bool), send func(context.Context, *uploadPart) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -181,16 +191,16 @@ func sendParts(ctx context.Context, parts []uploadPart, admit func(context.Conte
 			mu.Unlock()
 			err := send(ctx, p)
 			mu.Lock()
-			var unavailable accounts.ErrNoAccount
+			unsent := noRoute(err) && p.ConfirmedPieces == 0
 			switch {
 			case err == nil:
 				sent++
 			case failed != nil:
 				return
-			case errors.As(err, &unavailable) && running > 1:
+			case unsent && running > 1:
 				queue = append(queue, p)
 				return
-			case errors.As(err, &unavailable) && sent > before:
+			case unsent && sent > before:
 				// The last other worker finished meanwhile and freed its account.
 				queue = append(queue, p)
 			default:

@@ -76,7 +76,8 @@ type sweep struct {
 	paused   error     // failure whose pause ends first
 	retryAt  time.Time // when that pause ends
 	broken   map[int64]bool
-	streak   map[int64]int // failures of a channel in a row
+	streak   map[int64]int  // failures of a channel in a row
+	flooded  map[int64]bool // channels on which one account drew a FloodWait
 }
 
 // fail records a failed item.
@@ -93,10 +94,19 @@ func (r *sweep) fail(err error) {
 
 // failChannel records a failed call to a channel. An error that any other
 // call to the channel would meet as well leaves the channel out of the rest
-// of the run.
+// of the run. After the first FloodWait the channel's other accounts may go on
+// with its next item; a second one means that the channel itself is limited.
 func (r *sweep) failChannel(channel int64, err error) {
 	r.fail(err)
 	_, paused := pauseEnd(err)
+	var flood tg.FloodWait
+	if errors.As(err, &flood) && !r.flooded[channel] {
+		if r.flooded == nil {
+			r.flooded = make(map[int64]bool)
+		}
+		r.flooded[channel] = true
+		return
+	}
 	broken := paused || errors.Is(err, tg.ErrForbidden) || errors.Is(err, tg.ErrAuthRevoked)
 	if !broken && !errors.Is(err, tg.ErrNotFound) && !errors.Is(err, tg.ErrOutcomeUnknown) {
 		if r.streak == nil {
@@ -435,10 +445,11 @@ func (s *server) captionApplied(ctx context.Context, target captionTarget) error
 }
 
 // withChannelAccount makes call with the channel's accounts in turn until one
-// succeeds. If all fail, a pause outweighs other errors: the FloodWait of an
-// account paused just now, or, when the rest have no access, an
-// accounts.ErrNoAccount with the end of an earlier pause. Otherwise the last
-// account's error is returned.
+// succeeds. A FloodWait ends the attempt at once and is returned: Telegram
+// limits channels as well as accounts, so asking the others right away could
+// pause every one of them. If all fail because they have no access, an earlier
+// pause of another account is returned as accounts.ErrNoAccount. Otherwise the
+// last account's error is returned.
 func (s *server) withChannelAccount(ctx context.Context, channel int64, fallback *int64, botsOnly bool, call func(tg.AccountID) error) error {
 	ids, err := s.channelAccounts(ctx, channel, fallback, botsOnly)
 	if err != nil {
@@ -450,39 +461,30 @@ func (s *server) withChannelAccount(ctx context.Context, channel int64, fallback
 		if callErr == nil || errors.Is(callErr, tg.ErrOutcomeUnknown) || errors.Is(callErr, errPostedPartNotFound) {
 			return callErr
 		}
-		// Retain a retryable Telegram pause across failed fallbacks.
+		err = callErr
 		var flood tg.FloodWait
-		if !errors.As(err, &flood) {
-			err = callErr
-		}
-		if errors.As(callErr, &flood) || errors.Is(callErr, tg.ErrAuthRevoked) {
+		flooded := errors.As(callErr, &flood)
+		if flooded || errors.Is(callErr, tg.ErrAuthRevoked) {
 			if reportErr := s.router.Report(ctx, int64(account), callErr); reportErr != nil {
 				// Without the recorded pause the account could be called early.
 				return fatalError{errors.Join(callErr, reportErr)}
 			}
 		}
-		if stopError(ctx, callErr) != nil {
+		if flooded || stopError(ctx, callErr) != nil {
 			return callErr
 		}
 	}
 	if !errors.Is(err, tg.ErrForbidden) && !errors.Is(err, tg.ErrAuthRevoked) {
 		return err
 	}
-	var until time.Time
-	pauseErr := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT a.paused_until FROM accounts a
-		JOIN account_channels ac ON ac.account_id = a.id
-		JOIN channels c ON c.id = ac.channel_id AND c.owner_user_id = a.owner_user_id
-		WHERE c.id = ? AND ac.is_admin = TRUE AND a.enabled = TRUE
-		AND (a.kind = 'bot' OR (? = FALSE AND a.is_premium = TRUE)) AND a.paused_until > ?
-		ORDER BY a.paused_until LIMIT 1`), channel, botsOnly, time.Now().UTC()).Scan(&until)
-	switch {
-	case pauseErr == nil:
-		return fmt.Errorf("%w: %w", err, accounts.ErrNoAccount{RetryAt: until})
-	case errors.Is(pauseErr, sql.ErrNoRows):
-		return err
-	default:
+	until, pauseErr := s.channelPause(ctx, channel, botsOnly)
+	if pauseErr != nil {
 		return fatalError{pauseErr}
 	}
+	if until.IsZero() {
+		return err
+	}
+	return fmt.Errorf("%w: %w", err, accounts.ErrNoAccount{RetryAt: until})
 }
 
 func (s *server) cancelUpload(w http.ResponseWriter, r *http.Request, auth user, _ string) {
@@ -521,8 +523,28 @@ func (s *server) cancelUploadLocked(ctx context.Context, owner, id int64) error 
 	})
 }
 
+// orphanGrace keeps expireUploads away from a whole-body upload that another
+// PostgreSQL server has created but not locked yet.
+const orphanGrace = time.Minute
+
+// abandonedUploads selects the uploads to purge. Nobody can resume a whole-body
+// stream of a process that is gone, so it does not wait for its expiry. Other
+// processes can share a PostgreSQL database: a live stream of theirs holds its
+// upload lock, which the caller has to try.
+func (s *server) abandonedUploads(now time.Time) (string, []any) {
+	where := `state = 'cancelled' OR (state = 'uploading' AND expires_at <= ?)
+		OR (state = 'uploading' AND lease_owner LIKE 'protocol:%' AND lease_owner <> ?`
+	args := []any{now, s.streamOwner}
+	if s.db.Dialect == db.Postgres {
+		where += " AND updated_at <= ?"
+		args = append(args, now.Add(-orphanGrace))
+	}
+	return "(" + where + "))", args
+}
+
 func (s *server) expireUploads(ctx context.Context, _ *jobs.Job) error {
 	now := time.Now().UTC()
+	abandoned, args := s.abandonedUploads(now)
 	if err := s.db.InTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, s.db.Rebind(`DELETE FROM upload_parts WHERE upload_id IN
 			(SELECT id FROM upload_sessions WHERE state = 'completed' AND expires_at <= ?)`), now); err != nil {
@@ -538,8 +560,7 @@ func (s *server) expireUploads(ctx context.Context, _ *jobs.Job) error {
 	for {
 		var id int64
 		err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT id FROM upload_sessions
-			WHERE id > ? AND (state = 'cancelled' OR (state = 'uploading' AND expires_at <= ?))
-			ORDER BY id LIMIT 1`), cursor, now).Scan(&id)
+			WHERE id > ? AND `+abandoned+` ORDER BY id LIMIT 1`), append([]any{cursor}, args...)...).Scan(&id)
 		if errors.Is(err, sql.ErrNoRows) {
 			return run.result()
 		}
@@ -554,7 +575,13 @@ func (s *server) expireUploads(ctx context.Context, _ *jobs.Job) error {
 		if release == nil {
 			continue
 		}
-		err = s.purgeUpload(ctx, &run, id)
+		// Deleting its posts can take several runs. Give the name and the quota
+		// back at once.
+		_, err = s.db.ExecContext(ctx, s.db.Rebind(`UPDATE upload_sessions SET state = 'cancelled', updated_at = ?
+			WHERE id = ? AND state = 'uploading'`), now, id)
+		if err == nil {
+			err = s.purgeUpload(ctx, &run, id)
+		}
 		release()
 		if err != nil {
 			return err
@@ -769,9 +796,12 @@ func (s *server) finalizeReadyUpload(ctx context.Context, j *jobs.Job) error {
 		return jobs.Permanent{Cause: err}
 	}
 	id, owner := payload.Upload, payload.Owner
-	release, err := s.lockUpload(ctx, id, true)
+	release, err := s.lockUpload(ctx, id, false)
 	if err != nil {
 		return err
+	}
+	if release == nil {
+		return uploadLocked()
 	}
 	defer release()
 	u, err := s.uploadByID(ctx, owner, id)
@@ -818,6 +848,13 @@ func (s *server) finalizeReadyUpload(ctx context.Context, j *jobs.Job) error {
 	}
 	_, err = s.finishUpload(ctx, u)
 	return err
+}
+
+// uploadLocked puts a job off while a request works on its upload. Waiting
+// for the lock would occupy one of the few job workers for as long as the
+// request takes.
+func uploadLocked() error {
+	return jobs.RetryAfter{At: time.Now().Add(2 * time.Second), Cause: errors.New("the upload is in use")}
 }
 
 func retryAccountJob(err error) error {

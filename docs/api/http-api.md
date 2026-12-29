@@ -521,7 +521,9 @@ caption policy applies in both modes.
    Content-Length. The offset is measured from the start of the part.
    Use the next chunk boundary relative to that part, clipped by its
    length. Separate parts may upload concurrently. The reply contains
-   `confirmed`, `upload_state`, `account`, and `node` if completed.
+   `confirmed`, `upload_state`, `account`, and `node` if completed. A client
+   that takes more than a minute to send 1 MiB gets a 408; time spent on
+   Telegram does not count.
 3. Resume through `GET /uploads/{id}`. The authoritative `confirmed`
    position reflects a contiguous stored prefix and may require resending
    a plaintext segment. An offset conflict includes
@@ -743,11 +745,15 @@ upload under the part cap and fits the configured aggregate spool budget.
   objects use opaque validators where an MD5 is unavailable. rclone's
   modification time metadata is supported. PUT supports
   `If-None-Match: *`. CopyObject preserves the source's drive metadata.
+  Copying an object onto itself with `x-amz-metadata-directive: REPLACE` sets
+  its modification time and content type; without the directive it is an
+  `InvalidRequest`.
 - The server accepts header and query SigV4, including
   `UNSIGNED-PAYLOAD` for S3 clients that rely on TLS. It verifies declared
   SHA-256, Content-MD5, and supported S3 checksum headers before committing
   changes. Supported additional algorithms are CRC32, CRC32C, CRC64NVME,
-  SHA-1, and SHA-256. AWS streaming signatures and trailer checksums,
+  SHA-1, and SHA-256. `x-amz-checksum-algorithm` on a non-empty PUT returns that
+  checksum. AWS streaming signatures and trailer checksums,
   versioning, ACLs, object tagging, and UploadPartCopy are outside this
   endpoint's scope.
 - A known-length PUT streams to Telegram without the spool. No part is
@@ -769,7 +775,8 @@ upload under the part cap and fits the configured aggregate spool budget.
 - Multipart supports initiation, upload and replacement of parts, paginated
   part listing, completion, and abort. Part numbers range from 1 to 10,000
   with at most 256 retained parts and 32 open multipart uploads across the
-  process. Parts are at most 5 GiB, and all completed parts except the last
+  process, of which one user can hold 192 parts and 8 uploads. An object can
+  therefore have at most 192 parts: with `chunk_size = 16Mi` that is 3 GiB. Parts are at most 5 GiB, and all completed parts except the last
   must be at least 5 MiB. The total staged object must fit the shared spool.
   Replacing a part needs room for the new part while the old one remains
   available. Completion verifies the ordered part list and ETags before

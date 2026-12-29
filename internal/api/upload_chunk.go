@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -47,6 +48,7 @@ var (
 	errUploadReplan   = errors.New("assigned account is unavailable and this part exceeds the validated size limit")
 	errUploadRestart  = errors.New("upload part was reassigned and must restart at offset zero")
 	errChunkBody      = errors.New("invalid chunk length")
+	errPipeAborted    = errors.New("upload pipeline aborted")
 )
 
 func (s *server) partAccount(ctx context.Context, owner int64, p uploadPart) (*accountRef, error) {
@@ -75,6 +77,20 @@ func (s *server) uploadStatus(w http.ResponseWriter, r *http.Request, auth user,
 	owner, _ := strconv.ParseInt(auth.ID, 10, 64)
 	ctx := r.Context()
 	u, err := s.uploadByID(ctx, owner, id)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && u.State == "cancelled" {
+		// A copy that used up its retries is cancelled and soon deleted. Its
+		// job still tells the client why.
+		gaveUp, jobErr := s.copyGaveUp(ctx, owner, id)
+		if jobErr != nil {
+			failed(w, r, jobErr)
+			return
+		}
+		if gaveUp {
+			respond(w, http.StatusOK, map[string]any{"state": "cancelled", "upload_id": strconv.FormatInt(id, 10),
+				"deduplicated": true, "error_code": "copy_failed", "parts": []uploadPartStatus{}})
+			return
+		}
+	}
 	if err != nil {
 		failed(w, r, err)
 		return
@@ -165,6 +181,22 @@ func (s *server) uploadStatus(w http.ResponseWriter, r *http.Request, auth user,
 		out["node"] = n
 	}
 	respond(w, http.StatusOK, out)
+}
+
+// copyGaveUp reports whether the last job of owner's copy session id is dead.
+// The session itself may be gone: IDs are never reused.
+func (s *server) copyGaveUp(ctx context.Context, owner, id int64) (bool, error) {
+	var state, raw string
+	err := s.db.QueryRowContext(ctx, s.db.Rebind(`SELECT state, payload_json FROM jobs WHERE dedupe_key = ?
+		ORDER BY id DESC LIMIT 1`), copyJob+":"+strconv.FormatInt(id, 10)).Scan(&state, &raw)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && state != "dead" {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var payload copyPayload
+	return json.Unmarshal([]byte(raw), &payload) == nil && payload.Owner == owner, nil
 }
 
 type assignedRoute struct {
@@ -375,6 +407,7 @@ type pieceJob struct {
 type piecePipeline struct {
 	s       *server
 	ctx     context.Context
+	cancel  context.CancelCauseFunc // stops ctx on failure; nil for resumable uploads
 	u       upload
 	p       *uploadPart
 	publish bool
@@ -397,6 +430,11 @@ func (s *server) startPiecePipeline(ctx context.Context, u upload, p *uploadPart
 	pipe := &piecePipeline{s: s, ctx: ctx, u: u, p: p, publish: publish, account: *p.Account, fileID: p.FileID, total: p.Pieces,
 		queue: make(chan pieceJob, 2*uploadPiecesInFlight), done: make(map[int]bool), confirmed: p.ConfirmedPieces,
 		lastFlush: time.Now()}
+	// A resumable upload still sends the pieces before a failure, so that its
+	// client continues from there. A whole-body upload is lost: stop at once.
+	if u.streamOwner != "" {
+		pipe.ctx, pipe.cancel = context.WithCancelCause(ctx)
+	}
 	for range uploadPiecesInFlight {
 		pipe.workers.Go(pipe.work)
 	}
@@ -405,20 +443,49 @@ func (s *server) startPiecePipeline(ctx context.Context, u upload, p *uploadPart
 
 func (pipe *piecePipeline) work() {
 	for job := range pipe.queue {
-		if !pipe.unreachable(job.index) {
-			err := pipe.s.storage.SavePiece(pipe.ctx, tg.AccountID(pipe.account), pipe.fileID, job.index, pipe.total, job.data)
+		if err := pipe.ctx.Err(); err != nil {
+			// A skipped piece is missing, so it has to count as failed.
 			pipe.complete(job.index, err)
+		} else if !pipe.unreachable(job.index) {
+			pipe.complete(job.index, pipe.save(job))
 		}
 		job.owner.Done()
 	}
+}
+
+// save sends one piece. Whole-body uploads wait out a short FloodWait: their
+// client would have to send everything again, while the piece is still here.
+// The pause is reported at once, so that other uploads avoid the account.
+func (pipe *piecePipeline) save(job pieceJob) error {
+	send := func() error {
+		return pipe.s.storage.SavePiece(pipe.ctx, tg.AccountID(pipe.account), pipe.fileID, job.index, pipe.total, job.data)
+	}
+	if pipe.u.streamOwner == "" {
+		return send()
+	}
+	return waitForAccount(pipe.ctx, func(err error) bool {
+		if !errors.As(err, new(tg.FloodWait)) || pipe.unreachable(job.index) {
+			return false
+		}
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(pipe.ctx), 5*time.Second)
+		defer cancel()
+		_ = pipe.s.router.Report(writeCtx, pipe.account, err)
+		return true
+	}, send)
 }
 
 func (pipe *piecePipeline) complete(index int, err error) {
 	pipe.mu.Lock()
 	defer pipe.mu.Unlock()
 	if err != nil {
+		if pipe.cancel != nil && errors.Is(context.Cause(pipe.ctx), errPipeAborted) {
+			return // The producer's error is the cause, not the account.
+		}
 		if pipe.failed == nil {
 			pipe.failed, pipe.failedAt = err, index
+			if pipe.cancel != nil {
+				pipe.cancel(err)
+			}
 		}
 		pipe.failedAt = min(pipe.failedAt, index)
 		return
@@ -463,6 +530,9 @@ func (pipe *piecePipeline) send(index int, data []byte, owner *sync.WaitGroup) e
 	case pipe.queue <- pieceJob{index: index, data: data, owner: owner}:
 	case <-pipe.ctx.Done():
 		owner.Done()
+		if err := pipe.err(); err != nil {
+			return err
+		}
 		return pipe.ctx.Err()
 	}
 	return pipe.checkpoint()
@@ -490,6 +560,9 @@ func (pipe *piecePipeline) checkpoint() error {
 // finish waits for every queued piece and persists the confirmed prefix. It
 // returns the first piece failure or a database error.
 func (pipe *piecePipeline) finish() error {
+	if pipe.cancel != nil {
+		defer pipe.cancel(nil)
+	}
 	close(pipe.queue)
 	pipe.workers.Wait()
 	s, u, p := pipe.s, pipe.u, pipe.p
@@ -512,9 +585,11 @@ func (pipe *piecePipeline) finish() error {
 		return failed
 	}
 	query := s.db.Rebind("UPDATE upload_parts SET pieces_confirmed = ? WHERE upload_id = ? AND part_no = ?")
-	// Imports have their own durable job. Unverified streaming PUTs (publish=false)
-	// must never enqueue finalize_upload before their EOF digest check passes.
-	if confirmed < p.Pieces || u.importItem != 0 || !pipe.publish {
+	// Whole-body streams (protocol uploads, archive jobs, imports) publish
+	// their parts themselves and hold the upload lock until they are done, so
+	// a finalize_upload job could only wait for them. Unverified ones
+	// (publish=false) must not be published before their EOF digest check.
+	if confirmed < p.Pieces || u.streamOwner != "" || u.importItem != 0 || !pipe.publish {
 		if _, err := s.db.ExecContext(writeCtx, query, confirmed, u.ID, p.No); err != nil {
 			return err
 		}
@@ -720,6 +795,9 @@ func (s *server) streamPiecesWithPublish(ctx context.Context, u upload, p *uploa
 		return nil
 	}
 	err := produce()
+	if err != nil && pipe.cancel != nil {
+		pipe.cancel(errPipeAborted)
+	}
 	finished := pipe.finish()
 	if err != nil {
 		// A Telegram failure is the root cause of a producer stop.
@@ -943,6 +1021,9 @@ func (s *server) finalCaptionPosted(ctx context.Context, tx *sql.Tx, u upload, p
 	return bytes.Equal(posted, captionDigest(settingValue(defs, "caption-mode", "plain"), meta)), nil
 }
 
+// chunkBodyTimeout is how long a chunk waits for the client per s3PaceBytes.
+var chunkBodyTimeout = time.Minute
+
 func (s *server) putChunk(w http.ResponseWriter, r *http.Request, auth user, _ string) {
 	id, errID := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	no, errPart := strconv.Atoi(r.PathValue("no"))
@@ -953,7 +1034,7 @@ func (s *server) putChunk(w http.ResponseWriter, r *http.Request, auth user, _ s
 	}
 	ctx := r.Context()
 	owner, _ := strconv.ParseInt(auth.ID, 10, 64)
-	body := &uploadMeter{Reader: r.Body}
+	body := &uploadMeter{Reader: pacedBody(w, r, chunkBodyTimeout)}
 	defer func() { s.recordBandwidth(ctx, owner, body.bytes, 0) }()
 	partLock := &s.partLocks[(uint64(id)*31+uint64(no))%uint64(len(s.partLocks))]
 	if !partLock.TryLock() {
@@ -972,9 +1053,12 @@ func (s *server) putChunk(w http.ResponseWriter, r *http.Request, auth user, _ s
 		return
 	}
 	defer s.releaseUploadSlot(owner)
-	lock := &s.uploadLocks[uint64(id)%uint64(len(s.uploadLocks))]
-	lock.RLock()
-	defer lock.RUnlock()
+	unlock, err := s.uploadLocks.acquire(ctx, id, false, true)
+	if err != nil {
+		failed(w, r, err)
+		return
+	}
+	defer unlock()
 	release, err := s.lockSharedUploadPart(ctx, id, no)
 	if err != nil {
 		failed(w, r, err)
@@ -1035,9 +1119,7 @@ func (s *server) putChunk(w http.ResponseWriter, r *http.Request, auth user, _ s
 			}
 			response := http.NewResponseController(w)
 			defer response.SetReadDeadline(time.Time{})
-			if err := s.storeChunk(ctx, u, part, len(parts), auth.Username, start, end, body, func() {
-				_ = response.SetReadDeadline(time.Now().Add(time.Minute))
-			}); err != nil {
+			if err := s.storeChunk(ctx, u, part, len(parts), auth.Username, start, end, body, func() {}); err != nil {
 				chunkError(w, r, err)
 				return
 			}
@@ -1212,29 +1294,34 @@ func (s *server) streamChunk(ctx context.Context, u upload, part *uploadPart, co
 	if err != nil {
 		return err
 	}
-	if end == part.Size && publish {
+	switch {
+	case end < part.Size || !publish:
+		return nil
+	case u.streamOwner != "":
+		return s.publishStreamedPart(ctx, u, part, count, username)
+	default:
 		return s.publishPart(ctx, u, part, count, telegram, username)
 	}
-	return nil
 }
 
-// publishStreamedPart posts a part whose pieces streamChunk saved without
-// publishing. Posting is one call, so it needs no part admission slot.
+// publishStreamedPart posts a completely saved part of a whole-body upload,
+// which nobody could resume, and waits out a short pause of its account.
+// Posting is one call, so it needs no part admission slot.
 func (s *server) publishStreamedPart(ctx context.Context, u upload, part *uploadPart, count int, username string) error {
-	telegram, err := s.selectUploadRoute(ctx, u, part)
-	if err != nil || part.Message != nil {
-		return err
-	}
-	return s.publishPart(ctx, u, part, count, telegram, username)
+	return waitForAccount(ctx, func(error) bool { return true }, func() error {
+		telegram, err := s.selectUploadRoute(ctx, u, part)
+		if err != nil || part.Message != nil {
+			return err
+		}
+		return s.publishPart(ctx, u, part, count, telegram, username)
+	})
 }
 
 func chunkError(w http.ResponseWriter, r *http.Request, err error) {
 	var unavailable accounts.ErrNoAccount
 	switch {
 	case errors.As(err, &unavailable):
-		if unavailable.RetryAt.After(time.Now()) {
-			w.Header().Set("Retry-After", strconv.FormatInt(int64(time.Until(unavailable.RetryAt).Seconds())+1, 10))
-		}
+		retryAfter(w, unavailable.RetryAt)
 		problem(w, http.StatusTooManyRequests, "account_unavailable", "No eligible Telegram account is available")
 	case errors.Is(err, errVaultPending):
 		w.Header().Set("Retry-After", "2")

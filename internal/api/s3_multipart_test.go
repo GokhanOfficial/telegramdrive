@@ -116,7 +116,7 @@ func TestS3MultipartExpiryAndCapacity(t *testing.T) {
 	spool := &uploadSpool{config: config.SpoolConfig{Enabled: true, Dir: dir, MaxBytes: 8}}
 	var firstID string
 	for i := range s3MaxUploads {
-		u := &s3MultipartUpload{owner: 1, key: "same-name", expires: time.Now().Add(time.Hour), parts: make(map[int]s3StagedPart)}
+		u := &s3MultipartUpload{owner: int64(1 + i/s3MaxUserUploads), key: "same-name", expires: time.Now().Add(time.Hour), parts: make(map[int]s3StagedPart)}
 		id, err := m.initiate(u)
 		if err != nil {
 			t.Fatal(err)

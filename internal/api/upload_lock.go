@@ -8,29 +8,24 @@ import (
 )
 
 // lockUpload coordinates lifecycle operations for an upload, including when
-// a PostgreSQL worker can claim a job from a different API process.
+// a PostgreSQL worker can claim a job from a different API process. Unless
+// wait is set, the release function is nil while somebody else has the upload.
 func (s *server) lockUpload(ctx context.Context, id int64, wait bool) (func(), error) {
-	lock := &s.uploadLocks[uint64(id)%uint64(len(s.uploadLocks))]
-	if wait {
-		lock.Lock()
-	} else if !lock.TryLock() {
-		return nil, nil
-	}
-	if err := ctx.Err(); err != nil {
-		lock.Unlock()
+	unlock, err := s.uploadLocks.acquire(ctx, id, true, wait)
+	if err != nil || unlock == nil {
 		return nil, err
 	}
 	if s.db.Dialect != db.Postgres {
-		return lock.Unlock, nil
+		return unlock, nil
 	}
 	tx, closeTx, err := s.beginAdvisoryLock(ctx)
 	if err != nil {
-		lock.Unlock()
+		unlock()
 		return nil, err
 	}
 	release := func() {
 		closeTx()
-		lock.Unlock()
+		unlock()
 	}
 	acquired := true
 	if wait {

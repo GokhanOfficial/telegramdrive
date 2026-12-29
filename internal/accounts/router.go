@@ -33,6 +33,11 @@ func (e ErrNoAccount) Error() string {
 // finish, long before the quota resets.
 const ReservationRetry = 30 * time.Second
 
+// recentWindow is how long a routed part counts against its account when
+// accounts are otherwise equal. Telegram lets a bot post about 20 messages a
+// minute (docs/telegram-limits.md).
+const recentWindow = time.Minute
+
 // Router picks the account for each part upload. It is safe for concurrent
 // use by several upload streams: Pick reserves the part's bytes against
 // the account's remaining quota, so concurrent picks never overbook an
@@ -47,7 +52,8 @@ type Router struct {
 	clock func() time.Time
 
 	mu       sync.Mutex
-	reserved map[int64]int64 // account id -> bytes picked but not yet committed or released
+	reserved map[int64]int64       // account id -> bytes picked but not yet committed or released
+	recent   map[int64][]time.Time // account id -> commits within recentWindow, oldest first
 }
 
 // NewRouter returns a router over the accounts in st. clock supplies the
@@ -56,7 +62,7 @@ func NewRouter(st *Store, clock func() time.Time) *Router {
 	if clock == nil {
 		clock = time.Now
 	}
-	return &Router{st: st, clock: clock, reserved: make(map[int64]int64)}
+	return &Router{st: st, clock: clock, reserved: make(map[int64]int64), recent: make(map[int64][]time.Time)}
 }
 
 // Reservation is a part upload's claim on an account's quota, returned by
@@ -99,6 +105,7 @@ func (x Reservation) CommitWith(ctx context.Context, update func(*sql.Tx) error)
 		return err
 	}
 	x.res.settled = true
+	x.res.r.committed(x.Account.ID)
 	x.res.r.release(x.Account.ID, x.Bytes)
 	return nil
 }
@@ -127,7 +134,8 @@ func (x Reservation) Release() {
 // ClassBot prefers bots and falls back to Premium user sessions when no bot
 // is eligible; ClassPremium uses Premium user sessions only; ClassAny
 // prefers Premium sessions and falls back to bots. Within a preference
-// group the account with the most remaining quota wins (lowest id on ties).
+// group the account with the fewest parts committed in the last minute wins,
+// then the one with the most remaining quota (lowest id on ties).
 // Non-Premium user sessions are never picked. When nothing is eligible Pick
 // returns ErrNoAccount.
 func (r *Router) Pick(ctx context.Context, class plan.Class, bytes int64) (Reservation, error) {
@@ -136,9 +144,9 @@ func (r *Router) Pick(ctx context.Context, class plan.Class, bytes int64) (Reser
 
 // PickEligible is Pick among the accounts in active, which maps the accounts
 // that can take the part to how many parts each is sending now. Within a
-// preference group the least busy account wins before remaining quota decides:
-// an account sends no faster with several parts than with one. A nil map
-// considers every account.
+// preference group the least busy account wins before recent parts and
+// remaining quota decide: an account sends no faster with several parts than
+// with one. A nil map considers every account.
 func (r *Router) PickEligible(ctx context.Context, class plan.Class, bytes int64, active map[int64]int) (Reservation, error) {
 	if bytes < 0 {
 		return Reservation{}, fmt.Errorf("accounts: pick: negative size %d", bytes)
@@ -163,6 +171,7 @@ func (r *Router) PickEligible(ctx context.Context, class plan.Class, bytes int64
 		best          *AccountStatus
 		bestRank      int
 		bestBusy      int
+		bestRecent    int
 		bestRemaining int64
 		retryAt       time.Time
 	)
@@ -179,8 +188,10 @@ func (r *Router) PickEligible(ctx context.Context, class plan.Class, bytes int64
 		remaining := a.DailyQuota - a.UsedToday - r.reserved[a.ID]
 		paused := a.PausedUntil.After(now)
 		if !paused && remaining >= bytes {
-			if best == nil || cmp.Or(cmp.Compare(rank, bestRank), cmp.Compare(busy, bestBusy), cmp.Compare(bestRemaining, remaining)) < 0 {
-				best, bestRank, bestBusy, bestRemaining = a, rank, busy, remaining
+			recent := len(r.recentCommits(a.ID))
+			if best == nil || cmp.Or(cmp.Compare(rank, bestRank), cmp.Compare(busy, bestBusy),
+				cmp.Compare(recent, bestRecent), cmp.Compare(bestRemaining, remaining)) < 0 {
+				best, bestRank, bestBusy, bestRecent, bestRemaining = a, rank, busy, recent, remaining
 			}
 			continue
 		}
@@ -241,6 +252,28 @@ func later(a, b time.Time) time.Time {
 func nextUTCMidnight(t time.Time) time.Time {
 	t = t.UTC()
 	return time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, time.UTC)
+}
+
+// recentCommits drops the commits of account id that left the window and
+// returns the others. The caller holds r.mu.
+func (r *Router) recentCommits(id int64) []time.Time {
+	start := r.clock().Add(-recentWindow)
+	commits := r.recent[id]
+	for len(commits) > 0 && !commits[0].After(start) {
+		commits = commits[1:]
+	}
+	if len(commits) == 0 {
+		delete(r.recent, id)
+	} else {
+		r.recent[id] = commits
+	}
+	return commits
+}
+
+func (r *Router) committed(id int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.recent[id] = append(r.recentCommits(id), r.clock())
 }
 
 func (r *Router) release(id, bytes int64) {

@@ -21,7 +21,7 @@ var (
 // s3Pace limits how long one direction of a transfer may wait for the client.
 // A transfer may take as long as it needs while it keeps the minimum pace. A
 // stalled or trickling client is cut off, because it occupies one of the few
-// s3Requests slots. Use it from one goroutine at a time.
+// s3Requests or upload slots. Use it from one goroutine at a time.
 type s3Pace struct {
 	timeout     time.Duration
 	left        time.Duration
@@ -55,6 +55,14 @@ func (b *s3RequestBody) Read(p []byte) (int, error) {
 		_ = b.pace.setDeadline(time.Time{})
 	}
 	return n, err
+}
+
+// pacedBody returns the body of r with a limit on how long the server waits for
+// it, see s3Pace. Do not assign it to r.Body: net/http must recognize its own
+// body there, or it reads on from a stalled client after the response.
+func pacedBody(w http.ResponseWriter, r *http.Request, timeout time.Duration) io.Reader {
+	return &s3RequestBody{r.Body, s3Pace{timeout: timeout, left: timeout,
+		setDeadline: http.NewResponseController(w).SetReadDeadline, progress: func() {}}}
 }
 
 type s3ResponseWriter struct {

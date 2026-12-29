@@ -748,3 +748,46 @@ func TestPickEligiblePrefersIdleAccounts(t *testing.T) {
 		}
 	})
 }
+
+// TestSequentialPartsRotate: Telegram limits how many messages a bot posts per
+// minute, so small files uploaded one after another go to all bots in turn even
+// if one of them has the most quota left.
+func TestSequentialPartsRotate(t *testing.T) {
+	dbtest.ForEachDialect(t, func(t *testing.T, d *db.DB) {
+		ctx := t.Context()
+		e := newEnv(d)
+		a, b, c, prem := e.bot(t, "a"), e.bot(t, "b"), e.bot(t, "c"), e.premium(t, "premium")
+		e.record(t, a, 100*gb)
+		e.record(t, b, 50*gb)
+		upload := func(active map[int64]int, want int64) {
+			t.Helper()
+			res, err := e.r.PickEligible(ctx, plan.ClassBot, 1000, active)
+			if err != nil || res.Account.ID != want {
+				t.Fatalf("picked %d, %v, want %d", res.Account.ID, err, want)
+			}
+			if err := commit(ctx, res); err != nil {
+				t.Fatal(err)
+			}
+			e.clk.Advance(time.Second)
+		}
+		// Unequal quotas decide only between bots that sent equally many parts.
+		for range 3 {
+			for _, want := range []int64{c, b, a} {
+				upload(nil, want)
+			}
+		}
+		// A part that is not routed leaves no trace, and load and kind still
+		// come first.
+		for range 3 {
+			if id := e.pick(t, plan.ClassBot, 1000); id != c {
+				t.Fatalf("picked %d, want %d", id, c)
+			}
+		}
+		upload(map[int64]int{a: 1, b: 1, c: 0, prem: 0}, c)
+		upload(map[int64]int{a: 1, b: 1, c: 0, prem: 0}, c)
+		upload(nil, b)
+		// A minute later the quota decides again.
+		e.clk.Advance(time.Minute)
+		upload(nil, c)
+	})
+}

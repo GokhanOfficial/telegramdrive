@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"strconv"
 	"time"
 
@@ -326,6 +327,14 @@ func (d protocolDrive) copy(ctx context.Context, src, dst []string, overwrite, s
 	for _, queued := range result.pending {
 		n, err := d.s.completeCopy(ctx, queued.upload)
 		if err != nil || n == nil {
+			// A client repeats the copy of a single file, and must not find the
+			// destination taken by this one. If the source is gone, repeating
+			// is futile, but the worker may find the same content elsewhere.
+			if len(result.pending) == 1 && queued.top && !errors.Is(err, errCopySourceGone) {
+				if err := d.s.dropCopy(ctx, queued.upload); err != nil {
+					slog.WarnContext(ctx, "unable to cancel a pending copy", "upload_id", queued.upload.ID)
+				}
+			}
 			return replaced, node{}, errCopyPending
 		}
 		if queued.top {

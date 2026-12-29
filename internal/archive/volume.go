@@ -39,6 +39,7 @@ var (
 	Total       = &Error{"archive_too_large", "Archive exceeds the uncompressed size limit"}
 	Ratio       = &Error{"ratio_exceeded", "Compression ratio limit exceeded"}
 	Disk        = &Error{"disk_limit", "Archive spool capacity exhausted"}
+	Busy        = &Error{"archive_busy", "Another archive is being processed. Try again in a moment."}
 	Large       = &Error{"entry_too_large", "Entry exceeds the archive spool limit"}
 )
 
